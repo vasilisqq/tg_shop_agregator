@@ -1,0 +1,110 @@
+import re
+from dataclasses import dataclass
+from typing import Literal
+from urllib.parse import urlsplit
+
+from telethon import errors, functions, types, utils
+
+
+@dataclass(frozen=True)
+class ChannelReference:
+    kind: Literal["username", "id", "invite"]
+    value: str | int
+
+
+def parse_channel_reference(value: str) -> ChannelReference:
+    value = value.strip()
+    if re.fullmatch(r"-?\d+", value):
+        number = int(value)
+        if number > 0:
+            return ChannelReference("id", number)
+        real_id, peer_type = utils.resolve_id(number)
+        if real_id > 0 and peer_type is types.PeerChannel:
+            return ChannelReference("id", real_id)
+        raise ValueError("Для канала нужен положительный MTProto ID или ID вида -100…")
+
+    if value.startswith(("t.me/", "telegram.me/")):
+        value = "https://" + value
+    if "://" in value:
+        url = urlsplit(value)
+        if url.scheme not in {"https", "http"} or url.netloc.lower() not in {
+            "t.me", "telegram.me", "www.t.me", "www.telegram.me"
+        }:
+            raise ValueError("Ожидается Telegram-ссылка t.me, username или ID канала")
+        parts = [part for part in url.path.split("/") if part]
+        if parts and parts[0] == "s":
+            parts = parts[1:]
+        if len(parts) >= 2 and parts[0] == "c" and parts[1].isdigit():
+            if int(parts[1]) <= 0 or len(parts) > 3:
+                raise ValueError("Некорректная ссылка на закрытый канал")
+            if len(parts) == 3 and not parts[2].isdigit():
+                raise ValueError("Некорректный ID сообщения в ссылке")
+            return ChannelReference("id", int(parts[1]))
+        if len(parts) == 1 and parts[0].startswith("+"):
+            return _invite_reference(parts[0][1:])
+        if len(parts) == 2 and parts[0] == "joinchat":
+            return _invite_reference(parts[1])
+        if not parts or len(parts) > 2 or (len(parts) == 2 and not parts[1].isdigit()):
+            raise ValueError("Ожидается ссылка на канал или его публикацию")
+        value = parts[0]
+
+    username = value.removeprefix("@")
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{2,31}", username):
+        raise ValueError("Некорректный username канала")
+    if username.lower() in {"joinchat", "share", "proxy", "socks", "addstickers", "c", "s"}:
+        raise ValueError("Эта Telegram-ссылка не указывает на канал")
+    return ChannelReference("username", username)
+
+
+def _invite_reference(value: str) -> ChannelReference:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        raise ValueError("Некорректная пригласительная ссылка")
+    return ChannelReference("invite", value)
+
+
+async def resolve_channel(client, value: str, *, join: bool = False, live: bool = False):
+    ref = parse_channel_reference(value)
+    if ref.kind == "invite":
+        invitation = await client(functions.messages.CheckChatInviteRequest(str(ref.value)))
+        if isinstance(invitation, types.ChatInviteAlready):
+            entity = invitation.chat
+        elif join:
+            # Validate the invite before changing account membership.
+            target = invitation.chat if isinstance(invitation, types.ChatInvitePeek) else invitation
+            if not getattr(target, "broadcast", False):
+                raise ValueError("Приглашение должно вести в вещательный канал")
+            result = await client(functions.messages.ImportChatInviteRequest(str(ref.value)))
+            entity = next((chat for chat in result.chats if isinstance(chat, types.Channel)), None)
+        else:
+            raise ValueError("Аккаунт еще не в канале: вступи в Telegram или добавь --join")
+    elif ref.kind == "id":
+        peer = types.PeerChannel(int(ref.value))
+        try:
+            entity = await client.get_entity(peer)
+        except ValueError:
+            entity = None
+            async for dialog in client.iter_dialogs():
+                if isinstance(dialog.entity, types.Channel) and dialog.entity.id == peer.channel_id:
+                    entity = dialog.entity
+                    break
+            if entity is None:
+                raise ValueError(
+                    "Канал с этим ID не найден в сессии. Используй @username/ссылку "
+                    "или вступи в канал и выполни команду channels."
+                ) from None
+    else:
+        entity = await client.get_entity(str(ref.value))
+
+    if not isinstance(entity, types.Channel) or not entity.broadcast:
+        raise ValueError("Указан не вещательный канал (возможно, пользователь или группа)")
+    if live or join:
+        try:
+            await client(functions.channels.GetParticipantRequest(entity, types.InputPeerSelf()))
+        except errors.UserNotParticipantError:
+            if not join:
+                raise ValueError(
+                    "Для live-событий аккаунт должен быть подписан на канал. "
+                    "Вступи в Telegram или используй watch --join."
+                ) from None
+            await client(functions.channels.JoinChannelRequest(entity))
+    return entity
