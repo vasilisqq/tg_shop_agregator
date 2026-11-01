@@ -4,7 +4,6 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from tg_market.cli import parser
 from tg_market.config import Settings
 from tg_market.telegram.client import open_client
 
@@ -25,12 +24,22 @@ def test_bad_database_configuration_is_redacted(url):
     assert "secret" not in str(caught.value)
 
 
-def test_cli_accepts_marked_ids_and_rejects_negative_limits():
-    args = parser().parse_args(["watch", "-1001234567890", "--history", "0"])
-    assert args.channels == ["-1001234567890"]
-    assert args.history == 0
-    with pytest.raises(SystemExit):
-        parser().parse_args(["history", "@market_test", "--limit", "-1"])
+@pytest.mark.parametrize("url", [
+    "amqp://user:secret@localhost:5672/", "amqps://user:secret@localhost/vhost",
+])
+def test_rabbitmq_url_supports_tls_and_default_port(url):
+    config = Settings(_env_file=None, rabbitmq_url=url)
+    assert config.rabbitmq_url.get_secret_value() == url
+    assert "secret" not in repr(config)
+
+
+@pytest.mark.parametrize("url", [
+    "http://user:secret@localhost/", "amqp:///", "amqp://user:secret@host:bad/",
+])
+def test_invalid_rabbitmq_url_is_redacted(url):
+    with pytest.raises(ValidationError) as caught:
+        Settings(_env_file=None, rabbitmq_url=url)
+    assert "secret" not in str(caught.value)
 
 
 async def test_user_session_is_exclusive_and_lock_is_released(tmp_path, monkeypatch):
@@ -42,11 +51,8 @@ async def test_user_session_is_exclusive_and_lock_is_released(tmp_path, monkeypa
             self.closed = False
             instances.append(self)
 
-        async def connect(self):
-            pass
-
-        async def is_user_authorized(self):
-            return True
+        async def start(self):
+            return self
 
         async def get_me(self):
             return SimpleNamespace(id=1, bot=False)

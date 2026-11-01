@@ -40,20 +40,20 @@ class ObservedEvent:
 
 
 def snapshot(message, channel, *, origin: str, pts=None, read_started_at=None) -> ObservedEvent:
-    if not isinstance(message, types.Message) or not isinstance(message.peer_id, types.PeerChannel):
+    if not isinstance(message.peer_id, types.PeerChannel):
         raise ValueError("Ожидается полное сообщение канала")
     if message.peer_id.channel_id != channel.id:
         raise ValueError("Peer сообщения не совпадает с выбранным каналом")
     channel_id = utils.get_peer_id(message.peer_id)
-    reply = message.reply_to
-    reply_to = None
-    if isinstance(reply, types.MessageReplyHeader):
-        peer = reply.reply_to_peer_id or message.peer_id
-        reply_to = {
-            "peer_id": str(utils.get_peer_id(peer)),
-            "message_id": str(reply.reply_to_msg_id) if reply.reply_to_msg_id else None,
-            "top_message_id": str(reply.reply_to_top_id) if reply.reply_to_top_id else None,
-        }
+    # reply = message.reply_to
+    # reply_to = None
+    # if isinstance(reply, types.MessageReplyHeader):
+    #     peer = reply.reply_to_peer_id or message.peer_id
+    #     reply_to = {
+    #         "peer_id": str(utils.get_peer_id(peer)),
+    #         "message_id": str(reply.reply_to_msg_id) if reply.reply_to_msg_id else None,
+    #         "top_message_id": str(reply.reply_to_top_id) if reply.reply_to_top_id else None,
+    #     }
     media = None
     if message.photo:
         media = {
@@ -65,40 +65,37 @@ def snapshot(message, channel, *, origin: str, pts=None, read_started_at=None) -
                 if hasattr(size, "w") and hasattr(size, "h")
             ],
         }
-    elif message.document:
-        media = {
-            "kind": "document",
-            "id": str(message.document.id),
-            "mime_type": message.document.mime_type,
-            "size": message.document.size,
-        }
-    elif message.media:
-        media = {"kind": type(message.media).__name__}
+    # elif message.document:
+    #     media = {
+    #         "kind": "document",
+    #         "id": str(message.document.id),
+    #         "mime_type": message.document.mime_type,
+    #         "size": message.document.size,
+    #     }
+    # elif message.media:
+    #     media = {"kind": type(message.media).__name__}
 
-    username = getattr(channel, "username", None)
     source_url = (
-        f"https://t.me/{username}/{message.id}"
-        if username else f"https://t.me/c/{channel.id}/{message.id}"
+        f"https://t.me/c/{channel.id}/{message.id}"
     )
     raw = json.loads(message.to_json())
     payload = {
         "channel_id": str(channel_id),
         "message_id": str(message.id),
         "grouped_id": str(message.grouped_id) if message.grouped_id is not None else None,
-        "published_at": message.date.isoformat(),
-        "edited_at": message.edit_date.isoformat() if message.edit_date else None,
-        "sender_peer_id": str(utils.get_peer_id(message.from_id)) if message.from_id else None,
-        "author_signature": message.post_author,
+        # "published_at": message.date.isoformat(),
+        # "edited_at": message.edit_date.isoformat() if message.edit_date else None,
+        # "sender_peer_id": str(utils.get_peer_id(message.from_id)) if message.from_id else None,
+        # "author_signature": message.post_author,
         "text": message.message or "",
-        "reply_to": reply_to,
+        # "reply_to": reply_to,
         "media": media,
-        "views": message.views,
         "source_url": source_url,
-        "parsed": parse_text(message.message or "", message.entities),
+        "message": message.message or "",
     }
     content = {key: value for key, value in payload.items() if key not in {"views", "source_url"}}
-    content["entities"] = raw.get("entities")
-    content["reply_markup"] = raw.get("reply_markup")
+    # content["entities"] = raw.get("entities")
+    # content["reply_markup"] = raw.get("reply_markup")
     return ObservedEvent(
         channel_id=channel_id,
         message_id=message.id,

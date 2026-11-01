@@ -10,13 +10,19 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from telethon import types, utils
 
 from tg_market.config import Settings
-from tg_market.db.store import Store, migrate
+from tg_market.db.database import Database
+from tg_market.db.migrate import migrate
+from tg_market.services import ChannelService, MessageService
 
 
 def pytest_addoption(parser):
     parser.addoption(
         "--postgres-url",
         help="Run database tests on PostgreSQL; this account must be able to create test databases",
+    )
+    parser.addoption(
+        "--rabbitmq-url",
+        help="Run delivery tests on RabbitMQ 4.3+ using temporary queues",
     )
 
 
@@ -81,11 +87,22 @@ async def database_settings(tmp_path, request):
 
 
 @pytest.fixture
-async def store(database_settings, channel):
+async def database(database_settings):
     await asyncio.to_thread(migrate, database_settings)
-    result = Store(database_settings)
+    result = Database(database_settings)
     try:
-        await result.save_channel(utils.get_peer_id(channel), channel.title, channel.username)
         yield result
     finally:
         await result.close()
+
+
+@pytest.fixture
+async def channel_service(database, channel):
+    service = ChannelService(database)
+    await service.register(utils.get_peer_id(channel), channel.title, channel.username)
+    return service
+
+
+@pytest.fixture
+def message_service(database, channel_service):
+    return MessageService(database)

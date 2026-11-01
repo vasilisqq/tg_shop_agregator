@@ -54,5 +54,5 @@ async def open_client(settings: Settings):
             if client is not None:
                 await client.disconnect()
         finally:
-            # разблокировка файла сессии
+            # разблокировка файла
             lock.release()

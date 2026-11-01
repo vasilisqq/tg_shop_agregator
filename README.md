@@ -2,7 +2,9 @@
 
 Telegram Mini App — агрегатор каналов с перепродажей одежды. Владелец канала обращается к владельцу агрегатора, который добавляет канал и настраивает парсинг через административный интерфейс.
 
-**Реализован первый этап:** MTProto-наблюдатель на Telethon, PostgreSQL, SQLAlchemy и Alembic. Он авторизует пользовательский аккаунт, сохраняет историю, новые сообщения, правки и удаления, извлекает кандидатов цены, валюты и Telegram-контактов.
+**Смотритель на Telethon** постоянно держит пользовательскую сессию и получает команды из RabbitMQ через FastStream. Ответ возвращается через RabbitMQ; PostgreSQL хранит данные Telegram. Сейчас включена проверочная команда `ping`; автоматический обход архива и обработка публикаций закомментированы в `app.py`.
+
+**Дополнительно доступен отдельный бот на aiogram:** запуск Mini App, проверка сессии смотрителя через `/ping`, справка и передача обратной связи администратору. У бота собственный Python-пакет и окружение в `bot/`.
 
 ## Запуск через uv
 
@@ -12,40 +14,68 @@ cp .env.example .env
 ```
 
 1. Получи `api_id` и `api_hash` на [my.telegram.org/apps](https://my.telegram.org/apps) и заполни `TG_API_ID`, `TG_API_HASH` в `.env`.
-2. Укажи PostgreSQL в `TG_DATABASE_URL`. Для локальной базы с настройками из `.env.example` есть `docker compose up -d --wait postgres`. Запуск уже установленного PostgreSQL описан [здесь](docs/mtproto-observer.md#postgresql-без-docker).
-3. Авторизуй аккаунт и выбери канал:
+2. Укажи PostgreSQL в `TG_DATABASE_URL` и RabbitMQ 4.3+ в `TG_RABBITMQ_URL`. Локальные сервисы с настройками из `.env.example` запускаются командой `docker compose up -d --wait postgres rabbitmq`. Запуск уже установленного PostgreSQL описан [здесь](docs/mtproto-observer.md#postgresql-без-docker).
+3. Запусти смотрителя:
 
 ```bash
-uv run tg-market db-upgrade
-uv run tg-market login
-uv run tg-market channels
-uv run tg-market watch @channel_username
+uv run tg-market
 ```
 
 Телефон, код входа и пароль 2FA вводятся в терминале. Сессия сохраняется в `data/telegram/account.session`; при следующих запусках повторный вход обычно не нужен.
 
-Канал можно задать разными способами:
+Миграции применяются автоматически с таймаутом ожидания 1 секунда. После подключения появится сообщение `Смотритель ожидает команды RabbitMQ: tg_market.observer.commands`. Процесс работает до остановки через `Ctrl+C` или `SIGTERM`.
+
+При обновлении миграция `f53a20c7d914` удаляет прежнюю таблицу `observer_commands` с журналом команд и результатов.
+
+В другом терминале отправь команду:
 
 ```bash
-uv run tg-market watch https://t.me/channel_username
-uv run tg-market watch -1001234567890
-uv run tg-market watch --join 'https://t.me/+invite_hash'
+uv run tg-market-command ping
 ```
 
-Для наблюдения аккаунт должен быть подписан на канал. `--join` позволяет вступить при запуске. Числовой ID можно узнать командой `channels`; ссылка на пост выбирает его канал целиком.
+Скрипт выведет `command_id` и дождётся ответа смотрителя через RabbitMQ (до `TG_COMMAND_TIMEOUT` секунд, по умолчанию 10). Пример результата:
+
+```json
+{"command_id":"b416d797-575d-42a7-b92f-6e4326fbe570","status":"done","result":{"pong":true,"telegram_connected":true},"error":null}
+```
+
+Команды и результаты в БД не сохраняются. Каждый запрос выполняется заново, даже с прежним UUID. Если смотритель выключен, принятая команда останется в очереди, а отправитель завершит ожидание по таймауту. Повторы сбоев ограничены; исчерпавшие попытки сообщения сохраняются в `tg_market.observer.commands.failed`.
+
+Панель RabbitMQ: [localhost:15672](http://localhost:15672), логин/пароль `tg_market` / `tg_market`. FastStream работает внутри смотрителя. Команда `/ping` у бота использует цепочку **бот → API → RabbitMQ → смотритель**. Ответ приходит обратно через RabbitMQ и возвращается боту в том же HTTP-запросе.
+
+**[Подробности запуска и текущих возможностей →](docs/mtproto-observer.md)**
+
+**[Модели, репозитории и сервисы смотрителя →](docs/observer-architecture.md)**
+
+## Бот — отдельный процесс
+
+Из корня репозитория:
 
 ```bash
-# Однократно прочитать 50 сообщений
-uv run tg-market history @channel_username --limit 50
-
-# Посмотреть сохраненные сообщения и результат разбора
-uv run tg-market show --limit 10
-uv run tg-market show --channel -1001234567890 --include-deleted
+uv sync --project bot
 ```
 
-По умолчанию `watch` читает последние **100 сообщений**, затем выполняет сверку каждые **300 секунд**. После перерыва дочитывается весь пропущенный диапазон. Настройки каналов и интервала можно сохранить в `.env`.
+Добавь в существующий `.env` токен из `@BotFather`: `TG_BOT_TOKEN=...`. Для проверки сессии через бота запусти API в отдельном терминале:
 
-**[Подробности запуска, команд и текущих возможностей →](docs/mtproto-observer.md)**
+```bash
+uv run tg-market-api
+```
+
+API по умолчанию доступен на `http://127.0.0.1:8000`, документация — на `/docs`. Бот использует этот адрес из `TG_BOT_API_URL`. Смотритель (`uv run tg-market`) продолжает работать в своём терминале.
+
+Теперь запусти бота в третьем терминале:
+
+```bash
+uv run --project bot tg-market-bot
+```
+
+Открой диалог с ботом и отправь `/start`, затем `/ping`. При успешной проверке бот ответит: «Смотритель отвечает. Сессия Telegram подключена». API ожидает ответ смотрителя до 10 секунд (`TG_COMMAND_TIMEOUT`), общий HTTP-таймаут бота — 20 секунд (`TG_BOT_COMMAND_TIMEOUT`). Если API или смотритель недоступны, бот сообщит об этом.
+
+Для обратной связи задай `TG_BOT_ADMIN_CHAT_ID` (свой ID можно получить командой `/id` у бота). Для кнопки каталога укажи HTTPS-адрес приложения в `TG_BOT_MINI_APP_URL`. Эти две настройки необязательны для запуска.
+
+Бот использует long polling и может работать одновременно со сборщиком, запущенным через `uv run tg-market` в другом терминале. Его настройки имеют префикс `TG_BOT_`; подключение к PostgreSQL и пользовательская Telegram-сессия для бота не нужны.
+
+**[Настройка, команды и проверки бота →](docs/bot.md)**
 
 ## Документация проекта
 
@@ -64,7 +94,8 @@ uv run tg-market show --channel -1001234567890 --include-deleted
 ### Стек
 
 - **Backend:** Python, FastAPI, aiogram, Telethon или совместимый поддерживаемый форк.
-- **Данные:** PostgreSQL, SQLAlchemy, Alembic; фоновые задания в PostgreSQL.
+- **Данные:** PostgreSQL, SQLAlchemy, Alembic.
+- **Команды и фоновые задания:** RabbitMQ + FastStream.
 - **Mini App:** React, TypeScript, Vite.
 - **Фото и AI:** S3-совместимое хранилище, Pillow, API мультимодальной модели.
 - **Telegram:** постоянная пользовательская MTProto-сессия для парсинга; бот для запуска Mini App и обратной связи.

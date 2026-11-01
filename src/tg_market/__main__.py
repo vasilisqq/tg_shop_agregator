@@ -1,3 +1,3 @@
-from tg_market.cli import main
+from tg_market.app import main
 
 main()

@@ -5,7 +5,8 @@ from collections.abc import Callable
 
 from telethon import errors, events, types, utils
 
-from tg_market.db.store import Store
+from tg_market.services import ChannelService, MessageService
+from tg_market.telegram.post import Post
 from tg_market.telegram.records import ObservedEvent, deletion, snapshot, utcnow
 
 logger = logging.getLogger(__name__)
@@ -22,18 +23,22 @@ async def telegram_call(operation: Callable, *args, **kwargs):
 
 
 class Observer:
-    def __init__(self, client, store: Store, channels: list):
+    def __init__(
+        self, client, channels: list, *,
+        channel_service: ChannelService, message_service: MessageService,
+    ):
         self.client = client
-        self.store = store
+        self.channel_service = channel_service
+        self.message_service = message_service
         self.channels = {utils.get_peer_id(channel): channel for channel in channels}
         self.failure = None
 
     async def register_channels(self) -> None:
         for channel_id, channel in self.channels.items():
-            await self.store.save_channel(channel_id, channel.title, channel.username)
+            await self.channel_service.register(channel_id, channel.title, channel.username)
 
     async def capture(self, item: ObservedEvent):
-        result = await self.store.save(item)
+        result = await self.message_service.ingest(item)
         if result.applied and result.reason != "refreshed":
             if item.kind == "message_deleted":
                 logger.info("DELETE %s/%s [%s]", item.channel_id, item.message_id, item.origin)
@@ -84,6 +89,69 @@ class Observer:
             result = await self.capture(snapshot(message, channel, origin=origin, pts=update.pts))
             if result.needs_reconcile:
                 await self.reconcile_ids(channel, [message.id])
+
+    async def synchronize_latest(self, channel) -> Post | None:
+        """Прочитать и сохранить последнюю публикацию, вернув единый объект Post."""
+        channel_id = utils.get_peer_id(channel)
+        # self.channels[channel_id] = channel
+        # сохранение в бд канала
+        await self.channel_service.register(channel_id, channel.title, channel.username)
+        logger.info("Синхронизация канала %s: чтение последней публикации", channel_id)
+
+        post = await self._read_latest_publication(channel)
+        if post is None:
+            logger.info("В канале %s нет публикаций для разбора", channel_id)
+            return None
+        logger.info(
+            "Последняя публикация канала %s обработана: сообщений %s, фотографий %s",
+            post.channel_id, post.message_len, len(post.photos),
+        )
+        # Граница полной истории обновляется только в synchronize().
+        return post
+
+    async def _read_latest_publication(self, channel) -> Post | None:
+        """Прочитать одиночное сообщение или альбом и собрать объект Post."""
+        items = []
+        grouped_id = None
+        offset_id = 0
+        last_message_id = 0
+        while True:
+            started = utcnow()
+            batch = await telegram_call(
+                self.client.get_messages, channel, limit=1, offset_id=offset_id,
+            )
+            if not batch:
+                break
+            message = batch[0]
+            if not isinstance(
+                message, (types.Message, types.MessageService, types.MessageEmpty)
+            ):
+                raise RuntimeError("Telegram вернул неподдержанный тип сообщения")
+            if message.id <= 0 or (offset_id and message.id >= offset_id):
+                raise RuntimeError(
+                    "Telegram вернул сообщение за пределами запрошенного диапазона"
+                )
+            offset_id = message.id
+            if not isinstance(message, types.Message):
+                continue
+            if message.id == 1:
+                break
+            # Следующий обычный пост с другой группой — граница последнего альбома.
+            if items and message.grouped_id != grouped_id:
+                last_message_id = message.id
+                return Post.from_messages(items)
+            grouped_id = message.grouped_id
+            if message.edit_date and message.edit_date > started:
+                items = []
+                started = utcnow()
+                offset_id = last_message_id
+                grouped_id = None
+            # items.append(snapshot(message, channel, origin="latest", read_started_at=started))
+            items.append(message)
+            if grouped_id is None:
+                last_message_id = message.id
+                return Post.from_messages(items)
+        return Post.from_messages(items) if items else None
 
     async def history(self, channel, *, limit: int | None, min_id: int = 0,
                       max_id: int = 0) -> None:
@@ -155,17 +223,17 @@ class Observer:
         # Refresh access and metadata. A failed request must not be treated as deletion.
         current = await telegram_call(self.client.get_entity, channel)
         self.channels[channel_id] = current
-        await self.store.save_channel(channel_id, current.title, current.username)
+        await self.channel_service.register(channel_id, current.title, current.username)
         head = await telegram_call(self.client.get_messages, current, limit=1)
         head_id = head[0].id if head else 0
-        previous = await self.store.watermark(channel_id)
+        previous = await self.channel_service.watermark(channel_id)
         if previous is None:
             await self.history(current, limit=initial_limit, max_id=head_id + 1)
         elif head_id > previous:
             # Read the whole missed interval, not just the newest N messages.
             await self.history(current, limit=None, min_id=previous, max_id=head_id + 1)
-        await self.reconcile_ids(current, await self.store.message_ids(channel_id))
-        await self.store.mark_synced(channel_id, head_id)
+        await self.reconcile_ids(current, await self.message_service.active_ids(channel_id))
+        await self.channel_service.mark_synced(channel_id, head_id)
         logger.info(
             "Сверка завершена: %s, граница истории %s", current.title, max(head_id, previous or 0)
         )

@@ -5,6 +5,7 @@ from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
+from yarl import URL
 
 
 class Settings(BaseSettings):
@@ -24,6 +25,10 @@ class Settings(BaseSettings):
     database_url: SecretStr = SecretStr(
         "postgresql+asyncpg://tg_market:tg_market@localhost:5432/tg_market"
     )
+    rabbitmq_url: SecretStr = SecretStr("amqp://tg_market:tg_market@127.0.0.1:5672/")
+    command_timeout: float = Field(default=10, gt=0, le=120)
+    api_host: str = "127.0.0.1"
+    api_port: int = Field(default=8000, ge=1, le=65535)
     history_limit: int = Field(default=100, ge=0)
     reconcile_interval: int = Field(default=300, ge=0)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
@@ -52,6 +57,19 @@ class Settings(BaseSettings):
             url = url.set(database=str(Path(url.database).expanduser()))
         return SecretStr(url.set(drivername=driver).render_as_string(hide_password=False))
 
+    @field_validator("rabbitmq_url")
+    @classmethod
+    def validate_rabbitmq_url(cls, value: SecretStr) -> SecretStr:
+        try:
+            url = URL(value.get_secret_value())
+            if url.scheme not in {"amqp", "amqps"} or not url.host or url.port == 0:
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError(
+                "TG_RABBITMQ_URL: ожидается amqp:// или amqps:// с адресом сервера",
+            ) from exc
+        return value
+
     def telegram_credentials(self) -> tuple[int, str]:
         if self.api_id is None or self.api_hash is None:
             raise ValueError("Не указан TG_API_ID и TG_API_HASH в .env: https://my.telegram.org/apps")
@@ -60,3 +78,5 @@ class Settings(BaseSettings):
     def channel_refs(self) -> list[str]:
         return [value.strip() for value in self.channels.split(",") if value.strip()]
 
+
+settings = Settings()
