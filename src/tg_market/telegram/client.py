@@ -1,5 +1,4 @@
 from contextlib import asynccontextmanager
-from getpass import getpass
 
 from filelock import FileLock, Timeout
 from telethon import TelegramClient
@@ -34,8 +33,10 @@ async def open_client(settings: Settings):
             receive_updates=False,
             sequential_updates=True,
             auto_reconnect=True,
-            flood_sleep_threshold=60,
+            # RPC должен сразу вернуть срок FLOOD_WAIT, а не ждать его внутри Telethon.
+            flood_sleep_threshold=0,
             request_retries=5,
+            raise_last_call_error=True,
             connection_retries=5,
         )
         # меняем права только на чтение и запись

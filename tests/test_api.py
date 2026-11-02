@@ -7,6 +7,7 @@ import pytest
 from aio_pika.exceptions import AMQPConnectionError
 from faststream.rabbit import TestRabbitBroker
 from httpx import ASGITransport, AsyncClient
+from telethon import errors
 
 from tg_market import api, messaging
 from tg_market.command_worker import CommandWorker
@@ -99,3 +100,60 @@ async def test_api_start_failure_closes_broker(monkeypatch, step):
             async with api.lifespan(api.app):
                 pytest.fail("API started without RabbitMQ")
         broker.stop.assert_awaited_once()
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"channel": None}, {"channel": 123}, {"channel": []}, {"channel": {}},
+    {"channel": "   "}, {"channel": "@user name"}, {"channel": "https://example.com/channel"},
+])
+async def test_invalid_join_is_rejected_before_delivery(environment, payload, caplog):
+    message = CommandMessage(command_id=uuid4(), name="join_channel", payload=payload)
+    response = await environment.client.post("/commands", json=message.model_dump(mode="json"))
+    assert response.status_code == 422
+    assert isinstance(response.json()["detail"], str)
+    environment.worker.handle_command.assert_not_awaited()
+    assert str(message.command_id) in caplog.text
+    assert "name=join_channel" in caplog.text
+
+
+@pytest.mark.parametrize("reference", [
+    "@market_test", "https://t.me/market_test", "-1001234567890",
+])
+async def test_join_is_delivered_with_the_supported_name(environment, channel, reference):
+    client = AsyncMock()
+    client.get_entity.return_value = channel
+    client.side_effect = [errors.UserNotParticipantError(request=None), None]
+    environment.worker.client = client
+    message = CommandMessage(
+        command_id=uuid4(), name="join_channel", payload={"channel": reference},
+    )
+    response = await environment.client.post("/commands", json=message.model_dump(mode="json"))
+    assert response.status_code == 200
+    assert response.json() == {
+        "command_id": str(message.command_id), "status": "done",
+        "result": {"joined": True, "channel": reference}, "error": None,
+    }
+
+
+@pytest.mark.parametrize("failure", [
+    errors.InviteRequestSentError(request=None), errors.FloodWaitError(request=None, capture=30),
+])
+async def test_join_telegram_outcome_is_returned_in_http_response(environment, channel, failure):
+    client = AsyncMock()
+    client.get_entity.return_value = channel
+    client.side_effect = [errors.UserNotParticipantError(request=None), failure]
+    environment.worker.client = client
+    message = CommandMessage(
+        command_id=uuid4(), name="join_channel", payload={"channel": "@market_test"},
+    )
+    response = await environment.client.post("/commands", json=message.model_dump(mode="json"))
+    assert response.status_code == 200
+    body = response.json()
+    assert body["command_id"] == str(message.command_id)
+    if isinstance(failure, errors.InviteRequestSentError):
+        assert body["status"] == "done"
+        assert body["result"]["joined"] is False
+        assert body["result"]["request_sent"] is True
+    else:
+        assert body["status"] == "failed"
+        assert "30 с" in body["error"]

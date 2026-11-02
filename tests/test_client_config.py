@@ -1,8 +1,11 @@
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
+from telethon import TelegramClient, errors, functions
 
 from tg_market.config import Settings
 from tg_market.telegram.client import open_client
@@ -74,3 +77,22 @@ async def test_user_session_is_exclusive_and_lock_is_released(tmp_path, monkeypa
     assert len(instances) == 2
     assert instances[1].closed
     assert (tmp_path / "account.session").stat().st_mode & 0o777 == 0o600
+
+
+async def test_client_surfaces_flood_wait_without_sleeping(tmp_path, monkeypatch):
+    monkeypatch.setattr(TelegramClient, "start", AsyncMock())
+    monkeypatch.setattr(
+        TelegramClient, "get_me", AsyncMock(return_value=SimpleNamespace(id=1, bot=False)),
+    )
+    settings = Settings(
+        _env_file=None, api_id=123, api_hash="a" * 32, session_path=tmp_path / "account",
+    )
+    request = functions.messages.CheckChatInviteRequest("test_invite")
+    async with open_client(settings) as client:
+        send = AsyncMock(side_effect=errors.FloodWaitError(request=request, capture=30))
+        monkeypatch.setattr(client._sender, "send", send)
+        async with asyncio.timeout(0.2):
+            with pytest.raises(errors.FloodWaitError) as caught:
+                await client(request)
+        assert caught.value.seconds == 30
+        send.assert_awaited_once()

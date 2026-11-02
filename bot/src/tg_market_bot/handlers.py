@@ -8,11 +8,11 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import Message, ReplyParameters
-from aiohttp import ClientError
+from aiohttp import ClientError, ClientResponseError
 
 from tg_market_bot.config import BotSettings
 from tg_market_bot.links import catalog_keyboard, product_context
-from tg_market_bot.observer import ping_observer
+from tg_market_bot.observer import join_channel_observer, ping_observer
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,7 @@ async def show_catalog(message: Message, settings: BotSettings, context: str | N
     else:
         text += "\n\nНажми кнопку, чтобы открыть каталог в Mini App."
     text += "\n\n/ping — проверить сессию смотрителя."
+    text += "\n/join @username — подписать смотрителя на канал."
     await message.answer(text, reply_markup=keyboard)
 
 
@@ -54,6 +55,7 @@ async def help_command(message: Message, bot_settings: BotSettings):
         "TG Market собирает объявления об одежде из Telegram-каналов в общий каталог.\n\n"
         "/catalog — открыть Mini App\n"
         "/ping — проверить сессию смотрителя\n"
+        "/join @username — подписать смотрителя на канал\n"
         "/feedback — написать владельцу агрегатора\n"
         "/cancel — отменить ввод обращения\n"
         "/id — узнать свой Telegram ID\n\n"
@@ -94,6 +96,58 @@ async def ping(message: Message, bot_settings: BotSettings):
             text = "Смотритель отвечает, но сессия Telegram отключена."
         else:
             text = "Смотритель вернул некорректный результат проверки сессии."
+    await message.answer(text)
+
+
+async def join_channel(message: Message, command: CommandObject, bot_settings: BotSettings):
+    args = (command.args or "").split()
+    if not args:
+        logger.info("Команда /join: не указан канал, chat_id=%s", message.chat.id)
+        await message.answer(
+            "Укажи канал: /join @username или /join https://t.me/username.\n"
+            "Также поддерживаются пригласительная ссылка и ID известного смотрителю канала."
+        )
+        return
+    if len(args) > 1:
+        logger.info("Команда /join: лишние аргументы, chat_id=%s", message.chat.id)
+        await message.answer("Укажи один канал без пробелов. Например: /join @username.")
+        return
+    await message.answer("Подписываю смотрителя на канал…")
+    try:
+        response = await join_channel_observer(bot_settings, args[0])
+    except TimeoutError:
+        text = (
+            "Не удалось дождаться результата подписки. "
+            "Команда могла выполниться или ещё ожидает обработки. Проверь подписку в Telegram."
+        )
+    except ClientResponseError as exc:
+        if exc.status == 422:
+            text = f"Некорректный канал: {exc.message}"
+        elif exc.status == 503:
+            text = "API не удалось связаться со смотрителем через RabbitMQ. Проверь его запуск."
+        elif exc.status == 502:
+            text = "API получил некорректный ответ смотрителя. Проверь подписку в Telegram и логи."
+        else:
+            text = f"Ошибка API (HTTP {exc.status}) при запросе подписки."
+    except ClientError:
+        text = "Не удалось обратиться к API. Проверь запуск tg-market-api и TG_BOT_API_URL."
+    except ValueError:
+        text = "API вернул некорректный ответ на запрос подписки."
+    else:
+        result = response.result or {}
+        if response.status == "failed":
+            reason = response.error or "Причина не указана; проверь логи смотрителя."
+            text = f"Не удалось подписаться на канал: {reason}"
+        elif result.get("joined") is True:
+            text = f"Смотритель подписан на канал: {result.get('channel') or args[0]}"
+        elif result.get("joined") is False and result.get("request_sent") is True:
+            text = "Заявка на вступление отправлена. Ожидается одобрение администратора канала."
+        else:
+            logger.warning(
+                "Команда command_id=%s name=join_channel: некорректный результат подписки",
+                response.command_id,
+            )
+            text = "Смотритель вернул некорректный результат подписки."
     await message.answer(text)
 
 
@@ -189,6 +243,7 @@ def create_router() -> Router:
     router.message.filter(F.chat.type == ChatType.PRIVATE)
     router.message.register(start, CommandStart())
     router.message.register(ping, Command("ping"))
+    router.message.register(join_channel, Command("join"))
     router.message.register(feedback_text, Feedback.waiting_text, F.text)
     router.message.register(feedback_requires_text, Feedback.waiting_text)
     router.message.register(fallback)

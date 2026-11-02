@@ -13,6 +13,8 @@ class ChannelReference:
 
 
 def parse_channel_reference(value: str) -> ChannelReference:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Укажи канал строкой: @username, Telegram-ссылка или ID")
     value = value.strip()
     if re.fullmatch(r"-?\d+", value):
         number = int(value)
@@ -76,7 +78,7 @@ async def resolve_channel(client, value: str, *, join: bool = False, live: bool 
             result = await client(functions.messages.ImportChatInviteRequest(str(ref.value)))
             entity = next((chat for chat in result.chats if isinstance(chat, types.Channel)), None)
         else:
-            raise ValueError("Аккаунт еще не в канале: вступи в Telegram или добавь --join")
+            raise ValueError("Аккаунт ещё не в канале: вступи в Telegram или отправь /join боту")
     elif ref.kind == "id":
         peer = types.PeerChannel(int(ref.value))
         try:
@@ -89,11 +91,14 @@ async def resolve_channel(client, value: str, *, join: bool = False, live: bool 
                     break
             if entity is None:
                 raise ValueError(
-                    "Канал с этим ID не найден в сессии. Используй @username/ссылку "
-                    "или вступи в канал и выполни команду channels."
+                    "Канал с этим ID не найден в сессии. "
+                    "Используй @username или пригласительную ссылку."
                 ) from None
     else:
-        entity = await client.get_entity(str(ref.value))
+        try:
+            entity = await client.get_entity(str(ref.value))
+        except ValueError:
+            raise ValueError("Канал не найден. Проверь @username или ссылку.") from None
 
     if not isinstance(entity, types.Channel) or not entity.broadcast:
         raise ValueError("Указан не вещательный канал (возможно, пользователь или группа)")
@@ -104,7 +109,7 @@ async def resolve_channel(client, value: str, *, join: bool = False, live: bool 
             if not join:
                 raise ValueError(
                     "Для live-событий аккаунт должен быть подписан на канал. "
-                    "Вступи в Telegram или используй watch --join."
+                    "Вступи в Telegram или отправь /join боту."
                 ) from None
             await client(functions.channels.JoinChannelRequest(entity))
     return entity

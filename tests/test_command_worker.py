@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -7,6 +8,7 @@ import pytest
 from faststream.rabbit import TestRabbitBroker
 from faststream.rabbit.message import RabbitMessage
 from pydantic import ValidationError
+from telethon import errors, functions, types
 
 from tg_market import send_command
 from tg_market.command_worker import CommandWorker
@@ -14,8 +16,11 @@ from tg_market.messaging import COMMAND_QUEUE, CommandMessage, create_broker, re
 
 
 @pytest.fixture
-def worker():
-    return CommandWorker(SimpleNamespace(is_connected=lambda: True))
+def worker(channel):
+    client = AsyncMock()
+    client.is_connected = lambda: True
+    client.get_entity.return_value = channel
+    return CommandWorker(client)
 
 
 @pytest.fixture
@@ -150,3 +155,137 @@ async def test_reusing_id_with_other_command_executes_the_new_handler(worker, ac
     assert "other" in result.error
     assert acknowledgements.ack.await_count == 2
     acknowledgements.reject.assert_not_awaited()
+
+
+async def test_repeated_join_checks_membership_without_joining_twice(
+    worker, acknowledgements, caplog,
+):
+    message = CommandMessage(
+        command_id=uuid4(), name="join_channel", payload={"channel": " @market_test "},
+    )
+    worker.client.side_effect = [errors.UserNotParticipantError(request=None), None, None]
+    with caplog.at_level(logging.INFO, logger="tg_market.command_worker"):
+        async with TestRabbitBroker(worker.broker):
+            for _ in range(2):
+                result = await request_command(worker.broker, message)
+                assert result.command_id == message.command_id
+                assert result.status == "done"
+                assert result.result == {"joined": True, "channel": "@market_test"}
+    assert [type(call.args[0]) for call in worker.client.await_args_list] == [
+        functions.channels.GetParticipantRequest,
+        functions.channels.JoinChannelRequest,
+        functions.channels.GetParticipantRequest,
+    ]
+    assert acknowledgements.ack.await_count == 2
+    acknowledgements.reject.assert_not_awaited()
+    assert f"command_id={message.command_id} name=join_channel: done" in caplog.text
+
+
+@pytest.mark.parametrize("reference", ["@market_test", "https://t.me/+invite"])
+@pytest.mark.parametrize("outcome", ["joined", "already_joined", "request_sent"])
+async def test_join_returns_success_or_pending_approval(
+    worker, channel, acknowledgements, reference, outcome,
+):
+    joined = SimpleNamespace(chats=[channel])
+    if outcome == "already_joined":
+        joined = errors.UserAlreadyParticipantError(request=None)
+    elif outcome == "request_sent":
+        joined = errors.InviteRequestSentError(request=None)
+    if reference.startswith("https://"):
+        worker.client.side_effect = [
+            types.ChatInvite(
+                title="Канал", photo=types.PhotoEmpty(1), participants_count=2,
+                color=0, broadcast=True,
+            ),
+            joined, None,
+        ]
+        join_request = functions.messages.ImportChatInviteRequest
+    else:
+        worker.client.side_effect = [errors.UserNotParticipantError(request=None), joined]
+        join_request = functions.channels.JoinChannelRequest
+    message = CommandMessage(
+        command_id=uuid4(), name="join_channel", payload={"channel": reference},
+    )
+    async with TestRabbitBroker(worker.broker):
+        result = await request_command(worker.broker, message)
+    assert result.status == "done"
+    assert result.result["joined"] is (outcome != "request_sent")
+    assert result.result.get("request_sent", False) is (outcome == "request_sent")
+    requests = [call.args[0] for call in worker.client.await_args_list]
+    assert sum(isinstance(request, join_request) for request in requests) == 1
+    acknowledgements.ack.assert_awaited_once()
+    acknowledgements.reject.assert_not_awaited()
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"channel": None}, {"channel": 123}, {"channel": []}, {"channel": {}},
+    {"channel": "   "}, {"channel": "@user name"}, {"channel": "https://example.com/channel"},
+])
+async def test_join_invalid_payload_is_failed_without_telegram_calls(
+    worker, acknowledgements, payload,
+):
+    message = CommandMessage(command_id=uuid4(), name="join_channel", payload=payload)
+    async with TestRabbitBroker(worker.broker):
+        result = await request_command(worker.broker, message)
+    assert result.status == "failed"
+    assert result.error
+    worker.client.assert_not_awaited()
+    worker.client.get_entity.assert_not_awaited()
+    acknowledgements.ack.assert_awaited_once()
+    acknowledgements.reject.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("failure", "expected"), [
+    (errors.UsernameNotOccupiedError(request=None), "Канал не найден"),
+    (errors.ChannelPrivateError(request=None), "Канал недоступен"),
+    (errors.UserBannedInChannelError(request=None), "запрещено вступление"),
+    (errors.InviteHashExpiredError(request=None), "ссылка недействительна"),
+    (errors.ChannelsTooMuchError(request=None), "лимита подписок"),
+    (errors.UsersTooMuchError(request=None), "лимит участников"),
+    (errors.PeerFloodError(request=None), "временно ограничил"),
+    (errors.FloodWaitError(request=None, capture=30), "Повтори через 30 с"),
+    (errors.FloodPremiumWaitError(request=None, capture=12), "Повтори через 12 с"),
+    (errors.SessionRevokedError(request=None), "повторная авторизация"),
+    (errors.ForbiddenError(request=None, message="FORBIDDEN"), "Telegram отклонил"),
+])
+async def test_join_telegram_rejection_is_failed_and_logged_without_retry(
+    worker, acknowledgements, caplog, failure, expected,
+):
+    worker.client.get_entity.side_effect = failure
+    message = CommandMessage(
+        command_id=uuid4(), name="join_channel", payload={"channel": "@market_test"},
+    )
+    async with TestRabbitBroker(worker.broker):
+        result = await request_command(worker.broker, message)
+    assert result.status == "failed"
+    assert result.result is None
+    assert expected in result.error
+    acknowledgements.ack.assert_awaited_once()
+    acknowledgements.reject.assert_not_awaited()
+    assert str(message.command_id) in caplog.text
+    assert "name=join_channel" in caplog.text
+    assert type(failure).__name__ in caplog.text
+    assert expected in caplog.text
+
+
+@pytest.mark.parametrize("failure", [
+    ConnectionError("network"), errors.ServerError(request=None, message="INTERNAL"),
+    errors.TimedOutError(request=None, message="TIMEOUT"),
+])
+async def test_join_temporary_failure_is_retried_and_logs_traceback(
+    worker, acknowledgements, caplog, failure,
+):
+    worker.client.side_effect = [errors.UserNotParticipantError(request=None), failure, None]
+    message = CommandMessage(
+        command_id=uuid4(), name="join_channel", payload={"channel": "@market_test"},
+    )
+    async with TestRabbitBroker(worker.broker):
+        await worker.broker.publish(message, queue=COMMAND_QUEUE)
+        acknowledgements.reject.assert_awaited_once_with(requeue=True)
+        acknowledgements.ack.assert_not_awaited()
+        result = await request_command(worker.broker, message)
+    assert result.status == "done"
+    assert result.result["joined"] is True
+    acknowledgements.ack.assert_awaited_once()
+    assert any(record.exc_info and str(message.command_id) in record.message
+               for record in caplog.records)

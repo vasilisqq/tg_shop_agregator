@@ -9,6 +9,7 @@ import pytest
 from aio_pika import DeliveryMode
 from aio_pika.exceptions import DeliveryError
 from faststream.rabbit.message import RabbitMessage
+from telethon import errors
 
 from tg_market import command_worker, messaging
 from tg_market.command_worker import CommandWorker
@@ -182,3 +183,35 @@ async def test_unroutable_publication_raises_instead_of_reporting_success(rabbit
             {"test": True}, queue=f"tg_market_test_missing_{uuid4().hex}",
             persist=True, mandatory=True, timeout=5,
         )
+
+
+@pytest.mark.parametrize("outcome", [
+    errors.InviteRequestSentError(request=None), errors.FloodWaitError(request=None, capture=30),
+])
+async def test_join_approval_and_rate_limit_are_replied_without_redelivery(
+    rabbitmq, channel, outcome,
+):
+    message = CommandMessage(
+        command_id=uuid4(), name="join_channel", payload={"channel": "@market_test"},
+    )
+    async with consuming() as worker:
+        client = AsyncMock()
+        client.is_connected = lambda: True
+        client.get_entity.return_value = channel
+        client.side_effect = [errors.UserNotParticipantError(request=None), outcome]
+        worker.client = client
+        result = await request_command(rabbitmq.broker, message)
+        if isinstance(outcome, errors.InviteRequestSentError):
+            assert result.status == "done"
+            assert result.result["joined"] is False
+            assert result.result["request_sent"] is True
+        else:
+            assert result.status == "failed"
+            assert "30 с" in result.error
+        ping = await request_command(
+            rabbitmq.broker, CommandMessage(command_id=uuid4(), name="ping"),
+        )
+        assert ping.status == "done"
+        assert worker.handle_command.await_count == 2
+        failed = await rabbitmq.broker.declare_queue(rabbitmq.failed)
+        assert failed.declaration_result.message_count == 0

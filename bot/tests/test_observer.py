@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -103,3 +104,103 @@ async def test_ping_is_not_forwarded_as_feedback(make_harness, backend):
     assert not harness.messages(900)
     await harness.feed("Мой вопрос")
     assert len(harness.copies()) == 1
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("/join", "Укажи канал"),
+    ("/join   ", "Укажи канал"),
+    ("/join \t\n ", "Укажи канал"),
+    ("/join @first @second", "один канал"),
+])
+async def test_join_requires_one_argument_without_calling_api(
+    make_harness, backend, text, expected,
+):
+    harness = make_harness(api_url=backend.url)
+    await harness.feed(text)
+    assert expected in harness.messages()[-1].text
+    assert not backend.submissions
+
+
+@pytest.mark.parametrize("reference", [
+    "@market_test", "https://t.me/market_test", "https://t.me/+invite", "-1001234567890",
+])
+async def test_join_sends_one_command_and_logs_its_id(make_harness, backend, caplog, reference):
+    backend.response = {"status": "done", "result": {"joined": True, "channel": reference}}
+    harness = make_harness(api_url=backend.url)
+    with caplog.at_level(logging.INFO, logger="tg_market_bot.observer"):
+        await harness.feed(f"/join   {reference}  ")
+    assert "Смотритель подписан на канал" in harness.messages()[-1].text
+    assert reference in harness.messages()[-1].text
+    [submitted] = backend.submissions
+    assert UUID(submitted["command_id"])
+    assert submitted["name"] == "join_channel"
+    assert submitted["payload"] == {"channel": reference}
+    assert f"command_id={submitted['command_id']} name=join_channel: done" in caplog.text
+
+
+@pytest.mark.parametrize(("response", "expected"), [
+    (
+        {"status": "done", "result": {"joined": False, "request_sent": True}},
+        "Ожидается одобрение",
+    ),
+    (
+        {"status": "failed", "error": "Telegram ограничил запросы. Повтори через 30 с."},
+        "Повтори через 30 с.",
+    ),
+    ({"status": "failed"}, "Причина не указана"),
+    ({"status": "done", "result": {"joined": False}}, "некорректный результат"),
+    ({"status": "done", "result": {"joined": "true"}}, "некорректный результат"),
+    ({"status": "queued"}, "некорректный ответ"),
+    (
+        {"command_id": str(uuid4()), "status": "done", "result": {"joined": True}},
+        "некорректный ответ",
+    ),
+])
+async def test_join_does_not_report_pending_or_failed_as_joined(
+    make_harness, backend, response, expected,
+):
+    backend.response = response
+    harness = make_harness(api_url=backend.url)
+    await harness.feed("/join @market_test")
+    text = harness.messages()[-1].text
+    assert expected in text
+    assert "Смотритель подписан" not in text
+    assert len(backend.submissions) == 1
+
+
+@pytest.mark.parametrize(("status", "expected"), [
+    (422, "Некорректный username канала"),
+    (503, "RabbitMQ"),
+    (502, "некорректный ответ смотрителя"),
+    (500, "HTTP 500"),
+])
+async def test_join_reports_http_errors_and_keeps_bot_running(
+    make_harness, backend, caplog, status, expected,
+):
+    backend.post_status = status
+    backend.response = {"detail": "Некорректный username канала"}
+    harness = make_harness(api_url=backend.url)
+    await harness.feed("/join bad/channel")
+    assert expected in harness.messages()[-1].text
+    [submitted] = backend.submissions
+    assert f"command_id={submitted['command_id']} name=join_channel: HTTP {status}" in caplog.text
+    await harness.feed("/start")
+    assert "TG Market" in harness.messages()[-1].text
+
+
+@pytest.mark.parametrize("api_timeout", [False, True])
+async def test_join_timeout_does_not_resubmit_or_claim_failure(
+    make_harness, backend, caplog, api_timeout,
+):
+    if api_timeout:
+        backend.post_status = 504
+    else:
+        backend.reply_ready.clear()
+    harness = make_harness(api_url=backend.url, command_timeout=0.1)
+    await harness.feed("/join @market_test")
+    text = harness.messages()[-1].text
+    assert "Не удалось дождаться результата подписки" in text
+    assert "могла выполниться" in text
+    assert "Смотритель подписан" not in text
+    [submitted] = backend.submissions
+    assert f"command_id={submitted['command_id']} name=join_channel: таймаут" in caplog.text

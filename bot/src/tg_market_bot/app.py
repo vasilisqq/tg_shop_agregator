@@ -18,7 +18,8 @@ logger = logging.getLogger(__name__)
 
 COMMANDS = [
     BotCommand(command="start", description="Открыть TG Market"),
-    BotCommand(command="ping", description="Проверить сессию смотрителя")
+    BotCommand(command="ping", description="Проверить сессию смотрителя"),
+    BotCommand(command="join", description="Подписать смотрителя на канал"),
 ]
 
 

@@ -31,7 +31,8 @@ def test_channel_reference(value, kind, expected):
 @pytest.mark.parametrize(
     "value",
     [
-        "", "0", "-1234567890", "@user name", "https://example.com/market_test",
+        None, 123, [], {}, "   ", "", "0", "-1234567890", "@user name",
+        "https://example.com/market_test",
         "https://t.me/share/url?url=example.com", "https://t.me/market_test/not-a-post",
         "https://t.me/c/0/15", "https://t.me/c/1234567890/bad", "https://t.me/+",
     ],
