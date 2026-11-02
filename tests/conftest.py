@@ -87,9 +87,10 @@ async def database_settings(tmp_path, request):
 
 
 @pytest.fixture
-async def database(database_settings):
+async def database(database_settings, monkeypatch):
     await asyncio.to_thread(migrate, database_settings)
-    result = Database(database_settings)
+    monkeypatch.setattr("tg_market.db.database.settings", database_settings)
+    result = Database()
     try:
         yield result
     finally:

@@ -34,7 +34,7 @@ src/tg_market/
 ├── messaging.py           # Форматы команды/ответа, очереди, подключение и RPC
 ├── api.py                 # POST /commands: запрос смотрителю и готовый ответ
 ├── send_command.py        # Проверочный CLI-отправитель
-├── command_worker.py      # Подписчик FastStream и обработчики (сейчас ping)
+├── command_worker.py      # Подписчик FastStream, ping и join_channel
 └── app.py                 # Точка входа, сессия Telegram, запуск и остановка обработчика
 ```
 
@@ -94,6 +94,8 @@ src/tg_market/
 `messaging.request_command(broker, message)` объявляет постоянные очереди и вызывает встроенный `broker.request()`. FastStream использует RabbitMQ Direct Reply-To, а `CommandWorker.process()` возвращает `RabbitResponse` с `CommandResult`. Ответ содержит `command_id`, `status` (`done` или `failed`), `result` и `error`.
 
 Идентификатор задаёт отправитель; в `CommandMessage` он обязателен. Он связывает запрос, ответ и логи. Повтор с тем же UUID выполняет обработчик заново. `ValueError` возвращается как `failed`; неожиданная ошибка приводит к `reject(requeue=True)` и ограниченному повтору RabbitMQ.
+
+`join_channel` получает сущность канала через `resolve_channel(..., join=True)`, затем вызывает `ChannelService.register()` с ID из `utils.get_peer_id()`, названием и username. Сервис использует общий `db`; транзакция фиксируется до успешного RPC-ответа. Повторная доставка обновляет ту же запись по ID, сохраняя прогресс синхронизации. Ошибка БД вызывает повтор команды; отправленная заявка на одобрение возвращается с `joined=false` до этапа сохранения канала.
 
 FastStream подтверждает доставку после выполнения обработчика и отправки ответа. RabbitMQ ограничивает получение одной неподтверждённой командой (`prefetch_count=1`), выполняет повторы с задержкой и переносит исчерпавшие попытки сообщения в очередь ошибок.
 

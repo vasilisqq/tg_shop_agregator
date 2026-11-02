@@ -75,8 +75,20 @@ async def resolve_channel(client, value: str, *, join: bool = False, live: bool 
             target = invitation.chat if isinstance(invitation, types.ChatInvitePeek) else invitation
             if not getattr(target, "broadcast", False):
                 raise ValueError("Приглашение должно вести в вещательный канал")
-            result = await client(functions.messages.ImportChatInviteRequest(str(ref.value)))
-            entity = next((chat for chat in result.chats if isinstance(chat, types.Channel)), None)
+            try:
+                result = await client(functions.messages.ImportChatInviteRequest(str(ref.value)))
+            except errors.UserAlreadyParticipantError as exc:
+                # После параллельного вступления приглашение уже раскрывает сам канал.
+                invitation = await client(functions.messages.CheckChatInviteRequest(str(ref.value)))
+                if not isinstance(invitation, types.ChatInviteAlready):
+                    raise RuntimeError(
+                        "Telegram не вернул канал после подтверждения членства"
+                    ) from exc
+                entity = invitation.chat
+            else:
+                entity = next(
+                    (chat for chat in result.chats if isinstance(chat, types.Channel)), None,
+                )
         else:
             raise ValueError("Аккаунт ещё не в канале: вступи в Telegram или отправь /join боту")
     elif ref.kind == "id":
@@ -111,5 +123,9 @@ async def resolve_channel(client, value: str, *, join: bool = False, live: bool 
                     "Для live-событий аккаунт должен быть подписан на канал. "
                     "Вступи в Telegram или отправь /join боту."
                 ) from None
-            await client(functions.channels.JoinChannelRequest(entity))
+            try:
+                await client(functions.channels.JoinChannelRequest(entity))
+            except errors.UserAlreadyParticipantError:
+                # Сохраняем найденную сущность и при изменении членства между запросами.
+                pass
     return entity

@@ -8,15 +8,20 @@ import pytest
 from faststream.rabbit import TestRabbitBroker
 from faststream.rabbit.message import RabbitMessage
 from pydantic import ValidationError
-from telethon import errors, functions, types
+from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
+from telethon import errors, functions, types, utils
 
 from tg_market import send_command
 from tg_market.command_worker import CommandWorker
+from tg_market.db.models import Channel
 from tg_market.messaging import COMMAND_QUEUE, CommandMessage, create_broker, request_command
+from tg_market.repositories import ChannelRepository
 
 
 @pytest.fixture
-def worker(channel):
+def worker(channel, database, monkeypatch):
+    monkeypatch.setattr("tg_market.command_worker.db", database)
     client = AsyncMock()
     client.is_connected = lambda: True
     client.get_entity.return_value = channel
@@ -158,7 +163,7 @@ async def test_reusing_id_with_other_command_executes_the_new_handler(worker, ac
 
 
 async def test_repeated_join_checks_membership_without_joining_twice(
-    worker, acknowledgements, caplog,
+    worker, acknowledgements, caplog, database, channel,
 ):
     message = CommandMessage(
         command_id=uuid4(), name="join_channel", payload={"channel": " @market_test "},
@@ -171,6 +176,12 @@ async def test_repeated_join_checks_membership_without_joining_twice(
                 assert result.command_id == message.command_id
                 assert result.status == "done"
                 assert result.result == {"joined": True, "channel": "@market_test"}
+                async with database.session() as session:
+                    [saved] = (await session.scalars(select(Channel))).all()
+                    assert saved.id == utils.get_peer_id(channel)
+                    assert saved.title == channel.title
+                    assert saved.username == channel.username
+                channel.title = "Обновлённое название канала"
     assert [type(call.args[0]) for call in worker.client.await_args_list] == [
         functions.channels.GetParticipantRequest,
         functions.channels.JoinChannelRequest,
@@ -182,9 +193,9 @@ async def test_repeated_join_checks_membership_without_joining_twice(
 
 
 @pytest.mark.parametrize("reference", ["@market_test", "https://t.me/+invite"])
-@pytest.mark.parametrize("outcome", ["joined", "already_joined", "request_sent"])
+@pytest.mark.parametrize("outcome", ["joined", "already_joined", "existing_member", "request_sent"])
 async def test_join_returns_success_or_pending_approval(
-    worker, channel, acknowledgements, reference, outcome,
+    worker, channel, acknowledgements, reference, outcome, database,
 ):
     joined = SimpleNamespace(chats=[channel])
     if outcome == "already_joined":
@@ -192,16 +203,23 @@ async def test_join_returns_success_or_pending_approval(
     elif outcome == "request_sent":
         joined = errors.InviteRequestSentError(request=None)
     if reference.startswith("https://"):
+        channel.username = None
         worker.client.side_effect = [
             types.ChatInvite(
                 title="Канал", photo=types.PhotoEmpty(1), participants_count=2,
                 color=0, broadcast=True,
             ),
-            joined, None,
+            joined,
+            *([types.ChatInviteAlready(channel)] if outcome == "already_joined" else []),
+            None,
         ]
+        if outcome == "existing_member":
+            worker.client.side_effect = [types.ChatInviteAlready(channel), None]
         join_request = functions.messages.ImportChatInviteRequest
     else:
         worker.client.side_effect = [errors.UserNotParticipantError(request=None), joined]
+        if outcome == "existing_member":
+            worker.client.side_effect = [None]
         join_request = functions.channels.JoinChannelRequest
     message = CommandMessage(
         command_id=uuid4(), name="join_channel", payload={"channel": reference},
@@ -212,7 +230,17 @@ async def test_join_returns_success_or_pending_approval(
     assert result.result["joined"] is (outcome != "request_sent")
     assert result.result.get("request_sent", False) is (outcome == "request_sent")
     requests = [call.args[0] for call in worker.client.await_args_list]
-    assert sum(isinstance(request, join_request) for request in requests) == 1
+    assert sum(isinstance(request, join_request) for request in requests) == (
+        0 if outcome == "existing_member" else 1
+    )
+    async with database.session() as session:
+        saved = await session.get(Channel, utils.get_peer_id(channel))
+        if outcome == "request_sent":
+            assert saved is None
+        else:
+            assert saved is not None
+            assert saved.title == channel.title
+            assert saved.username == channel.username
     acknowledgements.ack.assert_awaited_once()
     acknowledgements.reject.assert_not_awaited()
 
@@ -249,7 +277,7 @@ async def test_join_invalid_payload_is_failed_without_telegram_calls(
     (errors.ForbiddenError(request=None, message="FORBIDDEN"), "Telegram отклонил"),
 ])
 async def test_join_telegram_rejection_is_failed_and_logged_without_retry(
-    worker, acknowledgements, caplog, failure, expected,
+    worker, acknowledgements, caplog, failure, expected, database, channel,
 ):
     worker.client.get_entity.side_effect = failure
     message = CommandMessage(
@@ -266,6 +294,8 @@ async def test_join_telegram_rejection_is_failed_and_logged_without_retry(
     assert "name=join_channel" in caplog.text
     assert type(failure).__name__ in caplog.text
     assert expected in caplog.text
+    async with database.session() as session:
+        assert await session.get(Channel, utils.get_peer_id(channel)) is None
 
 
 @pytest.mark.parametrize("failure", [
@@ -289,3 +319,40 @@ async def test_join_temporary_failure_is_retried_and_logs_traceback(
     acknowledgements.ack.assert_awaited_once()
     assert any(record.exc_info and str(message.command_id) in record.message
                for record in caplog.records)
+
+
+async def test_join_database_failure_rolls_back_and_redelivery_saves_without_rejoining(
+    worker, acknowledgements, database, channel, monkeypatch,
+):
+    upsert = ChannelRepository.upsert
+
+    async def interrupted(repository, *args):
+        await upsert(repository, *args)
+        raise OperationalError("INSERT", {}, ConnectionError("database connection lost"))
+
+    monkeypatch.setattr(ChannelRepository, "upsert", interrupted)
+    worker.client.side_effect = [errors.UserNotParticipantError(request=None), None, None]
+    message = CommandMessage(
+        command_id=uuid4(), name="join_channel", payload={"channel": "@market_test"},
+    )
+    async with TestRabbitBroker(worker.broker):
+        await worker.broker.publish(message, queue=COMMAND_QUEUE)
+        acknowledgements.ack.assert_not_awaited()
+        acknowledgements.reject.assert_awaited_once_with(requeue=True)
+        async with database.session() as session:
+            assert await session.get(Channel, utils.get_peer_id(channel)) is None
+
+        monkeypatch.setattr(ChannelRepository, "upsert", upsert)
+        result = await request_command(worker.broker, message)
+        assert result.status == "done"
+        assert result.result["joined"] is True
+        acknowledgements.ack.assert_awaited_once()
+        async with database.session() as session:
+            [saved] = (await session.scalars(select(Channel))).all()
+            assert saved.id == utils.get_peer_id(channel)
+            assert saved.title == channel.title
+    assert [type(call.args[0]) for call in worker.client.await_args_list] == [
+        functions.channels.GetParticipantRequest,
+        functions.channels.JoinChannelRequest,
+        functions.channels.GetParticipantRequest,
+    ]

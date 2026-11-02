@@ -7,17 +7,19 @@ import pytest
 from aio_pika.exceptions import AMQPConnectionError
 from faststream.rabbit import TestRabbitBroker
 from httpx import ASGITransport, AsyncClient
-from telethon import errors
+from telethon import errors, utils
 
 from tg_market import api, messaging
 from tg_market.command_worker import CommandWorker
+from tg_market.db.models import Channel
 from tg_market.messaging import CommandMessage, create_broker
 
 
 @pytest.fixture
-async def environment(monkeypatch):
+async def environment(monkeypatch, database):
     broker = create_broker()
     monkeypatch.setattr(api, "create_broker", lambda: broker)
+    monkeypatch.setattr("tg_market.command_worker.db", database)
     worker = CommandWorker(SimpleNamespace(is_connected=lambda: True))
     worker.handle_command = AsyncMock(wraps=worker.handle_command)
     async with TestRabbitBroker(broker, worker.broker), api.lifespan(api.app):
@@ -119,7 +121,7 @@ async def test_invalid_join_is_rejected_before_delivery(environment, payload, ca
 @pytest.mark.parametrize("reference", [
     "@market_test", "https://t.me/market_test", "-1001234567890",
 ])
-async def test_join_is_delivered_with_the_supported_name(environment, channel, reference):
+async def test_join_is_delivered_with_the_supported_name(environment, channel, reference, database):
     client = AsyncMock()
     client.get_entity.return_value = channel
     client.side_effect = [errors.UserNotParticipantError(request=None), None]
@@ -133,6 +135,11 @@ async def test_join_is_delivered_with_the_supported_name(environment, channel, r
         "command_id": str(message.command_id), "status": "done",
         "result": {"joined": True, "channel": reference}, "error": None,
     }
+    async with database.session() as session:
+        saved = await session.get(Channel, utils.get_peer_id(channel))
+        assert saved is not None
+        assert saved.title == channel.title
+        assert saved.username == channel.username
 
 
 @pytest.mark.parametrize("failure", [

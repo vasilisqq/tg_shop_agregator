@@ -3,8 +3,9 @@ import logging
 from faststream import AckPolicy
 from faststream.exceptions import RejectMessage
 from faststream.rabbit import RabbitResponse
-from telethon import errors
+from telethon import errors, utils
 
+from tg_market.db.database import db
 from tg_market.messaging import (
     COMMAND_QUEUE,
     CommandMessage,
@@ -12,6 +13,7 @@ from tg_market.messaging import (
     create_broker,
     declare_command_queues,
 )
+from tg_market.services import ChannelService
 from tg_market.telegram.references import resolve_channel
 
 logger = logging.getLogger(__name__)
@@ -22,6 +24,7 @@ class CommandWorker:
 
     def __init__(self, client):
         self.client = client
+        self.channel_service = ChannelService(db)
         self.broker = create_broker()
         self.broker.subscriber(
             COMMAND_QUEUE, ack_policy=AckPolicy.REJECT_ON_ERROR,
@@ -83,10 +86,7 @@ class CommandWorker:
 
     async def join_channel(self, channel: str) -> dict:
         try:
-            await resolve_channel(self.client, channel, join=True)
-        except errors.UserAlreadyParticipantError:
-            # Членство могло измениться между проверкой и запросом вступления.
-            pass
+            entity = await resolve_channel(self.client, channel, join=True)
         except errors.InviteRequestSentError:
             return {"joined": False, "request_sent": True, "channel": channel.strip()}
         except (errors.FloodWaitError, errors.FloodPremiumWaitError) as exc:
@@ -121,4 +121,7 @@ class CommandWorker:
             ) from exc
         except (errors.BadRequestError, errors.ForbiddenError, errors.NotFoundError) as exc:
             raise ValueError(f"Telegram отклонил вступление: {type(exc).__name__}.") from exc
+        channel_id = utils.get_peer_id(entity)
+        await self.channel_service.register(channel_id, entity.title, entity.username)
+        logger.info("Канал сохранён в БД: channel_id=%s, username=%s", channel_id, entity.username)
         return {"joined": True, "channel": channel.strip()}
