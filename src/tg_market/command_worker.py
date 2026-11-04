@@ -25,6 +25,11 @@ class CommandWorker:
     def __init__(self, client):
         self.client = client
         self.channel_service = ChannelService(db)
+        self.message_service = MessageService(db)
+        self.observer = Observer(self.client, [], 
+            channel_service=self.channel_service, 
+            message_service=self.message_service
+        )
         self.broker = create_broker()
         self.broker.subscriber(
             COMMAND_QUEUE, ack_policy=AckPolicy.REJECT_ON_ERROR,
@@ -86,6 +91,7 @@ class CommandWorker:
 
     async def join_channel(self, channel: str) -> dict:
         try:
+            # получаем канал, в который вступили
             entity = await resolve_channel(self.client, channel, join=True)
         except errors.InviteRequestSentError:
             return {"joined": False, "request_sent": True, "channel": channel.strip()}
@@ -121,7 +127,11 @@ class CommandWorker:
             ) from exc
         except (errors.BadRequestError, errors.ForbiddenError, errors.NotFoundError) as exc:
             raise ValueError(f"Telegram отклонил вступление: {type(exc).__name__}.") from exc
+        # получаем реальный id канала
         channel_id = utils.get_peer_id(entity)
+        # добавляем канал в базу данных
         await self.channel_service.register(channel_id, entity.title, entity.username)
         logger.info("Канал сохранён в БД: channel_id=%s, username=%s", channel_id, entity.username)
+        await observer.synchronize_history(entity)
+        # возвращаем в rabbit уведомление об успешном вступлении в канал
         return {"joined": True, "channel": channel.strip()}

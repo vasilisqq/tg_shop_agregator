@@ -6,7 +6,7 @@ from collections.abc import Callable
 from telethon import errors, events, types, utils
 
 from tg_market.services import ChannelService, MessageService
-from tg_market.telegram.post import Post
+from tg_market.telegram.post import start_thread, queue_put, queue_posts
 from tg_market.telegram.records import ObservedEvent, deletion, snapshot, utcnow
 
 logger = logging.getLogger(__name__)
@@ -283,3 +283,37 @@ class Observer:
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             self.failure.cancel()
+
+    async def process_history(self, channel):
+        items = []
+        grouped_id = None
+
+        async for message in client.iter_messages(channel, reverse=True):
+            """Прочитать одиночное сообщение или альбом и собрать объект Post."""
+            started = utcnow()
+            if not isinstance(
+                message, (types.Message, types.MessageService, types.MessageEmpty)
+            ):
+                raise RuntimeError("Telegram вернул неподдержанный тип сообщения")
+            if not isinstance(message, types.Message) or message.id == 1:
+                continue
+            # Следующий обычный пост с другой группой — граница последнего альбома.
+            if items and message.grouped_id != grouped_id:
+                queue_put(items)
+            grouped_id = message.grouped_id
+            if message.edit_date and message.edit_date > started:
+                #TODO перебор сообщений для медиа альбома
+            # items.append(snapshot(message, channel, origin="latest", read_started_at=started))
+            items.append(message)
+            if grouped_id is None:
+                last_message_id = message.id
+                queue_put(items)
+        queue_put(items)
+
+    async def synchronize_history(self, channel):
+        start_thread()
+        await self.process_history(channel)
+        queue_posts.join()
+        #TODO через рабит отправка результата синхронизации
+
+
