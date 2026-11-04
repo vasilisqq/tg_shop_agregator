@@ -14,12 +14,12 @@ def test_bot_configuration_is_independent_of_observer(tmp_path):
     dotenv.write_text(
         f"TG_BOT_TOKEN={TOKEN}\n"
         "TG_API_ID=invalid\nTG_API_HASH=invalid\nTG_DATABASE_URL=invalid\n"
-        "TG_SESSION_PATH=/missing/account.session\nTG_BOT_ADMIN_CHAT_ID=\n",
+        "TG_SESSION_PATH=/missing/account.session\nTG_BOT_MINI_APP_URL=\n",
         encoding="utf-8",
     )
     settings = BotSettings(_env_file=dotenv)
     assert settings.token.get_secret_value() == TOKEN
-    assert settings.admin_chat_id is None
+    assert settings.mini_app_url is None
     assert TOKEN not in repr(settings)
     assert not any(name == "telethon" or name.startswith("tg_market.") for name in sys.modules)
 
@@ -28,7 +28,6 @@ def test_bot_configuration_is_independent_of_observer(tmp_path):
     {"token": "private-invalid-token"},
     {"mini_app_url": "http://mini.example/"},
     {"mini_app_url": "https://owner:private-password@mini.example/"},
-    {"admin_chat_id": 0},
 ])
 def test_invalid_settings_are_rejected_without_exposing_secrets(values):
     with pytest.raises(ValidationError) as caught:

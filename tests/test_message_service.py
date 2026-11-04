@@ -8,7 +8,6 @@ from sqlalchemy.exc import IntegrityError
 from telethon import utils
 
 from tg_market.db.models import Event
-from tg_market.repositories import EventRepository
 from tg_market.services import MessageService
 from tg_market.telegram.records import deletion, snapshot, utcnow
 
@@ -27,7 +26,13 @@ async def test_journal_is_idempotent_and_edit_order_is_monotonic(
     assert rows[0]["message"]["text"] == "Теперь 60 € @seller"
     assert rows[0]["revision"] == 2
     async with database.session() as session:
-        assert await session.scalar(select(func.count()).select_from(Event)) == 3
+        journal = {event.id: (event.applied, event.reason)
+                   for event in await session.scalars(select(Event))}
+        assert journal == {
+            first.key: (True, "created"),
+            edited.key: (True, "updated"),
+            old.key: (False, "older_pts"),
+        }
 
 
 async def test_deletion_is_peer_scoped_and_prevents_resurrection(
@@ -118,13 +123,16 @@ async def test_failure_after_flush_rolls_back_both_repositories(
 ):
     await message_service.ingest(snapshot(make_message(), channel, origin="live_new", pts=1))
 
-    async def fail_after_flush(repository, event_id, *, applied, reason):
-        await repository.session.flush()
-        raise RuntimeError("Failed to finish the journal entry")
+    ingest = message_service.ingest_in_session
 
-    monkeypatch.setattr(EventRepository, "record_result", fail_after_flush)
+    async def fail_after_flush(session, item):
+        await ingest(session, item)
+        await session.flush()
+        raise RuntimeError("Failed after flushing the event and snapshot")
+
+    monkeypatch.setattr(message_service, "ingest_in_session", fail_after_flush)
     edited = snapshot(make_message(text="Changed"), channel, origin="live_edit", pts=2)
-    with pytest.raises(RuntimeError, match="journal entry"):
+    with pytest.raises(RuntimeError, match="after flushing"):
         await message_service.ingest(edited)
 
     rows = await message_service.list_messages()

@@ -7,6 +7,8 @@ from tg_market.db.models.base import Base
 
 
 class Event(Base):
+    """Журнал наблюдений с решением об их применении к текущей версии сообщения."""
+
     __tablename__ = "telegram_events"
     __table_args__ = (Index("ix_telegram_events_message", "channel_id", "message_id"),)
 

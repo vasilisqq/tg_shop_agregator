@@ -58,7 +58,7 @@ async def test_user_session_is_exclusive_and_lock_is_released(tmp_path, monkeypa
             return self
 
         async def get_me(self):
-            return SimpleNamespace(id=1, bot=False)
+            return SimpleNamespace(id=1, username="observer", bot=False)
 
         async def disconnect(self):
             self.closed = True
@@ -82,7 +82,8 @@ async def test_user_session_is_exclusive_and_lock_is_released(tmp_path, monkeypa
 async def test_client_surfaces_flood_wait_without_sleeping(tmp_path, monkeypatch):
     monkeypatch.setattr(TelegramClient, "start", AsyncMock())
     monkeypatch.setattr(
-        TelegramClient, "get_me", AsyncMock(return_value=SimpleNamespace(id=1, bot=False)),
+        TelegramClient, "get_me",
+        AsyncMock(return_value=SimpleNamespace(id=1, username="observer", bot=False)),
     )
     settings = Settings(
         _env_file=None, api_id=123, api_hash="a" * 32, session_path=tmp_path / "account",

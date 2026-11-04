@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "telethon>=1.40,<2",
+    "pydantic>=2.10,<3",
     "pydantic-settings>=2.10,<3",
     "sqlalchemy[asyncio]>=2.0.40,<3",
     "alembic>=1.16,<2",

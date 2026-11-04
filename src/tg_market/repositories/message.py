@@ -1,7 +1,9 @@
+from uuid import UUID
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tg_market.db.models import Message
+from tg_market.db.models import Message, PostMessage
 
 
 class MessageRepository:
@@ -15,8 +17,19 @@ class MessageRepository:
             Message, (channel_id, message_id), with_for_update=for_update,
         )
 
-    def add(self, message: Message) -> None:
-        self.session.add(message)
+    async def for_post(self, post_id: UUID) -> list[Message]:
+        """Все связанные сообщения, включая маркеры удаления."""
+        query = select(Message).join(PostMessage).where(PostMessage.post_id == post_id)
+        return list(await self.session.scalars(query.order_by(Message.message_id)))
+
+    async def unlinked_for_group(self, channel_id: int, grouped_id: int) -> list[int]:
+        """Подхватить снимки альбома, полученные до первого сохранения публикации."""
+        query = select(Message.message_id).outerjoin(PostMessage).where(
+            Message.channel_id == channel_id,
+            Message.payload["grouped_id"].as_string() == str(grouped_id),
+            PostMessage.post_id.is_(None),
+        )
+        return list(await self.session.scalars(query))
 
     async def active_ids(self, channel_id: int) -> list[int]:
         result = await self.session.scalars(select(Message.message_id).where(

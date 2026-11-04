@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -42,28 +41,20 @@ def test_reject_non_channel_references(value):
         parse_channel_reference(value)
 
 
-async def test_numeric_id_populates_entity_from_dialogs(channel):
-    async def dialogs():
-        yield SimpleNamespace(entity=channel)
-
+async def test_unknown_numeric_id_explains_how_to_resolve_channel():
     client = AsyncMock()
     client.get_entity.side_effect = ValueError("No access hash in session")
-    client.iter_dialogs = dialogs
-    assert await resolve_channel(client, "-1001234567890") is channel
+    with pytest.raises(ValueError, match="Используй @username или пригласительную ссылку"):
+        await resolve_channel(client, "-1001234567890")
+    client.iter_dialogs.assert_not_called()
 
 
-@pytest.mark.parametrize("join", [False, True])
-async def test_live_membership_requires_explicit_join(channel, join):
+async def test_join_subscribes_if_not_a_member(channel):
     client = AsyncMock()
     client.get_entity.return_value = channel
     client.side_effect = [errors.UserNotParticipantError(request=None), None]
-    if join:
-        assert await resolve_channel(client, "@market_test", live=True, join=True) is channel
-        assert isinstance(client.call_args.args[0], functions.channels.JoinChannelRequest)
-    else:
-        with pytest.raises(ValueError, match="подписан"):
-            await resolve_channel(client, "@market_test", live=True)
-        assert client.call_count == 1
+    assert await resolve_channel(client, "@market_test", join=True) is channel
+    assert isinstance(client.call_args.args[0], functions.channels.JoinChannelRequest)
 
 
 async def test_group_invite_is_not_joined():

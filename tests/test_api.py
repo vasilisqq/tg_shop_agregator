@@ -1,6 +1,6 @@
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -13,14 +13,20 @@ from tg_market import api, messaging
 from tg_market.command_worker import CommandWorker
 from tg_market.db.models import Channel
 from tg_market.messaging import CommandMessage, create_broker
+from tg_market.schemas import HistorySyncResult
 
 
 @pytest.fixture
-async def environment(monkeypatch, database):
+async def environment(monkeypatch, database, channel):
     broker = create_broker()
     monkeypatch.setattr(api, "create_broker", lambda: broker)
     monkeypatch.setattr("tg_market.command_worker.db", database)
-    worker = CommandWorker(SimpleNamespace(is_connected=lambda: True))
+    telegram = AsyncMock()
+    telegram.is_connected = lambda: True
+    telegram.get_entity.return_value = channel
+    telegram.get_messages.return_value = []
+    telegram.iter_messages = MagicMock()
+    worker = CommandWorker(telegram)
     worker.handle_command = AsyncMock(wraps=worker.handle_command)
     async with TestRabbitBroker(broker, worker.broker), api.lifespan(api.app):
         async with AsyncClient(
@@ -122,10 +128,8 @@ async def test_invalid_join_is_rejected_before_delivery(environment, payload, ca
     "@market_test", "https://t.me/market_test", "-1001234567890",
 ])
 async def test_join_is_delivered_with_the_supported_name(environment, channel, reference, database):
-    client = AsyncMock()
-    client.get_entity.return_value = channel
+    client = environment.worker.client
     client.side_effect = [errors.UserNotParticipantError(request=None), None]
-    environment.worker.client = client
     message = CommandMessage(
         command_id=uuid4(), name="join_channel", payload={"channel": reference},
     )
@@ -133,7 +137,13 @@ async def test_join_is_delivered_with_the_supported_name(environment, channel, r
     assert response.status_code == 200
     assert response.json() == {
         "command_id": str(message.command_id), "status": "done",
-        "result": {"joined": True, "channel": reference}, "error": None,
+        "result": {
+            "joined": True, "channel": reference,
+            "synchronization": {
+                "channel_id": str(utils.get_peer_id(channel)), "posts_count": 0,
+                "messages_count": 0, "last_message_id": 0,
+            },
+        }, "error": None,
     }
     async with database.session() as session:
         saved = await session.get(Channel, utils.get_peer_id(channel))
@@ -146,10 +156,8 @@ async def test_join_is_delivered_with_the_supported_name(environment, channel, r
     errors.InviteRequestSentError(request=None), errors.FloodWaitError(request=None, capture=30),
 ])
 async def test_join_telegram_outcome_is_returned_in_http_response(environment, channel, failure):
-    client = AsyncMock()
-    client.get_entity.return_value = channel
+    client = environment.worker.client
     client.side_effect = [errors.UserNotParticipantError(request=None), failure]
-    environment.worker.client = client
     message = CommandMessage(
         command_id=uuid4(), name="join_channel", payload={"channel": "@market_test"},
     )
@@ -164,3 +172,36 @@ async def test_join_telegram_outcome_is_returned_in_http_response(environment, c
     else:
         assert body["status"] == "failed"
         assert "30 с" in body["error"]
+
+
+async def test_join_rpc_waits_for_history_beyond_the_short_command_timeout(
+    environment, channel, monkeypatch,
+):
+    syncing, release = asyncio.Event(), asyncio.Event()
+
+    async def synchronize(_channel):
+        syncing.set()
+        await release.wait()
+        return HistorySyncResult(
+            channel_id=utils.get_peer_id(channel), posts_count=0, messages_count=0,
+            last_message_id=0,
+        )
+
+    monkeypatch.setattr(environment.worker.observer, "synchronize_history", synchronize)
+    monkeypatch.setattr(messaging.settings, "command_timeout", 0.01)
+    monkeypatch.setattr(messaging.settings, "history_sync_timeout", 2)
+    message = CommandMessage(
+        command_id=uuid4(), name="join_channel", payload={"channel": "@market_test"},
+    )
+    task = asyncio.create_task(
+        environment.client.post("/commands", json=message.model_dump(mode="json")),
+    )
+    try:
+        await asyncio.wait_for(syncing.wait(), timeout=1)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=0.05)
+    finally:
+        release.set()
+        response = await task
+    assert response.status_code == 200
+    assert response.json()["result"]["synchronization"]["posts_count"] == 0

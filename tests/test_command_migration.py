@@ -15,7 +15,9 @@ from tg_market.db.migrate import migrate
 from tg_market.db.models import Base, Channel, Event, Message
 
 
-@pytest.mark.parametrize("previous", ["2c7d74797ead", "8a1c4e6f203b", "e42d91b8a603"])
+@pytest.mark.parametrize("previous", [
+    "2c7d74797ead", "8a1c4e6f203b", "e42d91b8a603", "f53a20c7d914",
+])
 async def test_command_journal_is_removed_and_telegram_data_survives(database_settings, previous):
     config = Config()
     config.set_main_option(
@@ -47,6 +49,7 @@ async def test_command_journal_is_removed_and_telegram_data_survives(database_se
             saved = {
                 table.name: (await connection.execute(select(table))).all()
                 for table in Base.metadata.sorted_tables
+                if table.name in previous_schema.tables
             }
 
         await asyncio.to_thread(migrate, database_settings)
@@ -65,7 +68,11 @@ async def test_command_journal_is_removed_and_telegram_data_survives(database_se
                 for fk in foreign_keys
             )
             for table in Base.metadata.sorted_tables:
-                assert (await connection.execute(select(table))).all() == saved[table.name]
+                assert (await connection.execute(select(table))).all() == saved.get(table.name, [])
+            differences = await connection.run_sync(
+                lambda sync: compare_metadata(MigrationContext.configure(sync), Base.metadata),
+            )
+            assert differences == []
 
         if previous == "e42d91b8a603":
             await asyncio.to_thread(command.downgrade, config, previous)

@@ -4,9 +4,8 @@ Revision ID: 2c7d74797ead
 Revises: 
 """
 
-from alembic import op
 import sqlalchemy as sa
-
+from alembic import op
 
 revision = '2c7d74797ead'
 down_revision = None
@@ -39,7 +38,9 @@ def upgrade():
     sa.ForeignKeyConstraint(['channel_id'], ['telegram_channels.id'], ),
     sa.PrimaryKeyConstraint('id')
     )
-    op.create_index('ix_telegram_events_message', 'telegram_events', ['channel_id', 'message_id'], unique=False)
+    op.create_index(
+        'ix_telegram_events_message', 'telegram_events', ['channel_id', 'message_id'], unique=False,
+    )
     op.create_table('telegram_messages',
     sa.Column('channel_id', sa.BigInteger(), nullable=False),
     sa.Column('message_id', sa.Integer(), nullable=False),
@@ -55,7 +56,9 @@ def upgrade():
     sa.ForeignKeyConstraint(['channel_id'], ['telegram_channels.id'], ),
     sa.PrimaryKeyConstraint('channel_id', 'message_id')
     )
-    op.create_index('ix_telegram_messages_observed', 'telegram_messages', ['observed_at'], unique=False)
+    op.create_index(
+        'ix_telegram_messages_observed', 'telegram_messages', ['observed_at'], unique=False,
+    )
     # ### end Alembic commands ###
 
 

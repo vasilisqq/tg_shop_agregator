@@ -3,13 +3,14 @@ from datetime import timedelta
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from telethon import errors, types, utils
 
-from tg_market.db.models import Event
+from tg_market.db.models import Channel, Event
+from tg_market.schemas import PostData
+from tg_market.services import ChannelService
 from tg_market.telegram.observer import Observer, telegram_call
-from tg_market.telegram.post import Post
-from tg_market.telegram.records import snapshot
+from tg_market.telegram.records import snapshot, utcnow
 
 
 class FakeTelegram:
@@ -21,9 +22,11 @@ class FakeTelegram:
         self.stopped = False
 
     async def get_entity(self, _channel):
+        assert utils.get_peer_id(_channel) == utils.get_peer_id(self.channel)
         return self.channel
 
     async def get_messages(self, _channel, *, ids=None, limit=100, min_id=0, max_id=0, offset_id=0):
+        assert utils.get_peer_id(_channel) == utils.get_peer_id(self.channel)
         if ids is not None:
             return [self.messages.get(message_id) for message_id in ids]
         return [
@@ -32,6 +35,12 @@ class FakeTelegram:
             and (not max_id or message_id < max_id)
             and (not offset_id or message_id < offset_id)
         ][:limit]
+
+    async def iter_messages(self, _channel, *, reverse=False, min_id=0, max_id=0):
+        assert utils.get_peer_id(_channel) == utils.get_peer_id(self.channel)
+        for message_id, message in sorted(self.messages.items(), reverse=not reverse):
+            if message_id > min_id and (not max_id or message_id < max_id):
+                yield message
 
     def add_event_handler(self, callback, _builder):
         self.handler = callback
@@ -54,10 +63,10 @@ class FakeTelegram:
 
 
 @pytest.fixture
-def make_observer(channel, channel_service, message_service):
+def make_observer(channel_service, post_service):
     def factory(client):
         return Observer(
-            client, [channel], channel_service=channel_service, message_service=message_service,
+            client, channel_service=channel_service, post_service=post_service,
         )
     return factory
 
@@ -75,7 +84,7 @@ async def test_latest_read_saves_one_parsed_post_and_preserves_history_checkpoin
     post = await observer.synchronize_latest(channel)
     await observer.synchronize_latest(channel)
 
-    assert isinstance(post, Post)
+    assert isinstance(post, PostData)
     assert post.channel_id == channel_id
     assert post.grouped_id is None
     assert post.message_ids == (5,)
@@ -151,7 +160,8 @@ async def test_latest_album_saves_all_photos_and_its_own_caption(
     get_messages = client.get_messages
 
     async def short_page(*args, **kwargs):
-        return (await get_messages(*args, **kwargs))[:2]
+        messages = await get_messages(*args, **kwargs)
+        return messages if kwargs.get("ids") is not None else messages[:2]
 
     # Короткие страницы и пропуски ID не должны обрезать альбом.
     client.get_messages = short_page
@@ -162,7 +172,7 @@ async def test_latest_album_saves_all_photos_and_its_own_caption(
     post = await observer.synchronize_latest(channel)
     await observer.synchronize_latest(channel)
 
-    assert isinstance(post, Post)
+    assert isinstance(post, PostData)
     assert post.grouped_id == grouped_id
     assert post.message_ids == (3, 5, 7)
     assert post.text == (caption if caption_id is not None else "")
@@ -286,7 +296,132 @@ async def test_peerless_delete_cannot_delete_channel_messages(
     assert (await message_service.list_messages(include_deleted=True))[0]["deleted"]
 
 
-@pytest.mark.parametrize("failure", ["wrong_id", "incomplete", "access"])
+async def test_live_updates_follow_database_registration_without_restart(
+    make_observer, message_service, database, channel, make_message,
+):
+    observer = make_observer(FakeTelegram(channel))
+    channel_id = utils.get_peer_id(channel)
+    updates = [
+        types.UpdateNewChannelMessage(make_message(), pts=1, pts_count=1),
+        types.UpdateEditChannelMessage(make_message(text="Продано"), pts=2, pts_count=1),
+        types.UpdateDeleteChannelMessages(
+            channel_id=channel.id, messages=[1], pts=3, pts_count=1,
+        ),
+    ]
+    # Изменения реестра после создания Observer сразу влияют на обработку обновлений.
+    async with database.transaction() as session:
+        await session.execute(delete(Channel).where(Channel.id == channel_id))
+    for update in updates:
+        await observer.on_update(update)
+    assert await message_service.list_messages(include_deleted=True) == []
+    async with database.session() as session:
+        assert await session.scalar(select(func.count()).select_from(Event)) == 0
+
+    await ChannelService(database).register(channel_id, channel.title, channel.username)
+    await observer.on_update(updates[0])
+    assert await message_service.active_ids(channel_id) == [1]
+    await observer.on_update(updates[1])
+    assert (await message_service.list_messages())[0]["message"]["text"] == "Продано"
+    await observer.on_update(updates[2])
+    assert (await message_service.list_messages(include_deleted=True))[0]["deleted"]
+
+
+@pytest.mark.parametrize("username", ["renamed_market", None])
+async def test_live_update_uses_current_database_metadata(
+    make_observer, message_service, channel_service, channel, make_message, username,
+):
+    client = FakeTelegram(channel)
+    client.get_entity = AsyncMock(wraps=client.get_entity)
+    client.get_messages = AsyncMock(wraps=client.get_messages)
+    observer = make_observer(client)
+    await observer.on_update(types.UpdateNewChannelMessage(make_message(), pts=1, pts_count=1))
+
+    channel_id = utils.get_peer_id(channel)
+    await channel_service.register(channel_id, "Новое название", username)
+    await observer.on_update(types.UpdateEditChannelMessage(
+        make_message(text="Продано"), pts=2, pts_count=1,
+    ))
+
+    [row] = await message_service.list_messages()
+    assert row["channel_id"] == str(channel_id)
+    assert row["message"]["text"] == "Продано"
+    prefix = f"https://t.me/{username}" if username else f"https://t.me/c/{channel.id}"
+    assert row["message"]["source_url"] == f"{prefix}/1"
+    assert channel.username == "market_test"
+    client.get_entity.assert_not_awaited()
+    client.get_messages.assert_not_awaited()
+
+
+async def test_ambiguous_live_update_rereads_by_peer_id_with_database_metadata(
+    make_observer, message_service, channel_service, channel, make_message,
+):
+    # У правки и снимка одинаковая дата без общего pts: нужно прочитать актуальное сообщение.
+    await message_service.ingest(snapshot(make_message(), channel, origin="history"))
+    edited = make_message(text="Продано")
+    client = FakeTelegram(channel, [edited])
+    client.get_messages = AsyncMock(wraps=client.get_messages)
+    observer = make_observer(client)
+    channel_id = utils.get_peer_id(channel)
+    await channel_service.register(channel_id, channel.title, None)
+
+    await observer.on_update(types.UpdateEditChannelMessage(edited, pts=2, pts_count=1))
+
+    client.get_messages.assert_awaited_once_with(channel_id, ids=[1])
+    [row] = await message_service.list_messages()
+    assert row["message"]["text"] == "Продано"
+    assert row["message"]["source_url"] == f"https://t.me/c/{channel.id}/1"
+
+
+async def test_periodic_sync_picks_up_channels_registered_between_passes(
+    make_observer, message_service, channel_service, database, channel, make_message,
+):
+    other = types.Channel(
+        id=channel.id + 1, title="Другой канал", photo=types.ChatPhotoEmpty(), date=channel.date,
+        username="other_market", broadcast=True, access_hash=43,
+    )
+    channel_id, other_id = utils.get_peer_id(channel), utils.get_peer_id(other)
+    sources = {
+        channel_id: FakeTelegram(channel, [make_message(1)]),
+        other_id: FakeTelegram(other, [make_message(2, peer_id=types.PeerChannel(other.id))]),
+    }
+    client = FakeTelegram(channel)
+
+    async def get_entity(peer_id):
+        assert isinstance(peer_id, int)
+        return sources[peer_id].channel
+
+    async def get_messages(entity, **kwargs):
+        return await sources[utils.get_peer_id(entity)].get_messages(entity, **kwargs)
+
+    client.get_entity = get_entity
+    client.get_messages = get_messages
+    observer = make_observer(client)
+    completed = {channel_id: asyncio.Event(), other_id: asyncio.Event()}
+    synchronize = observer.synchronize
+
+    async def track_sync(peer_id, **kwargs):
+        await synchronize(peer_id, **kwargs)
+        completed[peer_id].set()
+
+    observer.synchronize = track_sync
+    watcher = asyncio.create_task(observer._sync_loop(initial_limit=1, interval=1))
+    try:
+        await asyncio.wait_for(completed[channel_id].wait(), timeout=5)
+        await ChannelService(database).register(other_id, other.title, other.username)
+        await asyncio.wait_for(completed[other_id].wait(), timeout=5)
+    finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+
+    rows = await message_service.list_messages()
+    assert {(row["channel_id"], row["message_id"]) for row in rows} == {
+        (str(channel_id), "1"), (str(other_id), "2"),
+    }
+    assert await channel_service.watermark(channel_id) == 1
+    assert await channel_service.watermark(other_id) == 2
+
+
+@pytest.mark.parametrize("failure", ["wrong_id", "wrong_peer", "incomplete", "access"])
 async def test_invalid_reconcile_response_never_becomes_deletion(
     make_observer, message_service, channel, make_message, failure,
 ):
@@ -299,9 +434,14 @@ async def test_invalid_reconcile_response_never_becomes_deletion(
     if failure == "access":
         client.get_messages = AsyncMock(side_effect=errors.ChannelPrivateError(request=None))
     else:
-        response = [None, make_message(99)] if failure == "wrong_id" else [None]
+        if failure == "wrong_id":
+            response = [None, make_message(99)]
+        elif failure == "wrong_peer":
+            response = [None, make_message(2, peer_id=types.PeerChannel(99))]
+        else:
+            response = [None]
         client.get_messages = AsyncMock(return_value=response)
-    with pytest.raises((RuntimeError, errors.ChannelPrivateError)):
+    with pytest.raises((RuntimeError, ValueError, errors.ChannelPrivateError)):
         await observer.reconcile_ids(channel, [1, 2])
     assert len(await message_service.list_messages()) == 2
 
@@ -340,7 +480,8 @@ async def test_callback_storage_failure_stops_observer(
     try:
         await asyncio.wait_for(client.running.wait(), timeout=3)
         monkeypatch.setattr(
-            message_service, "ingest", AsyncMock(side_effect=RuntimeError("Storage failed")),
+            observer.post_service.messages, "ingest_in_session",
+            AsyncMock(side_effect=RuntimeError("Storage failed")),
         )
         await client.handler(types.UpdateNewChannelMessage(make_message(), pts=1, pts_count=1))
         with pytest.raises(RuntimeError, match="Storage failed"):
@@ -358,3 +499,313 @@ async def test_flood_wait_retries_the_request(monkeypatch):
     operation = AsyncMock(side_effect=[errors.FloodWaitError(request=None, capture=65), "result"])
     assert await telegram_call(operation, "channel") == "result"
     sleep.assert_awaited_once_with(65)
+
+
+async def test_full_history_groups_posts_and_rechecks_edits_and_deletions(
+    make_observer, post_service, channel_service, channel, make_message,
+):
+    client = FakeTelegram(channel, [
+        make_message(1, "Одиночный пост"),
+        make_message(3, "Первая подпись", grouped_id=9007199254740993),
+        types.MessageService(
+            id=4, peer_id=types.PeerChannel(channel.id), date=channel.date,
+            action=types.MessageActionChatEditTitle(title="Название"),
+        ),
+        make_message(5, "Вторая подпись", grouped_id=9007199254740993),
+        make_message(6, "Следующий пост"),
+        make_message(8, "Альбом", grouped_id=456),
+        make_message(9, "", grouped_id=456),
+        types.MessageEmpty(id=10, peer_id=types.PeerChannel(channel.id)),
+        make_message(12, "Последний альбом", grouped_id=789),
+        make_message(14, "", grouped_id=789),
+    ])
+    observer = make_observer(client)
+    channel_id = utils.get_peer_id(channel)
+
+    result = await observer.synchronize_history(channel)
+    assert result.model_dump(mode="json") == {
+        "channel_id": str(channel_id), "posts_count": 5, "messages_count": 8,
+        "last_message_id": 14,
+    }
+    rows = {post.last_message_id: post for post in await post_service.list_posts()}
+    assert rows[1].message_ids == (1,)
+    assert rows[5].message_ids == (3, 5)
+    assert rows[5].text == "Первая подпись\n\nВторая подпись"
+    assert rows[6].message_ids == (6,)
+    assert rows[9].message_ids == (8, 9)
+    assert rows[14].message_ids == (12, 14)
+
+    del client.messages[1]
+    del client.messages[14]
+    client.messages[12] = make_message(
+        12, "Изменённая подпись", grouped_id=789, edit_date=utcnow(),
+    )
+    result = await observer.synchronize_history(channel)
+    assert result.posts_count == 4
+    assert result.messages_count == 6
+    assert result.last_message_id == 14
+    assert await channel_service.watermark(channel_id) == 14
+    rows = {post.grouped_id: post for post in await post_service.list_posts()}
+    assert rows[789].message_ids == (12,)
+    assert rows[789].last_message_id == 12
+    assert rows[789].text == "Изменённая подпись"
+    assert len(await post_service.list_posts(include_deleted=True)) == 5
+
+
+async def test_history_includes_messages_and_album_members_published_during_read(
+    make_observer, post_service, channel_service, channel, make_message,
+):
+    client = FakeTelegram(channel, [
+        make_message(1, "Первый пост"), make_message(2, "Начало альбома", grouped_id=123),
+    ])
+    iter_messages = client.iter_messages
+
+    async def growing_history(_channel, *, min_id=0, **kwargs):
+        async for message in iter_messages(_channel, min_id=min_id, **kwargs):
+            yield message
+        if min_id == 0:
+            # Следующая страница уже содержит сообщения, которых не было в начале синхронизации.
+            client.messages.update({
+                3: make_message(3, "Продолжение альбома", grouped_id=123),
+                4: make_message(4, "Новый пост"),
+            })
+            async for message in iter_messages(_channel, min_id=2, **kwargs):
+                yield message
+
+    client.iter_messages = growing_history
+    result = await make_observer(client).synchronize_history(channel)
+    channel_id = utils.get_peer_id(channel)
+
+    assert result.posts_count == 3
+    assert result.messages_count == 4
+    assert result.last_message_id == await channel_service.watermark(channel_id) == 4
+    album = await post_service.get_for_message(channel_id, 2)
+    assert album.message_ids == (2, 3)
+    assert album.text == "Начало альбома\n\nПродолжение альбома"
+    assert (await post_service.get_for_message(channel_id, 4)).text == "Новый пост"
+
+
+@pytest.mark.parametrize("grouped_id", [None, 123])
+async def test_history_catches_up_after_saving_queued_posts(
+    make_observer, post_service, channel_service, channel, make_message, monkeypatch, grouped_id,
+):
+    client = FakeTelegram(channel, [make_message(1, "Первый текст", grouped_id=grouped_id)])
+    observer = make_observer(client)
+    channel_id = utils.get_peer_id(channel)
+    save = post_service.save
+    first_post_id = None
+
+    async def publish_while_saving(post, **kwargs):
+        nonlocal first_post_id
+        result = await save(post, **kwargs)
+        if post.message_ids == (1,):
+            first_post_id = (await post_service.get_for_message(channel_id, 1)).id
+            client.messages[2] = make_message(2, "Новый текст", grouped_id=grouped_id)
+        return result
+
+    monkeypatch.setattr(post_service, "save", publish_while_saving)
+    result = await observer.synchronize_history(channel)
+
+    assert result.posts_count == (2 if grouped_id is None else 1)
+    assert result.messages_count == 2
+    assert result.last_message_id == await channel_service.watermark(channel_id) == 2
+    first = await post_service.get_for_message(channel_id, 1)
+    second = await post_service.get_for_message(channel_id, 2)
+    assert first.id == first_post_id
+    if grouped_id is None:
+        assert first.id != second.id
+        assert second.text == "Новый текст"
+    else:
+        assert first.id == second.id
+        assert first.message_ids == (1, 2)
+        assert first.text == "Первый текст\n\nНовый текст"
+
+
+async def test_history_catches_messages_published_during_reconciliation(
+    make_observer, post_service, channel_service, channel, make_message,
+):
+    client = FakeTelegram(channel, [make_message(1)])
+    observer = make_observer(client)
+    reconcile_ids = observer.reconcile_ids
+
+    async def publish_during_reconciliation(*args):
+        await reconcile_ids(*args)
+        client.messages[2] = make_message(2, "Опубликовано во время сверки")
+
+    observer.reconcile_ids = publish_during_reconciliation
+    result = await observer.synchronize_history(channel)
+    channel_id = utils.get_peer_id(channel)
+
+    assert result.posts_count == result.messages_count == 2
+    assert result.last_message_id == await channel_service.watermark(channel_id) == 2
+    assert (await post_service.get_for_message(channel_id, 2)).text == (
+        "Опубликовано во время сверки"
+    )
+
+
+@pytest.mark.parametrize("ending", ["no_messages", "service", "empty"])
+async def test_history_checkpoint_includes_read_ids_without_publications(
+    make_observer, post_service, channel_service, channel, ending,
+):
+    messages = []
+    if ending == "service":
+        messages.append(types.MessageService(
+            id=8, peer_id=types.PeerChannel(channel.id), date=channel.date,
+            action=types.MessageActionChatEditTitle(title="Новое название"),
+        ))
+    elif ending == "empty":
+        messages.append(types.MessageEmpty(id=8, peer_id=types.PeerChannel(channel.id)))
+
+    result = await make_observer(FakeTelegram(channel, messages)).synchronize_history(channel)
+
+    assert result.posts_count == result.messages_count == 0
+    assert result.last_message_id == (8 if messages else 0)
+    assert await channel_service.watermark(utils.get_peer_id(channel)) == result.last_message_id
+    assert await post_service.list_posts(include_deleted=True) == []
+
+
+@pytest.mark.parametrize("change", ["edit", "delete"])
+async def test_history_rereads_earlier_album_members_before_saving(
+    make_observer, post_service, channel, make_message, change,
+):
+    first = make_message(2, "Старая подпись", grouped_id=123)
+    second = make_message(3, "Другая подпись", grouped_id=123)
+    client = FakeTelegram(channel, [first, second])
+
+    async def raced_history(*_args, min_id=0, **_kwargs):
+        if min_id >= second.id:
+            return
+        yield first
+        if change == "edit":
+            client.messages[2] = make_message(
+                2, "Новая подпись", grouped_id=123, edit_date=utcnow(),
+            )
+        else:
+            del client.messages[2]
+        yield second
+
+    client.iter_messages = raced_history
+    result = await make_observer(client).synchronize_history(channel)
+
+    [post] = await post_service.list_posts()
+    expected_text = "Новая подпись\n\nДругая подпись" if change == "edit" else "Другая подпись"
+    assert post.text == expected_text
+    assert post.message_ids == ((2, 3) if change == "edit" else (3,))
+    assert result.messages_count == post.message_len
+
+
+@pytest.mark.parametrize("keeps_changing", [False, True])
+async def test_album_edited_during_reread_retries_all_ids_with_a_limit(
+    make_observer, post_service, channel_service, channel, make_message, keeps_changing,
+):
+    client = FakeTelegram(channel, [
+        make_message(2, grouped_id=123), make_message(3, "", grouped_id=123),
+    ])
+    get_messages = client.get_messages
+    album_reads = []
+
+    async def raced_read(*args, **kwargs):
+        if kwargs.get("ids") is not None:
+            album_reads.append(kwargs["ids"])
+            if len(album_reads) == 1 or keeps_changing:
+                client.messages[2] = make_message(
+                    2, "Правка во время запроса", grouped_id=123, edit_date=utcnow(),
+                )
+        return await get_messages(*args, **kwargs)
+
+    client.get_messages = raced_read
+    observer = make_observer(client)
+    if keeps_changing:
+        with pytest.raises(RuntimeError, match="Публикация менялась"):
+            await observer.synchronize_history(channel)
+        assert album_reads == [[2, 3]] * 3
+        assert await post_service.list_posts(include_deleted=True) == []
+        assert await channel_service.watermark(utils.get_peer_id(channel)) is None
+    else:
+        await observer.synchronize_history(channel)
+        # Два чтения при сохранении и финальная сверка исходных сообщений.
+        assert album_reads == [[2, 3]] * 3
+        [post] = await post_service.list_posts()
+        assert post.text == "Правка во время запроса"
+
+
+async def test_full_queue_storage_failure_cancels_tasks_and_next_sync_can_run(
+    make_observer, channel_service, channel, make_message, monkeypatch,
+):
+    client = FakeTelegram(channel, [make_message(i) for i in range(1, 21)])
+    observer = make_observer(client)
+    queue_filled = asyncio.Event()
+    iter_messages = client.iter_messages
+
+    async def tracked_history(*args, **kwargs):
+        async for message in iter_messages(*args, **kwargs):
+            if message.id == 7:
+                queue_filled.set()
+            yield message
+
+    async def broken_storage(*_args, **_kwargs):
+        await queue_filled.wait()
+        raise ConnectionError("Запись поста прервана")
+
+    client.iter_messages = tracked_history
+    save = observer.post_service.save
+    monkeypatch.setattr(observer.post_service, "save", broken_storage)
+    with pytest.raises(ConnectionError, match="Запись поста прервана"):
+        await asyncio.wait_for(observer.synchronize_history(channel), timeout=3)
+    assert not any(task.get_name().startswith("history-") for task in asyncio.all_tasks())
+    assert await channel_service.watermark(utils.get_peer_id(channel)) is None
+
+    monkeypatch.setattr(observer.post_service, "save", save)
+    result = await observer.synchronize_history(channel)
+    assert result.posts_count == result.messages_count == 20
+
+
+async def test_cancelling_history_stops_reader_and_writer_without_advancing_checkpoint(
+    make_observer, channel_service, channel, make_message, monkeypatch,
+):
+    observer = make_observer(FakeTelegram(channel, [make_message(i) for i in range(1, 21)]))
+    saving = asyncio.Event()
+
+    async def wait_for_storage(*_args, **_kwargs):
+        saving.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(observer.post_service, "save", wait_for_storage)
+    task = asyncio.create_task(observer.synchronize_history(channel))
+    try:
+        await asyncio.wait_for(saving.wait(), timeout=3)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not any(task.get_name().startswith("history-") for task in asyncio.all_tasks())
+    assert await channel_service.watermark(utils.get_peer_id(channel)) is None
+
+
+async def test_history_flood_wait_resumes_inside_album(
+    make_observer, post_service, channel, make_message, monkeypatch,
+):
+    client = FakeTelegram(channel, [
+        make_message(2, "Первая подпись", grouped_id=123),
+        make_message(3, "Вторая подпись", grouped_id=123),
+    ])
+    iter_messages = client.iter_messages
+    offsets = []
+
+    async def interrupted_history(*args, **kwargs):
+        offsets.append(kwargs["min_id"])
+        async for message in iter_messages(*args, **kwargs):
+            yield message
+            if len(offsets) == 1:
+                raise errors.FloodWaitError(request=None, capture=5)
+
+    client.iter_messages = interrupted_history
+    sleep = AsyncMock()
+    monkeypatch.setattr("tg_market.telegram.observer.asyncio.sleep", sleep)
+    result = await make_observer(client).synchronize_history(channel)
+    assert offsets == [0, 2, 3]
+    sleep.assert_awaited_once_with(5)
+    assert result.posts_count == 1
+    [post] = await post_service.list_posts()
+    assert post.message_ids == (2, 3)
+    assert post.text == "Первая подпись\n\nВторая подпись"

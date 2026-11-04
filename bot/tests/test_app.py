@@ -17,9 +17,7 @@ async def test_polling_configures_menu_preserves_updates_and_closes(make_harness
     monkeypatch.setattr(harness.dispatcher, "start_polling", polling)
     await app.run(harness.settings)
     commands = next(call for call in harness.session.calls if isinstance(call, SetMyCommands))
-    assert {command.command for command in commands.commands} >= {
-        "start", "ping", "help", "feedback",
-    }
+    assert {command.command for command in commands.commands} == {"start", "ping", "join"}
     menu = next(call for call in harness.session.calls if isinstance(call, SetChatMenuButton))
     assert isinstance(menu.menu_button, MenuButtonWebApp if url else MenuButtonCommands)
     webhook = next(call for call in harness.session.calls if isinstance(call, DeleteWebhook))

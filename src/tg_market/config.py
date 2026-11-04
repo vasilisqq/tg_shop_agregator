@@ -21,16 +21,14 @@ class Settings(BaseSettings):
     api_id: int | None = Field(default=None, gt=0)
     api_hash: SecretStr | None = None
     session_path: Path = Path("data/telegram/account.session")
-    channels: str = ""
     database_url: SecretStr = SecretStr(
         "postgresql+asyncpg://tg_market:tg_market@localhost:5432/tg_market"
     )
     rabbitmq_url: SecretStr = SecretStr("amqp://tg_market:tg_market@127.0.0.1:5672/")
     command_timeout: float = Field(default=10, gt=0, le=120)
+    history_sync_timeout: float = Field(default=600, gt=0, le=86400)
     api_host: str = "127.0.0.1"
     api_port: int = Field(default=8000, ge=1, le=65535)
-    history_limit: int = Field(default=100, ge=0)
-    reconcile_interval: int = Field(default=300, ge=0)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
     @field_validator("api_hash")
@@ -74,9 +72,5 @@ class Settings(BaseSettings):
         if self.api_id is None or self.api_hash is None:
             raise ValueError("Не указан TG_API_ID и TG_API_HASH в .env: https://my.telegram.org/apps")
         return self.api_id, self.api_hash.get_secret_value()
-
-    def channel_refs(self) -> list[str]:
-        return [value.strip() for value in self.channels.split(",") if value.strip()]
-
 
 settings = Settings()

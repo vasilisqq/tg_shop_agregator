@@ -7,12 +7,11 @@ from fastapi import FastAPI, HTTPException, Request
 
 from tg_market.config import settings
 from tg_market.messaging import (
-    CommandMessage,
-    CommandResult,
     create_broker,
     declare_command_queues,
     request_command,
 )
+from tg_market.schemas import CommandMessage, CommandResult
 from tg_market.telegram.references import parse_channel_reference
 
 logger = logging.getLogger(__name__)
@@ -20,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    """Разделять одно подключение к RabbitMQ между HTTP-запросами приложения."""
     broker = create_broker()
     app.state.broker = broker
     try:
@@ -35,9 +35,11 @@ app = FastAPI(title="TG Market API", lifespan=lifespan)
 
 @app.post("/commands")
 async def submit_command(message: CommandMessage, request: Request) -> CommandResult:
+    """Проверить команду, передать её в RabbitMQ и вернуть итог работы смотрителя."""
     logger.info(
         "Команда command_id=%s name=%s: HTTP-запрос принят", message.command_id, message.name,
     )
+    # Некорректный канал отклоняем до публикации в очередь.
     if message.name == "join_channel":
         try:
             parse_channel_reference(message.payload.get("channel"))
@@ -69,6 +71,7 @@ async def submit_command(message: CommandMessage, request: Request) -> CommandRe
             message.command_id, message.name, type(exc).__name__,
         )
         raise HTTPException(status_code=502, detail="Некорректный ответ смотрителя.") from exc
+    # failed — корректный RPC-ответ с ошибкой команды, поэтому HTTP-статус остаётся 200.
     if response.status == "failed":
         logger.warning(
             "Команда command_id=%s name=%s: failed: %s",

@@ -10,7 +10,7 @@ from aiohttp import web
 @pytest.fixture
 async def backend(unused_tcp_port):
     state = SimpleNamespace(
-        submissions=[], post_status=200, reply_ready=asyncio.Event(),
+        submissions=[], post_status=200, reply_ready=asyncio.Event(), received=asyncio.Event(),
         response={"status": "done", "result": {"pong": True, "telegram_connected": True}},
         url=f"http://127.0.0.1:{unused_tcp_port}",
     )
@@ -19,6 +19,7 @@ async def backend(unused_tcp_port):
     async def submit(request):
         message = await request.json()
         state.submissions.append(message)
+        state.received.set()
         await state.reply_ready.wait()
         return web.json_response(
             {"command_id": message["command_id"], **state.response},
@@ -85,7 +86,7 @@ async def test_ping_times_out_without_resubmitting(make_harness, backend, api_ti
     await harness.feed("/ping")
     assert "Не удалось дождаться результата" in harness.messages()[-1].text
     assert len(backend.submissions) == 1
-    await harness.feed("/help")
+    await harness.feed("/start")
     assert "/ping" in harness.messages()[-1].text
 
 
@@ -94,16 +95,6 @@ async def test_result_for_another_command_is_not_used(make_harness, backend):
     harness = make_harness(api_url=backend.url)
     await harness.feed("/ping")
     assert "некорректный ответ" in harness.messages()[-1].text
-
-
-async def test_ping_is_not_forwarded_as_feedback(make_harness, backend):
-    harness = make_harness(api_url=backend.url)
-    await harness.feed("/feedback")
-    await harness.feed("/ping")
-    assert not harness.copies()
-    assert not harness.messages(900)
-    await harness.feed("Мой вопрос")
-    assert len(harness.copies()) == 1
 
 
 @pytest.mark.parametrize(("text", "expected"), [
@@ -196,7 +187,7 @@ async def test_join_timeout_does_not_resubmit_or_claim_failure(
         backend.post_status = 504
     else:
         backend.reply_ready.clear()
-    harness = make_harness(api_url=backend.url, command_timeout=0.1)
+    harness = make_harness(api_url=backend.url, history_sync_timeout=0.1)
     await harness.feed("/join @market_test")
     text = harness.messages()[-1].text
     assert "Не удалось дождаться результата подписки" in text
@@ -204,3 +195,18 @@ async def test_join_timeout_does_not_resubmit_or_claim_failure(
     assert "Смотритель подписан" not in text
     [submitted] = backend.submissions
     assert f"command_id={submitted['command_id']} name=join_channel: таймаут" in caplog.text
+
+
+async def test_join_waits_for_history_beyond_the_short_command_timeout(make_harness, backend):
+    backend.reply_ready.clear()
+    backend.response = {"status": "done", "result": {"joined": True, "channel": "@market_test"}}
+    harness = make_harness(api_url=backend.url, command_timeout=0.01, history_sync_timeout=2)
+    task = asyncio.create_task(harness.feed("/join @market_test"))
+    try:
+        await asyncio.wait_for(backend.received.wait(), timeout=1)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=0.05)
+    finally:
+        backend.reply_ready.set()
+        await task
+    assert "Смотритель подписан на канал" in harness.messages()[-1].text

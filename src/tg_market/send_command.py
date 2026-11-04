@@ -7,7 +7,8 @@ from uuid import UUID, uuid4
 from aio_pika.exceptions import AMQPException
 from pydantic import ValidationError
 
-from tg_market.messaging import CommandMessage, CommandResult, create_broker, request_command
+from tg_market.messaging import create_broker, request_command
+from tg_market.schemas import CommandMessage, CommandResult
 
 
 async def send(command: CommandMessage) -> CommandResult:

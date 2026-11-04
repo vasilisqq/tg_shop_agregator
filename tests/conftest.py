@@ -12,7 +12,7 @@ from telethon import types, utils
 from tg_market.config import Settings
 from tg_market.db.database import Database
 from tg_market.db.migrate import migrate
-from tg_market.services import ChannelService, MessageService
+from tg_market.services import ChannelService, MessageService, PostService
 
 
 def pytest_addoption(parser):
@@ -107,3 +107,8 @@ async def channel_service(database, channel):
 @pytest.fixture
 def message_service(database, channel_service):
     return MessageService(database)
+
+
+@pytest.fixture
+def post_service(database, channel_service):
+    return PostService(database)

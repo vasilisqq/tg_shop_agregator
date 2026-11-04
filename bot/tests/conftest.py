@@ -7,14 +7,13 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramForbiddenError
 from aiogram.methods import (
-    CopyMessage,
     DeleteWebhook,
     GetMe,
     SendMessage,
     SetChatMenuButton,
     SetMyCommands,
 )
-from aiogram.types import Chat, Message, MessageEntity, MessageId, PhotoSize, Update, User
+from aiogram.types import Chat, Message, MessageEntity, PhotoSize, Update, User
 
 from tg_market_bot.app import create_dispatcher
 from tg_market_bot.config import BotSettings
@@ -47,8 +46,6 @@ class RecordingSession(BaseSession):
                     id=method.chat_id, type="private" if method.chat_id > 0 else "supergroup",
                 ),
             )
-        if isinstance(method, CopyMessage):
-            return MessageId(message_id=len(self.calls))
         if isinstance(method, DeleteWebhook | SetMyCommands | SetChatMenuButton):
             return True
         raise AssertionError(f"Unexpected Bot API method: {type(method).__name__}")
@@ -89,10 +86,6 @@ class Harness:
         return [call for call in self.session.calls
                 if isinstance(call, SendMessage) and call.chat_id == chat_id]
 
-    def copies(self):
-        return [call for call in self.session.calls if isinstance(call, CopyMessage)]
-
-
 @pytest.fixture(autouse=True)
 def isolate_environment(monkeypatch):
     for name in os.environ:
@@ -107,7 +100,6 @@ async def make_harness():
     def factory(**overrides):
         values = {
             "token": TOKEN,
-            "admin_chat_id": 900,
             "mini_app_url": "https://mini.example/catalog?lang=ru#home",
         }
         values.update(overrides)
@@ -120,5 +112,4 @@ async def make_harness():
 
     yield factory
     for harness in instances:
-        await harness.dispatcher.fsm.close()
         await harness.bot.session.close()

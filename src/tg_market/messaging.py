@@ -1,33 +1,12 @@
 import asyncio
-from typing import Literal
-from uuid import UUID
 
 from faststream.rabbit import RabbitBroker, RabbitQueue
 from faststream.rabbit.schemas import Channel, QueueType
-from pydantic import BaseModel, ConfigDict, Field
 
 from tg_market.config import settings
+from tg_market.schemas import CommandMessage, CommandResult
 
-
-class CommandMessage(BaseModel):
-    """Общий формат команды для отправителя и смотрителя."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    command_id: UUID
-    name: str = Field(min_length=1, max_length=64)
-    payload: dict = Field(default_factory=dict)
-
-
-class CommandResult(BaseModel):
-    """Ответ смотрителя на текущий запрос."""
-
-    command_id: UUID
-    status: Literal["done", "failed"]
-    result: dict | None = None
-    error: str | None = None
-
-
+# После исчерпания повторов команда остаётся здесь для разбора причины сбоя.
 FAILED_COMMAND_QUEUE = RabbitQueue(
     "tg_market.observer.commands.failed", queue_type=QueueType.QUORUM, durable=True,
     arguments={"x-delivery-limit": -1},
@@ -51,13 +30,8 @@ COMMAND_QUEUE = RabbitQueue(
 
 
 def create_broker() -> RabbitBroker:
-    # prefetch_count=1 — смотрителю выдаётся максимум одна
-    # неподтверждённая команда одновременно.
-    # Пока она обрабатывается, следующая ждёт в очереди.
-    # Так наш обработчик выполняет команды последовательно.
-    # on_return_raises=True — если RabbitMQ вернул отправленное сообщение,
-    # потому что его не удалось направить ни в одну очередь,
-    # библиотека выбросит исключение. Это работает вместе с mandatory=True при публикации.
+    # prefetch_count=1 выдаёт обработчику следующую команду после подтверждения текущей.
+    # on_return_raises вместе с mandatory=True сообщает об отсутствии очереди-получателя.
     return RabbitBroker(
         settings.rabbitmq_url.get_secret_value(),
         default_channel=Channel(prefetch_count=1, on_return_raises=True),
@@ -66,12 +40,23 @@ def create_broker() -> RabbitBroker:
 
 
 async def declare_command_queues(broker: RabbitBroker) -> None:
+    # Сначала создаём очередь для команд с исчерпанными повторами, затем основную.
     await broker.declare_queue(FAILED_COMMAND_QUEUE)
     await broker.declare_queue(COMMAND_QUEUE)
 
 
 async def request_command(broker: RabbitBroker, command: CommandMessage) -> CommandResult:
-    async with asyncio.timeout(settings.command_timeout):
+    """Отправить команду и дождаться результата с тем же UUID.
+
+    Таймаут прекращает ожидание RPC; принятая команда может продолжать выполняться.
+    """
+    # В лимите /join учитываем время чтения всей истории канала.
+    timeout = (
+        settings.history_sync_timeout
+        if command.name == "join_channel" else settings.command_timeout
+    )
+    # Общий срок охватывает объявление очередей, RPC и разбор ответа.
+    async with asyncio.timeout(timeout):
         await declare_command_queues(broker)
         reply = await broker.request(
             command,
@@ -79,7 +64,7 @@ async def request_command(broker: RabbitBroker, command: CommandMessage) -> Comm
             persist=True,
             mandatory=True,
             message_id=str(command.command_id),
-            timeout=settings.command_timeout,
+            timeout=timeout,
         )
         result = CommandResult.model_validate(await reply.decode())
         if result.command_id != command.command_id:

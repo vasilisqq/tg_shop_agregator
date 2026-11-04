@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from typing import Literal
 from uuid import UUID, uuid4
@@ -12,34 +11,38 @@ logger = logging.getLogger(__name__)
 
 
 class CommandResult(BaseModel):
+    """Итог выполнения команды смотрителя, полученный через HTTP API."""
+
     command_id: UUID
     status: Literal["done", "failed"]
     result: dict | None = None
     error: str | None = None
 
 
-async def _create_response(
+async def request_command(
     settings: BotSettings, command_name: str, *, payload: dict | None = None,
 ) -> CommandResult:
-    if payload is None:
-        payload = {}
+    """Передать команду API и проверить, что ответ относится к её UUID."""
     command_id = uuid4()
     url = str(settings.api_url).rstrip("/")
+    timeout = (
+        settings.history_sync_timeout
+        if command_name == "join_channel" else settings.command_timeout
+    )
     logger.info("Команда command_id=%s name=%s: отправка в API", command_id, command_name)
     try:
-        async with (
-            asyncio.timeout(settings.command_timeout),
-            ClientSession(timeout=ClientTimeout(total=settings.command_timeout)) as session,
-        ):
+        async with ClientSession(timeout=ClientTimeout(total=timeout)) as session:
             async with session.post(f"{url}/commands", json={
-                "command_id": str(command_id), "name": command_name, "payload": payload,
+                "command_id": str(command_id), "name": command_name, "payload": payload or {},
             }) as response:
+                # Серверный и локальный таймауты обрабатываются ботом одинаково.
                 if response.status == 504:
                     raise TimeoutError("Ответ смотрителя не получен вовремя")
                 if response.status == 422:
                     body = await response.json()
                     detail = body.get("detail") if isinstance(body, dict) else None
                     if isinstance(detail, str):
+                        # Передаём обработчику готовое пояснение ошибки разбора канала.
                         raise ClientResponseError(
                             response.request_info, response.history,
                             status=response.status, message=detail,
@@ -70,11 +73,3 @@ async def _create_response(
     else:
         logger.info("Команда command_id=%s name=%s: done", command_id, command_name)
     return command
-
-
-async def ping_observer(settings: BotSettings) -> CommandResult:
-    return await _create_response(settings, "ping")
-
-
-async def join_channel_observer(settings: BotSettings, channel: str) -> CommandResult:
-    return await _create_response(settings, "join_channel", payload={"channel": channel.strip()})

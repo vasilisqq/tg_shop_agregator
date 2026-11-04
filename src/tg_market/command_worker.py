@@ -3,17 +3,17 @@ import logging
 from faststream import AckPolicy
 from faststream.exceptions import RejectMessage
 from faststream.rabbit import RabbitResponse
-from telethon import errors, utils
+from telethon import errors
 
 from tg_market.db.database import db
 from tg_market.messaging import (
     COMMAND_QUEUE,
-    CommandMessage,
-    CommandResult,
     create_broker,
     declare_command_queues,
 )
-from tg_market.services import ChannelService
+from tg_market.schemas import CommandMessage, CommandResult
+from tg_market.services import ChannelService, PostService
+from tg_market.telegram.observer import Observer
 from tg_market.telegram.references import resolve_channel
 
 logger = logging.getLogger(__name__)
@@ -24,11 +24,8 @@ class CommandWorker:
 
     def __init__(self, client):
         self.client = client
-        self.channel_service = ChannelService(db)
-        self.message_service = MessageService(db)
-        self.observer = Observer(self.client, [], 
-            channel_service=self.channel_service, 
-            message_service=self.message_service
+        self.observer = Observer(
+            self.client, channel_service=ChannelService(db), post_service=PostService(db),
         )
         self.broker = create_broker()
         self.broker.subscriber(
@@ -37,7 +34,6 @@ class CommandWorker:
 
     async def run(self) -> None:
         try:
-            # настройка rabbitMQ
             await self.broker.connect()
             await declare_command_queues(self.broker)
             await self.broker.start()
@@ -48,10 +44,12 @@ class CommandWorker:
             await self.broker.stop()
 
     async def process(self, message: CommandMessage) -> RabbitResponse:
+        """Вернуть итог команды или передать повторную доставку RabbitMQ."""
         logger.info("Команда command_id=%s name=%s: получена", message.command_id, message.name)
         try:
             result = await self.handle_command(message)
         except ValueError as exc:
+            # Ожидаемая ошибка завершает доставку с failed-ответом без автоматического повтора.
             logger.warning(
                 "Команда command_id=%s name=%s: failed, %s: %s",
                 message.command_id, message.name, type(exc.__cause__ or exc).__name__, exc,
@@ -80,20 +78,17 @@ class CommandWorker:
 
     async def handle_command(self, command: CommandMessage) -> dict:
         if command.name == "ping":
-            return await self.ping()
+            return {"pong": True, "telegram_connected": self.client.is_connected()}
         if command.name == "join_channel":
-            channel = command.payload.get("channel")
-            return await self.join_channel(channel)
+            return await self.join_channel(command.payload.get("channel"))
         raise ValueError(f"Команда {command.name!r} пока не поддерживается")
 
-    async def ping(self) -> dict:
-        return {"pong": True, "telegram_connected": self.client.is_connected()}
-
     async def join_channel(self, channel: str) -> dict:
+        """Вступить в канал и дождаться сохранения всей доступной истории."""
         try:
-            # получаем канал, в который вступили
             entity = await resolve_channel(self.client, channel, join=True)
         except errors.InviteRequestSentError:
+            # Для чтения истории нужно одобрение заявки; сейчас возвращаем факт её отправки.
             return {"joined": False, "request_sent": True, "channel": channel.strip()}
         except (errors.FloodWaitError, errors.FloodPremiumWaitError) as exc:
             raise ValueError(
@@ -127,11 +122,9 @@ class CommandWorker:
             ) from exc
         except (errors.BadRequestError, errors.ForbiddenError, errors.NotFoundError) as exc:
             raise ValueError(f"Telegram отклонил вступление: {type(exc).__name__}.") from exc
-        # получаем реальный id канала
-        channel_id = utils.get_peer_id(entity)
-        # добавляем канал в базу данных
-        await self.channel_service.register(channel_id, entity.title, entity.username)
-        logger.info("Канал сохранён в БД: channel_id=%s, username=%s", channel_id, entity.username)
-        await observer.synchronize_history(entity)
-        # возвращаем в rabbit уведомление об успешном вступлении в канал
-        return {"joined": True, "channel": channel.strip()}
+        synchronization = await self.observer.synchronize_history(entity)
+        # process() отправит итог через RabbitMQ после фиксации истории и её границы.
+        return {
+            "joined": True, "channel": channel.strip(),
+            "synchronization": synchronization.model_dump(mode="json"),
+        }

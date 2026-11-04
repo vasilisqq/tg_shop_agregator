@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -16,7 +16,7 @@ from tg_market import send_command
 from tg_market.command_worker import CommandWorker
 from tg_market.db.models import Channel
 from tg_market.messaging import COMMAND_QUEUE, CommandMessage, create_broker, request_command
-from tg_market.repositories import ChannelRepository
+from tg_market.repositories import ChannelRepository, PostRepository
 
 
 @pytest.fixture
@@ -25,6 +25,8 @@ def worker(channel, database, monkeypatch):
     client = AsyncMock()
     client.is_connected = lambda: True
     client.get_entity.return_value = channel
+    client.get_messages.return_value = []
+    client.iter_messages = MagicMock()
     return CommandWorker(client)
 
 
@@ -38,6 +40,28 @@ def acknowledgements(monkeypatch):
     return SimpleNamespace(ack=ack, reject=reject, nack=nack)
 
 
+@pytest.fixture
+def channel_history(worker, make_message):
+    messages = [
+        make_message(2, "Куртка", grouped_id=123), make_message(3, "Размер M", grouped_id=123),
+    ]
+
+    async def get_messages(_channel, *, ids=None, **_kwargs):
+        if ids is not None:
+            by_id = {message.id: message for message in messages}
+            return [by_id.get(message_id) for message_id in ids]
+        return messages[-1:]
+
+    async def iter_messages(_channel, *, min_id=0, **_kwargs):
+        for message in messages:
+            if message.id > min_id:
+                yield message
+
+    worker.client.get_messages.side_effect = get_messages
+    worker.client.iter_messages = iter_messages
+    return messages
+
+
 async def test_sender_gets_rpc_reply_and_ack_follows_handler(
     worker, acknowledgements, monkeypatch,
 ):
@@ -46,14 +70,14 @@ async def test_sender_gets_rpc_reply_and_ack_follows_handler(
     monkeypatch.setattr(send_command, "create_broker", lambda: publisher)
     observed = []
 
-    async def ping():
+    def is_connected():
         observed.append("handled")
-        return {"pong": True, "telegram_connected": True}
+        return True
 
     async def acknowledged(**_kwargs):
         observed.append("ack")
 
-    worker.ping = ping
+    worker.client.is_connected = is_connected
     acknowledgements.ack.side_effect = acknowledged
     async with TestRabbitBroker(worker.broker, publisher):
         result = await send_command.send(message)
@@ -86,7 +110,7 @@ async def test_processing_error_is_requeued_and_can_be_delivered_again(
     worker, acknowledgements, failure,
 ):
     message = CommandMessage(command_id=uuid4(), name="ping")
-    worker.ping = AsyncMock(side_effect=[failure, {"pong": True}])
+    worker.handle_command = AsyncMock(side_effect=[failure, {"pong": True}])
     async with TestRabbitBroker(worker.broker):
         # TestRabbitBroker не повторяет доставку автоматически.
         await worker.broker.publish(message, queue=COMMAND_QUEUE)
@@ -114,11 +138,11 @@ async def test_sender_closes_broker_when_request_fails(monkeypatch, failure):
 async def test_cancelled_processing_remains_unacknowledged(worker, acknowledgements):
     started = asyncio.Event()
 
-    async def wait():
+    async def wait(_command):
         started.set()
         await asyncio.Event().wait()
 
-    worker.ping = wait
+    worker.handle_command = wait
     message = CommandMessage(command_id=uuid4(), name="ping")
     async with TestRabbitBroker(worker.broker):
         task = asyncio.create_task(request_command(worker.broker, message))
@@ -131,7 +155,7 @@ async def test_cancelled_processing_remains_unacknowledged(worker, acknowledgeme
                 await task
         acknowledgements.ack.assert_not_awaited()
         acknowledgements.reject.assert_not_awaited()
-        worker.ping = AsyncMock(return_value={"pong": True})
+        worker.handle_command = AsyncMock(return_value={"pong": True})
         assert (await request_command(worker.broker, message)).status == "done"
         acknowledgements.ack.assert_awaited_once()
 
@@ -175,7 +199,13 @@ async def test_repeated_join_checks_membership_without_joining_twice(
                 result = await request_command(worker.broker, message)
                 assert result.command_id == message.command_id
                 assert result.status == "done"
-                assert result.result == {"joined": True, "channel": "@market_test"}
+                assert result.result == {
+                    "joined": True, "channel": "@market_test",
+                    "synchronization": {
+                        "channel_id": str(utils.get_peer_id(channel)), "posts_count": 0,
+                        "messages_count": 0, "last_message_id": 0,
+                    },
+                }
                 async with database.session() as session:
                     [saved] = (await session.scalars(select(Channel))).all()
                     assert saved.id == utils.get_peer_id(channel)
@@ -356,3 +386,51 @@ async def test_join_database_failure_rolls_back_and_redelivery_saves_without_rej
         functions.channels.JoinChannelRequest,
         functions.channels.GetParticipantRequest,
     ]
+
+
+async def test_join_rpc_result_and_ack_follow_committed_history(
+    worker, channel_history, channel, acknowledgements,
+):
+    channel_id = utils.get_peer_id(channel)
+
+    async def acknowledged(**_kwargs):
+        [post] = await worker.observer.post_service.list_posts()
+        assert post.text == "Куртка\n\nРазмер M"
+        assert await worker.observer.channel_service.watermark(channel_id) == 3
+
+    acknowledgements.ack.side_effect = acknowledged
+    message = CommandMessage(
+        command_id=uuid4(), name="join_channel", payload={"channel": "@market_test"},
+    )
+    async with TestRabbitBroker(worker.broker):
+        result = await request_command(worker.broker, message)
+    assert result.status == "done"
+    assert result.result["synchronization"] == {
+        "channel_id": str(channel_id), "posts_count": 1, "messages_count": 2,
+        "last_message_id": 3,
+    }
+    acknowledgements.ack.assert_awaited_once()
+
+
+async def test_join_history_storage_failure_is_requeued_and_retry_finishes_sync(
+    worker, channel_history, channel, acknowledgements, monkeypatch,
+):
+    get_or_create = PostRepository.get_or_create
+    monkeypatch.setattr(
+        PostRepository, "get_or_create", AsyncMock(side_effect=ConnectionError("storage")),
+    )
+    message = CommandMessage(
+        command_id=uuid4(), name="join_channel", payload={"channel": "@market_test"},
+    )
+    async with TestRabbitBroker(worker.broker):
+        await worker.broker.publish(message, queue=COMMAND_QUEUE)
+        acknowledgements.ack.assert_not_awaited()
+        acknowledgements.reject.assert_awaited_once_with(requeue=True)
+        assert await worker.observer.channel_service.watermark(utils.get_peer_id(channel)) is None
+        assert await worker.observer.post_service.list_posts() == []
+
+        monkeypatch.setattr(PostRepository, "get_or_create", get_or_create)
+        result = await request_command(worker.broker, message)
+    assert result.status == "done"
+    assert result.result["synchronization"]["posts_count"] == 1
+    acknowledgements.ack.assert_awaited_once()

@@ -11,20 +11,16 @@ from tg_market_bot.app import run
 from tg_market_bot.config import BotSettings
 
 
-def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(
-        prog="tg-market-bot", description="Бот TG Market: Mini App, справка и обратная связь",
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="tg-market-bot", description="Бот TG Market: Mini App и команды смотрителя",
     )
-    result.add_argument("--env-file", type=Path, default=Path(".env"), help="файл настроек (.env)")
-    result.add_argument(
+    parser.add_argument("--env-file", type=Path, default=Path(".env"), help="файл настроек (.env)")
+    parser.add_argument(
         "--check-config", action="store_true",
         help="проверить настройки без подключения к Telegram",
     )
-    return result
-
-
-def main() -> None:
-    args = parser().parse_args()
+    args = parser.parse_args()
     try:
         settings = BotSettings(_env_file=args.env_file)
     except ValidationError as exc:

@@ -1,24 +1,19 @@
 from collections.abc import Sequence
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Self
 
+from pydantic import Field
 from telethon import types
-from tg_market.telegram.post_photo import PostPhoto
-from tg_market.db.models.message import Message
 
-from queue import queue
-from threading import Thread
+from tg_market.schemas.post import PostData
+from tg_market.schemas.types import as_utc
+from tg_market.telegram.records import ObservedEvent, snapshot
 
-queue_posts = Queue(maxsize=5)
+if TYPE_CHECKING:
+    from tg_market.db.models import Message
 
-def from_snapshots(snapshots: Sequence["ObservedEvent"]) -> Self:
-    """Собрать публикацию, сохранив исходные снимки для записи через сервис."""
-    items = tuple(sorted(snapshots, key=lambda item: item.message_id))
-    if not items:
-        raise ValueError("Для поста нужно хотя бы одно сообщение")
-    if any(item.kind != "message_snapshot" or item.payload is None for item in items):
-        raise ValueError("Пост собирается из снимков сообщений")
 
+def post_fields(items: Sequence["ObservedEvent | Message"]) -> dict:
+    """Собрать поля из непустого набора активных снимков или сообщений, упорядоченных по ID."""
     first = items[0]
     grouped_id = first.payload["grouped_id"]
     if any(
@@ -26,63 +21,53 @@ def from_snapshots(snapshots: Sequence["ObservedEvent"]) -> Self:
         for item in items
     ):
         raise ValueError("Сообщения поста должны принадлежать одному каналу и альбому")
-    if grouped_id is None and len(items) != 1:
-        raise ValueError("Одиночный пост содержит ровно одно сообщение")
-    if len({item.message_id for item in items}) != len(items):
-        raise ValueError("Сообщения поста не должны повторяться")
 
+    # Подпись может находиться в любой части альбома; сохраняем все тексты и порядок фото.
     texts = []
     photos = []
     for item in items:
-        payload = item.payload
-        if payload["text"]:
-            texts.append(payload["text"])
-        media = payload["media"]
+        if item.payload["text"]:
+            texts.append(item.payload["text"])
+        media = item.payload["media"]
         if media and media["kind"] == "photo":
-            photos.append(PostPhoto(photo_id=int(media["id"]), message_id=item.message_id))
+            photos.append({"photo_id": media["id"], "message_id": item.message_id})
 
-    return cls(
-        channel_id=first.channel_id,
-        grouped_id=int(grouped_id) if grouped_id is not None else None,
-        text="\n\n".join(texts),
-        photos=tuple(photos),
-        source_url=first.payload["source_url"],
-        snapshots=items,
-    )
+    return {
+        "channel_id": first.channel_id,
+        "last_message_id": items[-1].message_id,
+        "grouped_id": grouped_id,
+        "message_ids": tuple(item.message_id for item in items),
+        "message_len": len(items),
+        "text": "\n\n".join(texts),
+        "photos": photos,
+        "source_url": first.payload["source_url"],
+        "last_update": max(as_utc(item.source_at or item.observed_at) for item in items),
+    }
 
-def start_thread() -> None:
-    Thread(target=from_messages, daemon=True).start()
 
-def queue_put(items: list) -> None:
-    queue_posts.put(items)
+class Post(PostData):
+    """Публикация со снимками Telegram для атомарного сохранения через сервис."""
 
-def from_messages():
-    while True:
-        items = tuple(queue_posts.get())
+    # Снимки нужны сервису записи и исключаются из публичного JSON.
+    snapshots: tuple[ObservedEvent, ...] = Field(exclude=True, repr=False)
+
+    @classmethod
+    def from_snapshots(cls, snapshots: Sequence[ObservedEvent]) -> Self:
+        """Собрать текст и фотографии в порядке исходных сообщений."""
+        items = tuple(sorted(snapshots, key=lambda item: item.message_id))
         if not items:
             raise ValueError("Для поста нужно хотя бы одно сообщение")
-        first = items[0]
-        grouped_id = first.grouped_id
-        if grouped_id is None and len(items) != 1:
-            raise ValueError("Одиночный пост содержит ровно одно сообщение")
-        if len({item.id for item in items}) != len(items):
-            raise ValueError("Сообщения поста не должны повторяться")
+        if any(item.kind != "message_snapshot" or item.payload is None for item in items):
+            raise ValueError("Пост собирается из снимков сообщений")
+        # Общие проверки состава, границы и фотографий выполняет PostData.
+        return cls(**post_fields(items), snapshots=items)
 
-        text = first.message
-        photos = []
-        for item in items:
-            media = item.media
-            if media and media.photo:
-                photos.append(PostPhoto(photo_id=int(media.photo.id), message_id=item.id))
-
-        message = Message(
-            channel_id=first.chat_id,
-            last_message_id = items[-1].id,
-            grouped_id=int(grouped_id) if grouped_id is not None else None,
-            message_len = len(items),
-            text=text,
-            photos=tuple(photos)
-        )
-        #TODO функция добавления поста в базу данных
-        queue_posts.task_done()
-
+    @classmethod
+    def from_messages(
+        cls, messages: Sequence[types.Message], channel, *, origin: str = "history",
+        read_started_at=None,
+    ) -> Self:
+        return cls.from_snapshots([
+            snapshot(message, channel, origin=origin, read_started_at=read_started_at)
+            for message in messages
+        ])

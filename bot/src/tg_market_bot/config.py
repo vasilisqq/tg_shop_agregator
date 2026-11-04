@@ -16,10 +16,11 @@ class BotSettings(BaseSettings):
     )
 
     token: SecretStr
-    admin_chat_id: int | None = None
     mini_app_url: HttpUrl | None = None
     api_url: HttpUrl = HttpUrl("http://127.0.0.1:8000")
+    # По умолчанию HTTP-лимиты длиннее RPC-лимитов API, чтобы бот успел получить его ответ.
     command_timeout: float = Field(default=20, gt=0, le=120)
+    history_sync_timeout: float = Field(default=610, gt=0, le=86400)
     polling_timeout: int = Field(default=30, ge=1, le=60)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
@@ -30,13 +31,6 @@ class BotSettings(BaseSettings):
             validate_token(value.get_secret_value())
         except TokenValidationError:
             raise ValueError("TG_BOT_TOKEN: нужен токен бота из @BotFather") from None
-        return value
-
-    @field_validator("admin_chat_id")
-    @classmethod
-    def validate_admin_chat_id(cls, value: int | None) -> int | None:
-        if value == 0:
-            raise ValueError("TG_BOT_ADMIN_CHAT_ID не может быть нулём")
         return value
 
     @field_validator("mini_app_url")

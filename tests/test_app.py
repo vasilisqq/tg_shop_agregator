@@ -15,16 +15,11 @@ from tg_market.messaging import CommandMessage, create_broker, request_command
 class FakeTelegram:
     def __init__(self):
         self.connection_lost = asyncio.get_running_loop().create_future()
-        self.started = asyncio.Event()
         self.opened = 0
         self.closed = 0
         self.iter_dialogs = Mock(side_effect=AssertionError("Обход архива отключён"))
         self.get_messages = AsyncMock(side_effect=AssertionError("Чтение постов отключено"))
         self.set_receive_updates = AsyncMock()
-
-    async def get_me(self):
-        self.started.set()
-        return SimpleNamespace(id=1, username="observer")
 
     def is_connected(self):
         return self.opened > self.closed and not self.connection_lost.done()
