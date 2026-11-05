@@ -20,6 +20,7 @@ class PostPhoto(BaseModel):
 
     photo_id: TelegramID
     message_id: PositiveInt
+    # Публичный адрес подтверждённого объекта S3; None до подключения/загрузки медиа.
     url: str | None = None
 
 

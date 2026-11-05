@@ -1,39 +1,44 @@
 import pytest
-from telethon import types, utils
+from telethon import types
 
-from tg_market.telegram.records import snapshot
+from tg_market.schemas import Message
+from tg_market.telegram.records import deletion, snapshot
 
 
-def test_album_and_cross_peer_reply_keep_full_identity(channel, make_message):
-    message = make_message(
-        grouped_id=9007199254740993,
-        reply_to=types.MessageReplyHeader(
-            reply_to_msg_id=15, reply_to_top_id=12, reply_to_peer_id=types.PeerChannel(444)
-        ),
-        post_author="Подпись автора",
-    )
+def test_message_schema_preserves_full_identity_in_json(channel, make_message):
+    message = make_message(grouped_id=9007199254740993)
     result = snapshot(message, channel, origin="history")
-    assert result.payload["grouped_id"] == "9007199254740993"
-    assert result.payload["reply_to"] == {
-        "peer_id": str(utils.get_peer_id(types.PeerChannel(444))),
-        "message_id": "15", "top_message_id": "12",
-    }
-    assert result.payload["parsed"]["contact_candidates"] == ["@seller"]
+    assert isinstance(result, Message)
+    assert result.grouped_id == 9007199254740993
+    serialized = result.model_dump(mode="json")
+    assert serialized["grouped_id"] == "9007199254740993"
+    restored = Message.model_validate_json(result.model_dump_json())
+    assert restored.model_dump(mode="json") == serialized
+    assert not {"raw", "payload", "origin", "pts", "read_started_at"} & serialized.keys()
 
 
-def test_photo_metadata_and_content_revision(channel, make_message):
+def test_photo_metadata_and_source_reference(channel, make_message):
     message = make_message(media=types.MessageMediaPhoto(photo=types.Photo(
         id=123, access_hash=456, file_reference=b"reference", date=channel.date,
         sizes=[types.PhotoSize(type="x", w=640, h=800, size=1000)], dc_id=2,
     )))
     first = snapshot(message, channel, origin="history")
-    assert first.payload["media"]["sizes"] == [{"width": 640, "height": 800}]
+    assert first.photo.model_dump(mode="json") == {
+        "id": "123", "sizes": [{"width": 640, "height": 800}], "url": None,
+    }
     message.views = 100
     channel.username = None
     second = snapshot(message, channel, origin="reconcile")
-    assert second.content_hash == first.content_hash
-    assert second.payload["source_url"] == "https://t.me/c/1234567890/1"
-    assert second.raw["media"]["photo"]["id"] == 123
+    assert second.text == first.text
+    assert second.photo == first.photo
+    assert second.source_url == "https://t.me/c/1234567890/1"
+
+
+def test_deletion_does_not_invent_a_telegram_timestamp():
+    result = deletion(-1001234567890, 7, origin="live_delete", pts=20)
+    assert result.deleted
+    assert result.source_at is None
+    assert result.observed_at.tzinfo is not None
 
 
 def test_mismatched_message_peer_is_rejected(channel, make_message):

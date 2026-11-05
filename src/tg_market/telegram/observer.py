@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import aclosing
@@ -7,18 +6,19 @@ from dataclasses import dataclass
 
 from telethon import errors, events, types, utils
 
-from tg_market.schemas import HistorySyncResult, PostData
+from tg_market.schemas import HistorySyncResult, Message, PostData
 from tg_market.services import ChannelService, PostService
 from tg_market.services.post import PostChangedDuringRead
+from tg_market.storage import S3Storage, photo_key
 from tg_market.telegram.post import Post
-from tg_market.telegram.records import ObservedEvent, deletion, snapshot, utcnow
+from tg_market.telegram.records import deletion, snapshot, utcnow
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
 class HistoryCursor:
-    """Позиция обхода истории, включая прочитанные служебные сообщения."""
+    """Общая изменяемая позиция генератора и его потребителя, включая служебные ID."""
 
     last_message_id: int = 0
 
@@ -39,27 +39,60 @@ class Observer:
     def __init__(
         self, client, *,
         channel_service: ChannelService, post_service: PostService,
+        photo_storage: S3Storage | None = None,
     ):
         self.client = client
         self.channel_service = channel_service
         self.post_service = post_service
+        self.photo_storage = photo_storage
         self.failure = None
+
+    async def _upload_photo(self, message: types.Message, item: Message) -> Message:
+        """Подтвердить S3-объект до записи URL, вне транзакции БД."""
+        if self.photo_storage is None or item.photo is None:
+            return item
+        photo = message.photo
+        key = photo_key(item.channel_id, item.message_id, item.photo.id)
+        if not await self.photo_storage.exists(key):
+            # У Photo бывает видеоверсия; download_media без thumb предпочитает её.
+            # Передаём сам Photo: у web preview может быть ещё и отдельный document.
+            sizes = [size for size in photo.sizes if isinstance(size, (
+                types.PhotoSize, types.PhotoSizeProgressive,
+                types.PhotoCachedSize, types.PhotoStrippedSize,
+            ))]
+            if not sizes:
+                raise RuntimeError(
+                    f"Telegram не вернул размеры фотографии {item.channel_id}/{item.message_id}",
+                )
+            size = max(sizes, key=lambda size: getattr(size, "w", 0) * getattr(size, "h", 0))
+            content = await telegram_call(
+                self.client.download_media, photo, file=bytes, thumb=size.type,
+            )
+            if not isinstance(content, bytes) or not content:
+                raise RuntimeError(
+                    f"Telegram не вернул фотографию {item.channel_id}/{item.message_id}",
+                )
+            await self.photo_storage.upload_photo(key, content)
+            logger.info("Фотография сохранена в S3: %s", key)
+        return item.model_copy(update={
+            "photo": item.photo.model_copy(update={"url": self.photo_storage.public_url(key)}),
+        })
 
     async def _register_channel(self, channel) -> int:
         channel_id = utils.get_peer_id(channel)
         await self.channel_service.register(channel_id, channel.title, channel.username)
         return channel_id
 
-    async def capture(self, item: ObservedEvent):
+    async def capture(self, item: Message):
         result, post_id = await self.post_service.capture(item)
         if result.applied and result.reason != "refreshed":
-            if item.kind == "message_deleted":
+            if item.deleted:
                 logger.info(
                     "DELETE %s/%s [%s] post=%s",
                     item.channel_id, item.message_id, item.origin, post_id,
                 )
             else:
-                text = " ".join(item.payload["text"].split())[:160]
+                text = " ".join(item.text.split())[:160]
                 logger.info(
                     "%s %s/%s post=%s %s",
                     item.origin.upper(), item.channel_id, item.message_id, post_id, text,
@@ -86,10 +119,9 @@ class Observer:
             channel_id = utils.get_peer_id(types.PeerChannel(update.channel_id))
             if await self.channel_service.get(channel_id) is None:
                 return
-            raw = json.loads(update.to_json())
             for message_id in update.messages:
                 await self.capture(deletion(channel_id, message_id, origin="live_delete",
-                                            pts=update.pts, raw=raw))
+                                            pts=update.pts))
         elif isinstance(update, (types.UpdateNewChannelMessage, types.UpdateEditChannelMessage)):
             message = update.message
             if not isinstance(message, types.Message) or not isinstance(
@@ -104,7 +136,8 @@ class Observer:
             origin = (
                 "live_edit" if isinstance(update, types.UpdateEditChannelMessage) else "live_new"
             )
-            result = await self.capture(snapshot(message, channel, origin=origin, pts=update.pts))
+            item = snapshot(message, channel, origin=origin, pts=update.pts)
+            result = await self.capture(await self._upload_photo(message, item))
             if result.needs_reconcile:
                 await self.reconcile_ids(channel_id, [message.id])
 
@@ -160,7 +193,7 @@ class Observer:
 
     async def _read_ids(
         self, channel, ids: Sequence[int], *, post: Post | None = None,
-    ) -> list[ObservedEvent]:
+    ) -> list[Message]:
         """Проверить весь ответ Telegram до применения снимков и удалений."""
         channel_id = utils.get_peer_id(channel)
         metadata = await self.channel_service.get(channel_id)
@@ -193,13 +226,17 @@ class Observer:
                 ))
             else:
                 raise RuntimeError("Telegram вернул неподдержанный тип сообщения при сверке")
+        # Сначала проверяем полный ответ, затем загружаем медиа выбранных сообщений.
+        for index, (message, item) in enumerate(zip(batch, items, strict=True)):
+            if not item.deleted:
+                items[index] = await self._upload_photo(message, item)
         return items
 
     async def _store_publication(self, channel, post: Post) -> PostData | None:
         """Сверить выбранные ID перед записью, повторяя чтение при конкурентной правке."""
         for _attempt in range(3):
             try:
-                # блять нахуя read_ids
+                # Пока альбом собирался или ждал в очереди, ранние части могли изменить/удалить.
                 observations = await self._read_ids(channel, post.message_ids, post=post)
                 return await self.post_service.save(post, observations=observations)
             except PostChangedDuringRead:
@@ -229,27 +266,27 @@ class Observer:
                 raise RuntimeError("Telegram вернул историю за пределами запрошенного диапазона")
             for message in batch:
                 if isinstance(message, types.Message):
-                    await self.capture(snapshot(message, channel, origin="history",
-                                                read_started_at=started))
+                    item = snapshot(message, channel, origin="history", read_started_at=started)
+                    await self.capture(await self._upload_photo(message, item))
             offset_id = min(message.id for message in batch)
             if remaining is not None:
                 remaining -= len(batch)
 
-    # async def reconcile_ids(self, channel, ids: list[int]) -> None:
-    #     """Перечитать известные ID; при гонке повторить только спорные сообщения."""
-    #     pending = ids
-    #     for _attempt in range(3):
-    #         retry = []
-    #         for offset in range(0, len(pending), 100):
-    #             items = await self._read_ids(channel, pending[offset:offset + 100])
-    #             for item in items:
-    #                 result = await self.capture(item)
-    #                 if result.needs_reconcile:
-    #                     retry.append(item.message_id)
-    #         if not retry:
-    #             return
-    #         pending = retry
-    #     raise RuntimeError("Сообщения менялись во время сверки; перезапусти наблюдатель")
+    async def reconcile_ids(self, channel, ids: list[int]) -> None:
+        """Перечитать известные ID; при гонке повторить только спорные сообщения."""
+        pending = ids
+        for _attempt in range(3):
+            retry = []
+            for offset in range(0, len(pending), 100):
+                items = await self._read_ids(channel, pending[offset:offset + 100])
+                for item in items:
+                    result = await self.capture(item)
+                    if result.needs_reconcile:
+                        retry.append(item.message_id)
+            if not retry:
+                return
+            pending = retry
+        raise RuntimeError("Сообщения менялись во время сверки; перезапусти наблюдатель")
 
     async def synchronize(self, channel, *, initial_limit: int) -> None:
         """Дочитать пропущенный диапазон и сверить ранее известные сообщения."""
@@ -338,6 +375,8 @@ class Observer:
                         message, (types.Message, types.MessageService, types.MessageEmpty),
                     ):
                         raise RuntimeError("Telegram вернул неподдержанный тип сообщения")
+                    if message.id <= cursor.last_message_id:
+                        raise RuntimeError("Telegram вернул историю с нарушением порядка ID")
                     cursor.last_message_id = message.id
                     if not isinstance(message, types.Message):
                         continue
@@ -346,7 +385,7 @@ class Observer:
                         items = []
                     grouped_id = message.grouped_id
                     items.append(snapshot(
-                        message, channel
+                        message, channel, origin="history", read_started_at=started,
                     ))
                     if grouped_id is None:
                         yield Post.from_snapshots(items)
@@ -362,22 +401,30 @@ class Observer:
     async def synchronize_history(self, channel) -> HistorySyncResult:
         """Сохранить всю историю и вернуть итог для RPC-ответа команды."""
         channel_id = await self._register_channel(channel)
-        # зачем тут класс ради одного поля
-        last_message_id = 0
+        previous = await self.channel_service.watermark(channel_id)
+        # int при присваивании внутри генератора не обновит переменную вызывающей функции.
+        cursor = HistoryCursor()
         # Ограниченная очередь тормозит чтение, если сохранение не успевает за Telegram.
         queue: asyncio.Queue[Post | None] = asyncio.Queue(maxsize=5)
 
         async def produce() -> None:
+            reconciled = False
             while True:
-                previous_id = last_message_id
-                # Закрываем генератор и при отмене читателя, ожидающего свободного места в очереди.
-                # что такое aclosing
+                previous_id = cursor.last_message_id
+                # aclosing вызывает await history.aclose() при выходе, в том числе при отмене
+                # задачи, ожидающей свободного места в queue.put().
                 async with aclosing(self.process_history(channel, cursor=cursor)) as history:
                     async for post in history:
                         await queue.put(post)
                 # После записи дочитываем сообщения, появившиеся за время обработки очереди.
                 await queue.join()
-                elif last_message_id == previous_id:
+                if not reconciled:
+                    # Удалённых старых ID уже нет в истории: проверяем их отдельным запросом.
+                    await self.reconcile_ids(
+                        channel, await self.post_service.messages.active_ids(channel_id),
+                    )
+                    reconciled = True
+                elif cursor.last_message_id == previous_id:
                     break
             # Сигнал конца идёт за последним постом: потребитель сначала завершит все записи.
             await queue.put(None)
@@ -406,7 +453,7 @@ class Observer:
         posts_count, messages_count = await self.post_service.counts(channel_id)
         # Контрольную точку продвигаем лишь после всех записей и финальной сверки.
         await self.channel_service.mark_synced(channel_id, cursor.last_message_id)
-        watermark = cursor.last_message_id
+        watermark = max(cursor.last_message_id, previous or 0)
         result = HistorySyncResult(
             channel_id=channel_id, posts_count=posts_count, messages_count=messages_count,
             last_message_id=watermark,

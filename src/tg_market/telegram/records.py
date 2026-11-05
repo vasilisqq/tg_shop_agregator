@@ -1,24 +1,18 @@
-import hashlib
-import json
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from telethon import types, utils
 
-from tg_market.parsing.text import parse_text
 from tg_market.schemas.message import Message
+
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-def digest(value) -> str:
-    encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(encoded.encode()).hexdigest()
-
-
-def snapshot(message, channel) -> Message:
-    """Нормализовать сообщение Telegram, сохранив исходный ответ для журнала."""
+def snapshot(
+    message, channel, *, origin: str = "history", pts=None, read_started_at=None,
+) -> Message:
+    """Преобразовать ответ Telethon в проверенный снимок без дублирования raw/payload."""
     if not isinstance(message.peer_id, types.PeerChannel):
         raise ValueError("Ожидается полное сообщение канала")
     channel_id = utils.get_peer_id(message.peer_id)
@@ -45,20 +39,23 @@ def snapshot(message, channel) -> Message:
         source_at=message.edit_date or message.date,
         observed_at=utcnow(),
         photo=media,
-        text=message.message or None,
-        grouped_id=message.grouped_id or None
+        text=message.message or "",
+        grouped_id=message.grouped_id,
+        origin=origin,
+        pts=pts,
+        read_started_at=read_started_at,
+        channel_username=channel.username,
     )
 
 
 def deletion(channel_id: int, message_id: int, *, origin: str, pts=None,
-             raw=None, read_started_at=None) -> ObservedEvent:
+             read_started_at=None) -> Message:
     """Создать маркер удаления, даже если исходный снимок ещё не был получен."""
-    return ObservedEvent(
+    return Message(
         channel_id=channel_id,
         message_id=message_id,
-        kind="message_deleted",
+        deleted=True,
         origin=origin,
         pts=pts,
-        raw=raw or {"channel_id": str(channel_id), "message_id": str(message_id), "deleted": True},
         read_started_at=read_started_at,
     )

@@ -1,15 +1,12 @@
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tg_market.db.database import Database
-from tg_market.db.models import Event, Message
-from tg_market.repositories import EventRepository, MessageRepository
+from tg_market.db.models import Message
+from tg_market.repositories import ChannelRepository, MessageRepository
+from tg_market.schemas.message import Message as MessageData
 from tg_market.schemas.types import as_utc
-
-if TYPE_CHECKING:
-    from tg_market.telegram.records import ObservedEvent
 
 
 @dataclass(frozen=True)
@@ -22,26 +19,39 @@ class IngestResult:
 
 
 class MessageService:
-    """Применять события к сообщениям и вести журнал в одной транзакции."""
+    """Хранить только актуальное состояние, проверяя порядок снимков и удалений."""
 
     def __init__(self, database: Database):
         self.database = database
 
     @staticmethod
-    def _decision(row: Message | None, item: "ObservedEvent") -> IngestResult:
+    def _same_content(row: Message, item: MessageData) -> bool:
+        return (row.grouped_id, row.text, row.photo_id) == (
+            item.grouped_id, item.text, item.photo_id,
+        )
+
+    @classmethod
+    def _decision(cls, row: Message | None, item: MessageData) -> IngestResult:
         """Решить, можно ли заменить сохранённую версию входящим наблюдением."""
         if row is None:
             return IngestResult(True, "created")
         # Удаление окончательно: запоздалый снимок не должен восстановить Telegram-сообщение.
         if row.deleted:
             return IngestResult(False, "tombstone")
+        source_at = as_utc(item.source_at) if item.source_at else None
+        previous_source_at = as_utc(row.source_at) if row.source_at else None
+        same_content = cls._same_content(row, item)
+        if (
+            not item.deleted and same_content and source_at == previous_source_at
+            and item.observed_at <= as_utc(row.observed_at)
+            and (item.pts is None or (row.last_pts is not None and item.pts <= row.last_pts))
+        ):
+            return IngestResult(False, "duplicate")
         # Ответ RPC мог устареть ещё в пути, пока параллельно сохранялось другое наблюдение.
         if item.read_started_at and as_utc(row.observed_at) > as_utc(item.read_started_at):
             return IngestResult(False, "changed_during_read", True)
-        if item.kind == "message_deleted":
+        if item.deleted:
             return IngestResult(True, "deleted")
-        source_at = as_utc(item.source_at) if item.source_at else None
-        previous_source_at = as_utc(row.source_at) if row.source_at else None
         if source_at and previous_source_at and source_at < previous_source_at:
             return IngestResult(False, "older_source")
         # pts задаёт порядок live-обновлений канала; у снимков из истории этого счётчика нет.
@@ -53,69 +63,58 @@ class MessageService:
         # Даты Telegram имеют точность до секунды. Разный контент с одинаковой датой
         # без надёжного порядка требует чтения текущего состояния.
         if (
-            item.content_hash != row.content_hash
+            not same_content
             and source_at is not None and source_at == previous_source_at
             and item.read_started_at is None
             and not (ordered_live and row.last_origin.startswith("live"))
         ):
             return IngestResult(False, "ambiguous_order", True)
-        reason = "refreshed" if item.content_hash == row.content_hash else "updated"
+        reason = "refreshed" if same_content else "updated"
         return IngestResult(True, reason)
 
-    async def ingest(self, item: "ObservedEvent") -> IngestResult:
+    async def ingest(self, item: MessageData) -> IngestResult:
         async with self.database.transaction() as session:
+            # Блокировка существующего канала защищает и первое создание сообщения.
+            await ChannelRepository(session).get(item.channel_id, for_update=True)
             return await self.ingest_in_session(session, item)
 
-    async def ingest_in_session(self, session: AsyncSession, item: "ObservedEvent") -> IngestResult:
-        """Применить событие в транзакции вызывающего сервиса, в том числе целого альбома."""
+    async def ingest_in_session(self, session: AsyncSession, item: MessageData) -> IngestResult:
+        """Применить снимок в транзакции вызывающего сервиса, в том числе целого альбома."""
         messages = MessageRepository(session)
-        events = EventRepository(session)
         row = await messages.get(item.channel_id, item.message_id, for_update=True)
         decision = self._decision(row, item)
         if (
-            decision.applied
-            and item.read_started_at
-            and item.kind == "message_snapshot"
-            and row is not None
-            and row.raw == item.raw
-            and row.payload == item.payload
+            row is not None and not row.deleted and row.photo_id == item.photo_id
+            and item.photo_url is not None
         ):
-            # Одинаковое повторное чтение тоже фиксирует порядок: live-правки из той же
-            # секунды нельзя применять поверх него без сверки.
-            row.observed_at = item.observed_at
+            # Загрузка медиа независима от версии текста. Повтор может заполнить URL,
+            # но URL прежнего photo_id никогда не прикрепляется к новой фотографии.
+            row.photo_url = item.photo_url
+        if not decision.applied:
+            return decision
+        if row is None:
+            row = Message(
+                channel_id=item.channel_id, message_id=item.message_id,
+                deleted=False, text="", last_origin=item.origin, observed_at=item.observed_at,
+            )
+            session.add(row)
+        row.observed_at = max(as_utc(row.observed_at), item.observed_at)
+        row.last_pts = max(row.last_pts or 0, item.pts or 0) or None
+        if decision.reason != "refreshed" or item.read_started_at:
+            # Даже одинаковый RPC-снимок закрывает возможность применить запоздалую
+            # live-правку из той же секунды без новой сверки.
             row.last_origin = item.origin
-            return IngestResult(False, "unchanged")
-        # Новые отклонённые события тоже попадают в журнал с причиной отказа.
-        inserted = await events.add_if_new(Event(
-            id=item.key, channel_id=item.channel_id, message_id=item.message_id,
-            kind=item.kind, origin=item.origin, received_at=item.observed_at,
-            pts=item.pts, applied=decision.applied, reason=decision.reason,
-            payload=item.payload, raw=item.raw,
-        ))
-        if not inserted:
-            return IngestResult(False, "duplicate")
-
-        if decision.applied:
-            if row is None:
-                row = Message(channel_id=item.channel_id, message_id=item.message_id,
-                              revision=0, deleted=False)
-                session.add(row)
-            # Ревизия растёт только при изменении содержимого или удалении.
-            changed = row.content_hash != item.content_hash or item.kind == "message_deleted"
-            row.revision += int(changed)
-            row.observed_at = item.observed_at
-            row.last_pts = max(row.last_pts or 0, item.pts or 0) or None
-            if changed or item.read_started_at:
-                row.last_origin = item.origin
-            if item.kind == "message_deleted":
-                # Последний payload сохраняем: он помогает найти альбом даже после удаления.
-                row.deleted = True
-            else:
-                row.content_hash = item.content_hash
-                row.source_at = item.source_at
-                row.payload = item.payload
-                row.raw = item.raw
-        return decision
+        if item.deleted:
+            # Исходные поля и связь с постом остаются доступны после удаления.
+            row.deleted = True
+        else:
+            row.source_at = item.source_at
+            row.grouped_id = item.grouped_id
+            row.text = item.text
+            if row.photo_id != item.photo_id:
+                row.photo_url = item.photo_url
+            row.photo_id = item.photo_id
+        return IngestResult(False, "unchanged") if decision.reason == "refreshed" else decision
 
     async def active_ids(self, channel_id: int) -> list[int]:
         async with self.database.session() as session:
@@ -124,13 +123,16 @@ class MessageService:
     async def list_messages(
         self, *, channel_id: int | None = None, limit: int = 20,
         include_deleted: bool = False,
-    ) -> list[dict]:
+    ) -> list[MessageData]:
         async with self.database.session() as session:
             rows = await MessageRepository(session).list_recent(
                 channel_id=channel_id, limit=limit, include_deleted=include_deleted,
             )
-            return [{
-                "channel_id": str(row.channel_id), "message_id": str(row.message_id),
-                "revision": row.revision, "deleted": row.deleted,
-                "observed_at": as_utc(row.observed_at).isoformat(), "message": row.payload,
-            } for row in rows]
+            return [MessageData(
+                channel_id=row.channel_id, message_id=row.message_id, grouped_id=row.grouped_id,
+                deleted=row.deleted, source_at=row.source_at, observed_at=row.observed_at,
+                text=row.text,
+                photo={"id": row.photo_id, "url": row.photo_url}
+                if row.photo_id is not None else None,
+                origin=row.last_origin, pts=row.last_pts, channel_username=row.channel.username,
+            ) for row in rows]

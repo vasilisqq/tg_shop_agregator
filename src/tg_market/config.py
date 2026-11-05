@@ -1,7 +1,7 @@
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
@@ -30,6 +30,44 @@ class Settings(BaseSettings):
     api_host: str = "127.0.0.1"
     api_port: int = Field(default=8000, ge=1, le=65535)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    s3_endpoint_url: str | None = None
+    s3_region: str = Field(default="auto", min_length=1)
+    s3_bucket: str | None = Field(default=None, min_length=1, max_length=63)
+    s3_access_key_id: SecretStr | None = None
+    s3_secret_access_key: SecretStr | None = None
+    s3_public_base_url: str | None = None
+
+    @field_validator("s3_endpoint_url", "s3_public_base_url")
+    @classmethod
+    def validate_s3_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            url = URL(value)
+            if (
+                url.scheme not in {"http", "https"} or not url.host or url.port == 0
+                or url.user is not None or url.password is not None or url.query or url.fragment
+            ):
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError("S3: ожидается HTTP(S) URL без пароля, query и fragment") from exc
+        return str(url).rstrip("/")
+
+    @model_validator(mode="after")
+    def validate_s3_configuration(self) -> Self:
+        fields = (
+            "s3_endpoint_url", "s3_bucket", "s3_access_key_id",
+            "s3_secret_access_key", "s3_public_base_url",
+        )
+        if any(getattr(self, name) is not None for name in fields):
+            missing = ["TG_" + name.upper() for name in fields if not getattr(self, name)]
+            if missing:
+                raise ValueError("Для S3 заполни: " + ", ".join(missing))
+        return self
+
+    @property
+    def s3_enabled(self) -> bool:
+        return self.s3_bucket is not None
 
     @field_validator("api_hash")
     @classmethod

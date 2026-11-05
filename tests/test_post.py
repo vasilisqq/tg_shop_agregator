@@ -1,5 +1,3 @@
-from dataclasses import replace
-
 import pytest
 from telethon import types, utils
 
@@ -17,9 +15,9 @@ def test_post_combines_all_captions_in_message_order(channel, make_message):
     assert post.text == "Куртка 2500 ₽\n\nРазмер M"
     assert post.message_ids == (3, 5, 7)
     assert post.snapshots == (first, second, third)
-    assert first.payload["text"] == "Куртка 2500 ₽"
-    assert second.payload["text"] == "Размер M"
-    assert third.payload["text"] == ""
+    assert first.text == "Куртка 2500 ₽"
+    assert second.text == "Размер M"
+    assert third.text == ""
 
 
 def test_single_photo_has_its_caption_and_source_reference(channel, make_message):
@@ -51,7 +49,7 @@ def test_post_rejects_unrelated_or_invalid_snapshots(channel, make_message, inva
         channel, origin="latest",
     )
     if invalid == "channel":
-        second = replace(second, channel_id=second.channel_id - 1)
+        second = second.model_copy(update={"channel_id": second.channel_id - 1})
     elif invalid == "duplicate":
         second = first
     elif invalid == "deletion":

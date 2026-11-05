@@ -13,6 +13,7 @@ from tg_market.messaging import (
 )
 from tg_market.schemas import CommandMessage, CommandResult
 from tg_market.services import ChannelService, PostService
+from tg_market.storage import S3Storage
 from tg_market.telegram.observer import Observer
 from tg_market.telegram.references import resolve_channel
 
@@ -22,10 +23,11 @@ logger = logging.getLogger(__name__)
 class CommandWorker:
     """FastStream получает команды и возвращает результат выполнения через RabbitMQ."""
 
-    def __init__(self, client):
+    def __init__(self, client, *, photo_storage: S3Storage | None = None):
         self.client = client
         self.observer = Observer(
             self.client, channel_service=ChannelService(db), post_service=PostService(db),
+            photo_storage=photo_storage,
         )
         self.broker = create_broker()
         self.broker.subscriber(

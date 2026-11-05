@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from telethon import types, utils
 
-from tg_market.db.models import Event, Message, PostMessage
+from tg_market.db.models import Message, PostMessage
 from tg_market.repositories import PostRepository
 from tg_market.schemas import PostRead
 from tg_market.telegram.post import Post
@@ -45,13 +45,48 @@ async def test_album_is_saved_once_and_schema_preserves_64_bit_ids(
     assert PostRead.model_validate_json(saved.model_dump_json()) == saved
     assert await message_service.active_ids(utils.get_peer_id(channel)) == [3, 5]
     async with database.session() as session:
-        assert await session.scalar(select(func.count()).select_from(Event)) == 2
+        assert await session.scalar(select(func.count()).select_from(Message)) == 2
         assert (await session.execute(select(
             PostMessage.message_id, PostMessage.post_id,
         ).order_by(PostMessage.message_id))).all() == [(3, saved.id), (5, saved.id)]
 
 
-async def test_post_failure_rolls_back_the_whole_album_and_journal(
+@pytest.mark.parametrize("invalid", ["missing", "duplicate", "channel"])
+async def test_incomplete_reconciliation_cannot_save_a_partial_album(
+    post_service, message_service, channel, make_message, invalid,
+):
+    post = Post.from_messages([
+        make_message(2, grouped_id=123), make_message(5, grouped_id=123),
+    ], channel)
+    observations = list(post.snapshots)
+    if invalid == "missing":
+        observations.pop()
+    elif invalid == "duplicate":
+        observations[1] = observations[0]
+    else:
+        observations[1] = observations[1].model_copy(update={"channel_id": post.channel_id - 1})
+    with pytest.raises(ValueError, match="все сообщения"):
+        await post_service.save(post, observations=observations)
+    assert await post_service.list_posts(include_deleted=True) == []
+    assert await message_service.list_messages(include_deleted=True) == []
+
+
+async def test_post_link_uses_current_channel_username_without_resaving(
+    post_service, channel_service, channel, make_message,
+):
+    await post_service.save(Post.from_messages([make_message(2)], channel))
+    channel_id = utils.get_peer_id(channel)
+    original = await post_service.get_for_message(channel_id, 2)
+    await channel_service.register(channel_id, channel.title, "renamed_market")
+    renamed = await post_service.get_for_message(channel_id, 2)
+    assert renamed.id == original.id
+    assert renamed.source_url == "https://t.me/renamed_market/2"
+    await channel_service.register(channel_id, channel.title, None)
+    private = await post_service.get_for_message(channel_id, 2)
+    assert private.source_url == f"https://t.me/c/{channel.id}/2"
+
+
+async def test_post_failure_rolls_back_the_whole_album_and_links(
     post_service, database, channel, make_message, monkeypatch,
 ):
     link_messages = PostRepository.link_messages
@@ -68,7 +103,7 @@ async def test_post_failure_rolls_back_the_whole_album_and_journal(
         await post_service.save(post)
     assert await post_service.list_posts(include_deleted=True) == []
     async with database.session() as session:
-        for model in (Message, Event, PostMessage):
+        for model in (Message, PostMessage):
             assert await session.scalar(select(func.count()).select_from(model)) == 0
 
 
@@ -151,7 +186,7 @@ async def test_photo_edit_and_last_member_deletion_keep_the_post_id(
 
 
 @pytest.mark.parametrize("all_deleted", [False, True])
-async def test_deletion_before_first_save_retains_ownership_without_source_payload(
+async def test_deletion_before_first_save_retains_ownership_without_source_content(
     post_service, database, channel, make_message, all_deleted,
 ):
     post = Post.from_messages([
@@ -172,7 +207,10 @@ async def test_deletion_before_first_save_retains_ownership_without_source_paylo
     ))
     assert post_id == saved.id
     async with database.session() as session:
-        assert (await session.get(Message, (post.channel_id, 5))).payload is None
+        removed = await session.get(Message, (post.channel_id, 5))
+        assert removed.source_at is None
+        assert removed.text == ""
+        assert removed.photo_id is None
 
     # Ни запоздалый снимок, ни повтор удаления не создают новую публикацию.
     await post_service.save(post)
@@ -246,7 +284,7 @@ async def test_album_links_sources_seen_before_saving_and_late_members(
     assert await post_service.get_for_message(channel_id, 4) == updated
 
 
-async def test_live_refresh_failure_rolls_back_source_and_event(
+async def test_live_refresh_failure_rolls_back_source_and_post(
     post_service, database, channel, make_message, monkeypatch,
 ):
     post = Post.from_messages([
@@ -266,7 +304,7 @@ async def test_live_refresh_failure_rolls_back_source_and_event(
     assert await post_service.get_for_message(post.channel_id, 5) == saved
     async with database.session() as session:
         assert not (await session.get(Message, (post.channel_id, 5))).deleted
-        assert await session.scalar(select(func.count()).select_from(Event)) == 2
+        assert await session.scalar(select(func.count()).select_from(Message)) == 2
 
 
 async def test_source_cannot_be_reassigned_to_another_post(

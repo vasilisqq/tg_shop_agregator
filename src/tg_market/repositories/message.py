@@ -2,6 +2,7 @@ from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import joinedload
 
 from tg_market.db.models import Message, PostMessage
 
@@ -26,7 +27,7 @@ class MessageRepository:
         """Подхватить снимки альбома, полученные до первого сохранения публикации."""
         query = select(Message.message_id).outerjoin(PostMessage).where(
             Message.channel_id == channel_id,
-            Message.payload["grouped_id"].as_string() == str(grouped_id),
+            Message.grouped_id == grouped_id,
             PostMessage.post_id.is_(None),
         )
         return list(await self.session.scalars(query))
@@ -41,7 +42,9 @@ class MessageRepository:
         self, *, channel_id: int | None = None, limit: int = 20,
         include_deleted: bool = False,
     ) -> list[Message]:
-        query = select(Message).order_by(Message.observed_at.desc(), Message.message_id.desc())
+        query = select(Message).options(joinedload(Message.channel)).order_by(
+            Message.observed_at.desc(), Message.message_id.desc(),
+        )
         if channel_id is not None:
             query = query.where(Message.channel_id == channel_id)
         if not include_deleted:

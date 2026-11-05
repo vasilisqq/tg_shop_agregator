@@ -1,12 +1,12 @@
 import asyncio
 from datetime import timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import pytest
 from sqlalchemy import delete, func, select
-from telethon import errors, types, utils
+from telethon import TelegramClient, errors, types, utils
 
-from tg_market.db.models import Channel, Event
+from tg_market.db.models import Channel, Message
 from tg_market.schemas import PostData
 from tg_market.services import ChannelService
 from tg_market.telegram.observer import Observer, telegram_call
@@ -20,6 +20,9 @@ class FakeTelegram:
         self.handler = None
         self.running = asyncio.Event()
         self.stopped = False
+        self.download_media = AsyncMock(
+            side_effect=lambda photo, **_kwargs: f"photo:{photo.id}".encode(),
+        )
 
     async def get_entity(self, _channel):
         assert utils.get_peer_id(_channel) == utils.get_peer_id(self.channel)
@@ -64,15 +67,16 @@ class FakeTelegram:
 
 @pytest.fixture
 def make_observer(channel_service, post_service):
-    def factory(client):
+    def factory(client, *, photo_storage=None):
         return Observer(
             client, channel_service=channel_service, post_service=post_service,
+            photo_storage=photo_storage,
         )
     return factory
 
 
 @pytest.mark.parametrize("watermark", [None, 2])
-async def test_latest_read_saves_one_parsed_post_and_preserves_history_checkpoint(
+async def test_latest_read_saves_one_post_and_preserves_history_checkpoint(
     make_observer, message_service, channel_service, database, channel, make_message, watermark,
 ):
     channel_id = utils.get_peer_id(channel)
@@ -91,12 +95,11 @@ async def test_latest_read_saves_one_parsed_post_and_preserves_history_checkpoin
     assert post.text == "Куртка 2 500 ₽ @seller"
     assert post.photos == ()
     rows = await message_service.list_messages()
-    assert [row["message_id"] for row in rows] == ["5"]
-    assert rows[0]["revision"] == 1
-    assert rows[0]["message"]["parsed"]["contact_candidates"] == ["@seller"]
+    assert [row.message_id for row in rows] == [5]
+    assert rows[0].text == post.text
     assert await channel_service.watermark(channel_id) == watermark
     async with database.session() as session:
-        assert await session.scalar(select(func.count()).select_from(Event)) == 1
+        assert await session.scalar(select(func.count()).select_from(Message)) == 1
 
 
 async def test_latest_read_skips_service_and_empty_messages(
@@ -115,7 +118,7 @@ async def test_latest_read_skips_service_and_empty_messages(
     await observer.synchronize_latest(channel)
 
     rows = await message_service.list_messages()
-    assert [row["message_id"] for row in rows] == ["2"]
+    assert [row.message_id for row in rows] == [2]
 
 
 async def test_empty_latest_read_preserves_saved_posts(
@@ -127,8 +130,8 @@ async def test_empty_latest_read_preserves_saved_posts(
     assert await observer.synchronize_latest(channel) is None
 
     rows = await message_service.list_messages()
-    assert [row["message_id"] for row in rows] == ["1"]
-    assert rows[0]["revision"] == 1
+    assert [row.message_id for row in rows] == [1]
+    assert rows[0].text == make_message().message
 
 
 @pytest.mark.parametrize("caption_id", [3, 5, 7, None])
@@ -182,24 +185,14 @@ async def test_latest_album_saves_all_photos_and_its_own_caption(
     assert all(photo.url is None for photo in post.photos)
     assert post.source_url == f"https://t.me/{channel.username}/3"
     rows = await message_service.list_messages()
-    assert {int(row["message_id"]) for row in rows} == {3, 5, 7}
+    assert {row.message_id for row in rows} == {3, 5, 7}
     for row in rows:
-        message_id = int(row["message_id"])
-        payload = row["message"]
-        assert row["revision"] == 1
-        assert payload["grouped_id"] == str(grouped_id)
-        assert payload["media"]["kind"] == "photo"
-        assert payload["media"]["id"] == str(100 + message_id)
-        assert payload["text"] == (caption if message_id == caption_id else "")
-        if message_id == caption_id:
-            assert payload["parsed"]["contact_candidates"] == ["@seller"]
-            assert payload["parsed"]["price_candidates"][0]["amount_minor"] == "250000"
-        else:
-            assert payload["parsed"]["contact_candidates"] == []
-            assert payload["parsed"]["price_candidates"] == []
+        assert row.grouped_id == grouped_id
+        assert row.photo.id == 100 + row.message_id
+        assert row.text == (caption if row.message_id == caption_id else "")
     assert await channel_service.watermark(channel_id) == 2
     async with database.session() as session:
-        assert await session.scalar(select(func.count()).select_from(Event)) == 3
+        assert await session.scalar(select(func.count()).select_from(Message)) == 3
 
 
 async def test_latest_album_read_failure_can_be_retried_without_partial_snapshots(
@@ -248,11 +241,11 @@ async def test_restart_recovers_whole_gap_and_rechecks_old_posts(
 
     assert await message_service.active_ids(channel_id) == [4, *range(6, 241)]
     assert await channel_service.watermark(channel_id) == 240
-    rows = {int(row["message_id"]): row for row in await message_service.list_messages(
+    rows = {row.message_id: row for row in await message_service.list_messages(
         limit=300, include_deleted=True
     )}
-    assert rows[5]["deleted"]
-    assert rows[4]["message"]["parsed"]["price_candidates"][0]["amount_minor"] == "6000"
+    assert rows[5].deleted
+    assert rows[4].text == "Теперь 60 €"
 
 
 async def test_interrupted_scan_keeps_watermark(
@@ -293,7 +286,7 @@ async def test_peerless_delete_cannot_delete_channel_messages(
         channel_id=channel.id, messages=[1], pts=3, pts_count=1
     ))
     assert await message_service.list_messages() == []
-    assert (await message_service.list_messages(include_deleted=True))[0]["deleted"]
+    assert (await message_service.list_messages(include_deleted=True))[0].deleted
 
 
 async def test_live_updates_follow_database_registration_without_restart(
@@ -315,15 +308,15 @@ async def test_live_updates_follow_database_registration_without_restart(
         await observer.on_update(update)
     assert await message_service.list_messages(include_deleted=True) == []
     async with database.session() as session:
-        assert await session.scalar(select(func.count()).select_from(Event)) == 0
+        assert await session.scalar(select(func.count()).select_from(Message)) == 0
 
     await ChannelService(database).register(channel_id, channel.title, channel.username)
     await observer.on_update(updates[0])
     assert await message_service.active_ids(channel_id) == [1]
     await observer.on_update(updates[1])
-    assert (await message_service.list_messages())[0]["message"]["text"] == "Продано"
+    assert (await message_service.list_messages())[0].text == "Продано"
     await observer.on_update(updates[2])
-    assert (await message_service.list_messages(include_deleted=True))[0]["deleted"]
+    assert (await message_service.list_messages(include_deleted=True))[0].deleted
 
 
 @pytest.mark.parametrize("username", ["renamed_market", None])
@@ -343,10 +336,10 @@ async def test_live_update_uses_current_database_metadata(
     ))
 
     [row] = await message_service.list_messages()
-    assert row["channel_id"] == str(channel_id)
-    assert row["message"]["text"] == "Продано"
+    assert row.channel_id == channel_id
+    assert row.text == "Продано"
     prefix = f"https://t.me/{username}" if username else f"https://t.me/c/{channel.id}"
-    assert row["message"]["source_url"] == f"{prefix}/1"
+    assert row.source_url == f"{prefix}/1"
     assert channel.username == "market_test"
     client.get_entity.assert_not_awaited()
     client.get_messages.assert_not_awaited()
@@ -368,8 +361,8 @@ async def test_ambiguous_live_update_rereads_by_peer_id_with_database_metadata(
 
     client.get_messages.assert_awaited_once_with(channel_id, ids=[1])
     [row] = await message_service.list_messages()
-    assert row["message"]["text"] == "Продано"
-    assert row["message"]["source_url"] == f"https://t.me/c/{channel.id}/1"
+    assert row.text == "Продано"
+    assert row.source_url == f"https://t.me/c/{channel.id}/1"
 
 
 async def test_periodic_sync_picks_up_channels_registered_between_passes(
@@ -414,8 +407,8 @@ async def test_periodic_sync_picks_up_channels_registered_between_passes(
         await asyncio.gather(watcher, return_exceptions=True)
 
     rows = await message_service.list_messages()
-    assert {(row["channel_id"], row["message_id"]) for row in rows} == {
-        (str(channel_id), "1"), (str(other_id), "2"),
+    assert {(row.channel_id, row.message_id) for row in rows} == {
+        (channel_id, 1), (other_id, 2),
     }
     assert await channel_service.watermark(channel_id) == 1
     assert await channel_service.watermark(other_id) == 2
@@ -468,7 +461,7 @@ async def test_reconcile_retries_when_live_edit_arrives_during_read(
     await observer.reconcile_ids(channel, [1])
     assert reads == 2
     rows = await message_service.list_messages()
-    assert rows[0]["message"]["parsed"]["availability_signal"] == "sold"
+    assert rows[0].text == "Продано"
 
 
 async def test_callback_storage_failure_stops_observer(
@@ -760,6 +753,169 @@ async def test_full_queue_storage_failure_cancels_tasks_and_next_sync_can_run(
     assert result.posts_count == result.messages_count == 20
 
 
+async def test_history_backfills_photo_urls_and_reuses_uploaded_objects(
+    make_observer, photo_storage, post_service, message_service, channel_service,
+    channel, make_message, make_photo_message,
+):
+    photos = [
+        make_photo_message(3, grouped_id=123),
+        make_photo_message(5, grouped_id=123, photo_id=9007199254740993),
+    ]
+    client = FakeTelegram(channel, [make_message(1), *photos])
+    await make_observer(client).synchronize_history(channel)
+    channel_id = utils.get_peer_id(channel)
+    original = await post_service.get_for_message(channel_id, 3)
+    assert all(photo.url is None for photo in original.photos)
+    client.download_media.assert_not_awaited()
+
+    async def download(photo, **_kwargs):
+        # Во время сетевых операций доступны другие записи: транзакция альбома ещё не открыта.
+        await channel_service.register(channel_id, channel.title, channel.username)
+        return f"photo:{photo.id}".encode()
+
+    client.download_media.side_effect = download
+    observer = make_observer(client, photo_storage=photo_storage)
+    async with asyncio.timeout(5):
+        result = await observer.synchronize_history(channel)
+        await observer.synchronize_history(channel)
+
+    assert result.posts_count == 2 and result.messages_count == 3
+    assert result.last_message_id == await channel_service.watermark(channel_id) == 5
+    saved = await post_service.get_for_message(channel_id, 3)
+    assert saved.id == original.id
+    expected_urls = [
+        f"https://photos.example.com/{channel_id}/{message.id}/{message.photo.id}.jpg"
+        for message in photos
+    ]
+    assert [photo.url for photo in saved.photos] == expected_urls
+    assert {item.message_id: item.photo_url for item in await message_service.list_messages()} == {
+        1: None, 3: expected_urls[0], 5: expected_urls[1],
+    }
+    assert photo_storage.upload_photo.await_count == len(photo_storage.objects) == 2
+    assert client.download_media.await_args_list == [
+        call(message.photo, file=bytes, thumb="x") for message in photos
+    ]
+
+
+async def test_failed_album_upload_is_atomic_and_retry_reuses_completed_photos(
+    make_observer, photo_storage, post_service, message_service, channel_service,
+    channel, make_photo_message,
+):
+    client = FakeTelegram(channel, [
+        make_photo_message(3, grouped_id=123), make_photo_message(5, grouped_id=123),
+    ])
+    channel_id = utils.get_peer_id(channel)
+    await channel_service.mark_synced(channel_id, 1)
+    observer = make_observer(client, photo_storage=photo_storage)
+    upload = photo_storage.upload_photo.side_effect
+    failed = False
+
+    async def interrupted_upload(key, content):
+        nonlocal failed
+        if key == f"{channel_id}/5/105.jpg" and not failed:
+            failed = True
+            raise ConnectionError("Загрузка в S3 прервана")
+        upload(key, content)
+
+    photo_storage.upload_photo.side_effect = interrupted_upload
+    with pytest.raises(ConnectionError, match="Загрузка в S3 прервана"):
+        await observer.synchronize_history(channel)
+    assert await post_service.list_posts(include_deleted=True) == []
+    assert await message_service.list_messages(include_deleted=True) == []
+    assert await channel_service.watermark(channel_id) == 1
+    assert set(photo_storage.objects) == {f"{channel_id}/3/103.jpg"}
+    assert not any(task.get_name().startswith("history-") for task in asyncio.all_tasks())
+
+    result = await observer.synchronize_history(channel)
+    assert result.posts_count == 1 and result.messages_count == 2
+    assert result.last_message_id == await channel_service.watermark(channel_id) == 5
+    [saved] = await post_service.list_posts()
+    assert all(photo.url for photo in saved.photos)
+    assert [args.args[0].id for args in client.download_media.await_args_list] == [103, 105, 105]
+
+
+@pytest.mark.parametrize("content", [None, b"", "unexpected-file.jpg"])
+async def test_invalid_photo_download_never_saves_a_url_or_checkpoint(
+    make_observer, photo_storage, post_service, message_service, channel_service,
+    channel, make_photo_message, content,
+):
+    client = FakeTelegram(channel, [make_photo_message()])
+    client.download_media.side_effect = None
+    client.download_media.return_value = content
+    observer = make_observer(client, photo_storage=photo_storage)
+    with pytest.raises(RuntimeError, match="Telegram не вернул фотографию"):
+        await observer.synchronize_history(channel)
+    photo_storage.upload_photo.assert_not_awaited()
+    assert await post_service.list_posts(include_deleted=True) == []
+    assert await message_service.list_messages(include_deleted=True) == []
+    assert await channel_service.watermark(utils.get_peer_id(channel)) is None
+
+
+async def test_live_photo_replacement_during_upload_reconciles_urls_and_keeps_post_id(
+    make_observer, photo_storage, post_service, channel, make_photo_message,
+):
+    old = make_photo_message(photo_id=10)
+    new = make_photo_message(
+        photo_id=20, text="Новое фото", edit_date=channel.date + timedelta(hours=1),
+    )
+    client = FakeTelegram(channel, [old])
+    await make_observer(client).synchronize_latest(channel)
+    channel_id = utils.get_peer_id(channel)
+    original = await post_service.get_for_message(channel_id, 1)
+    observer = make_observer(client, photo_storage=photo_storage)
+
+    async def raced_download(photo, **_kwargs):
+        if photo.id == 10:
+            client.messages[1] = new
+            await observer.on_update(types.UpdateEditChannelMessage(new, pts=2, pts_count=1))
+        return f"photo:{photo.id}".encode()
+
+    client.download_media.side_effect = raced_download
+    async with asyncio.timeout(5):
+        result = await observer.synchronize_latest(channel)
+    saved = await post_service.get_for_message(channel_id, 1)
+    assert saved.id == original.id
+    assert saved.text == result.text == "Новое фото"
+    assert saved.photos == result.photos
+    assert saved.photos[0].photo_id == 20
+    assert saved.photos[0].url == f"https://photos.example.com/{channel_id}/1/20.jpg"
+    assert photo_storage.objects == {
+        f"{channel_id}/1/10.jpg": b"photo:10", f"{channel_id}/1/20.jpg": b"photo:20",
+    }
+
+
+@pytest.mark.parametrize("variant", ["animated_photo", "web_preview"])
+async def test_real_telethon_download_selects_jpeg_even_when_video_is_available(
+    make_observer, photo_storage, channel, make_photo_message, variant,
+):
+    message = make_photo_message()
+    photo = message.photo
+    content = b"\xff\xd8jpeg\xff\xd9"
+    photo.sizes = [
+        types.PhotoCachedSize(type="s", w=64, h=48, bytes=b"thumbnail"),
+        types.PhotoCachedSize(type="x", w=1280, h=960, bytes=content),
+    ]
+    if variant == "animated_photo":
+        photo.video_sizes = [types.VideoSize(type="v", w=1280, h=960, size=100000)]
+    else:
+        message.media = types.MessageMediaWebPage(webpage=types.WebPage(
+            id=1, url="https://example.com", display_url="example.com", hash=0, photo=photo,
+            document=types.Document(
+                id=2, access_hash=42, file_reference=b"ref", date=channel.date,
+                mime_type="video/mp4", size=100000, dc_id=2, attributes=[],
+            ),
+        ))
+    telegram = TelegramClient(None, 123, "a" * 32)
+    telegram.download_file = AsyncMock(side_effect=AssertionError("Выбрано видео вместо JPEG"))
+    client = FakeTelegram(channel, [message])
+    client.download_media = AsyncMock(wraps=telegram.download_media)
+    result = await make_observer(client, photo_storage=photo_storage).synchronize_latest(channel)
+    key = f"{utils.get_peer_id(channel)}/1/101.jpg"
+    assert photo_storage.objects == {key: content}
+    assert result.photos[0].url == f"https://photos.example.com/{key}"
+    telegram.download_file.assert_not_awaited()
+
+
 async def test_cancelling_history_stops_reader_and_writer_without_advancing_checkpoint(
     make_observer, channel_service, channel, make_message, monkeypatch,
 ):
@@ -809,3 +965,19 @@ async def test_history_flood_wait_resumes_inside_album(
     [post] = await post_service.list_posts()
     assert post.message_ids == (2, 3)
     assert post.text == "Первая подпись\n\nВторая подпись"
+
+
+@pytest.mark.parametrize("ids", [(3, 2), (3, 3)])
+async def test_out_of_order_history_does_not_advance_checkpoint(
+    make_observer, channel_service, channel, make_message, ids,
+):
+    client = FakeTelegram(channel)
+
+    async def invalid_history(*_args, **_kwargs):
+        for message_id in ids:
+            yield make_message(message_id, grouped_id=123)
+
+    client.iter_messages = invalid_history
+    with pytest.raises(RuntimeError, match="порядка ID"):
+        await make_observer(client).synchronize_history(channel)
+    assert await channel_service.watermark(utils.get_peer_id(channel)) is None

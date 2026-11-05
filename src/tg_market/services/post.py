@@ -6,12 +6,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from tg_market.db.database import Database
 from tg_market.db.models import Post as StoredPost
 from tg_market.repositories import ChannelRepository, MessageRepository, PostRepository
+from tg_market.schemas.message import Message
 from tg_market.schemas.post import PostData, PostRead
 from tg_market.schemas.types import as_utc
-from tg_market.schemas.mesages import Message
 from tg_market.services.message import IngestResult, MessageService
 from tg_market.telegram.post import Post, post_fields
-from tg_market.telegram.records import ObservedEvent
 
 
 class PostChangedDuringRead(RuntimeError):
@@ -19,7 +18,7 @@ class PostChangedDuringRead(RuntimeError):
 
 
 class PostService:
-    """Сохранять публикацию, события и постоянные связи с сообщениями как одно целое."""
+    """Сохранять публикацию и постоянные связи с исходными сообщениями как одно целое."""
 
     def __init__(self, database: Database):
         self.database = database
@@ -28,14 +27,22 @@ class PostService:
     async def save(
         self, post: Post, *, observations: Sequence[Message] | None = None,
     ) -> PostData | None:
-        """Атомарно сохранить публикацию, её исходные сообщения и события."""
+        """Атомарно сохранить публикацию и её исходные сообщения."""
+        items = post.snapshots if observations is None else observations
+        # Каждому выбранному ID соответствует снимок или подтверждённое удаление.
+        if (
+            len(items) != post.message_len
+            or {item.message_id for item in items} != set(post.message_ids)
+            or any(item.channel_id != post.channel_id for item in items)
+        ):
+            raise ValueError("Сверка должна содержать все сообщения выбранного поста")
         async with self.database.transaction() as session:
             # В PostgreSQL блокировка канала упорядочивает запись постов между процессами.
             await ChannelRepository(session).get(post.channel_id, for_update=True)
             for item in items:
                 result = await self.messages.ingest_in_session(session, item)
                 if result.needs_reconcile:
-                    # Откатится весь альбом, включая уже применённые сообщения и журнал.
+                    # Откатится весь альбом, включая уже применённые сообщения.
                     raise PostChangedDuringRead("Публикация изменилась во время чтения")
             # Источники должны попасть в БД до создания ссылающихся на них связей.
             await session.flush()
@@ -52,7 +59,7 @@ class PostService:
             # Собираем из принятых версий: старый снимок не должен вернуть удалённое фото.
             return await self._refresh(session, row)
 
-    async def capture(self, item: ObservedEvent) -> tuple[IngestResult, UUID | None]:
+    async def capture(self, item: Message) -> tuple[IngestResult, UUID | None]:
         """Применить событие и обновить уже известную публикацию одной транзакцией."""
         async with self.database.transaction() as session:
             await ChannelRepository(session).get(item.channel_id, for_update=True)
@@ -64,10 +71,10 @@ class PostService:
                 # Новый участник сохранённого альбома ещё не имеет связи. Если самого поста
                 # пока нет, снимок останется сохранённым до сборки публикации.
                 source = await MessageRepository(session).get(item.channel_id, item.message_id)
-                grouped_id = source.payload["grouped_id"] if source.payload else None
+                grouped_id = source.grouped_id
                 if grouped_id is None:
                     return result, None
-                row = await posts.get(item.channel_id, item.message_id, int(grouped_id))
+                row = await posts.get(item.channel_id, item.message_id, grouped_id)
                 if row is None:
                     return result, None
                 await posts.link_messages(row, [item.message_id])
@@ -83,7 +90,8 @@ class PostService:
         if not active:
             posts.mark_deleted(row, max(as_utc(source.observed_at) for source in sources))
             return None
-        values = post_fields(active)
+        channel = await ChannelRepository(session).get(row.channel_id)
+        values = post_fields(active, username=channel.username)
         # Удаление части альбома тоже меняет пост, даже без правок оставшихся сообщений.
         values["last_update"] = max([
             values["last_update"],

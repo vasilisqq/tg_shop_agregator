@@ -12,6 +12,12 @@ class ChannelReference:
     value: str | int
 
 
+def message_url(channel_id: int, message_id: int, username: str | None = None) -> str:
+    """Ссылка из текущих метаданных канала; в /c/ нужен ID без префикса -100."""
+    path = username or f"c/{utils.resolve_id(channel_id)[0]}"
+    return f"https://t.me/{path}/{message_id}"
+
+
 def parse_channel_reference(value: str) -> ChannelReference:
     """Разобрать username, ID или ссылку без обращения к Telegram."""
     if not isinstance(value, str) or not value.strip():

@@ -28,12 +28,13 @@ def test_bad_database_configuration_is_redacted(url):
 
 
 @pytest.mark.parametrize("url", [
-    "amqp://user:secret@localhost:5672/", "amqps://user:secret@localhost/vhost",
+    "amqp://user:broker-password@localhost:5672/",
+    "amqps://user:broker-password@localhost/vhost",
 ])
 def test_rabbitmq_url_supports_tls_and_default_port(url):
     config = Settings(_env_file=None, rabbitmq_url=url)
     assert config.rabbitmq_url.get_secret_value() == url
-    assert "secret" not in repr(config)
+    assert "broker-password" not in repr(config)
 
 
 @pytest.mark.parametrize("url", [

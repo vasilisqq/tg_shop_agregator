@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from botocore.exceptions import ClientError
 from faststream.rabbit import TestRabbitBroker
 from faststream.rabbit.message import RabbitMessage
 from pydantic import ValidationError
@@ -88,6 +89,48 @@ async def test_sender_gets_rpc_reply_and_ack_follows_handler(
     assert result.command_id == message.command_id
     assert result.status == "done"
     assert result.result == {"pong": True, "telegram_connected": True}
+
+
+@pytest.mark.parametrize("stage", ["download", "put"])
+async def test_join_photo_failure_requeues_and_ack_follows_saved_url(
+    worker, channel_history, channel, acknowledgements, photo_storage, make_photo_message, stage,
+):
+    channel_history[-1] = make_photo_message(3, text="Размер M", grouped_id=123)
+    worker.observer.photo_storage = photo_storage
+    worker.client.download_media.return_value = b"jpeg"
+    upload = photo_storage.upload_photo.side_effect
+    if stage == "download":
+        worker.client.download_media.side_effect = errors.FileReferenceExpiredError(request=None)
+    else:
+        photo_storage.upload_photo.side_effect = ClientError(
+            {"Error": {"Code": "InternalError", "Message": "R2 temporarily unavailable"}},
+            "PutObject",
+        )
+    channel_id = utils.get_peer_id(channel)
+    key = f"{channel_id}/3/103.jpg"
+
+    async def acknowledged(**_kwargs):
+        [post] = await worker.observer.post_service.list_posts()
+        assert post.photos[0].url == f"https://photos.example.com/{key}"
+        assert photo_storage.objects[key] == b"jpeg"
+        assert await worker.observer.channel_service.watermark(channel_id) == 3
+
+    acknowledgements.ack.side_effect = acknowledged
+    message = CommandMessage(
+        command_id=uuid4(), name="join_channel", payload={"channel": "@market_test"},
+    )
+    async with TestRabbitBroker(worker.broker):
+        await worker.broker.publish(message, queue=COMMAND_QUEUE)
+        acknowledgements.ack.assert_not_awaited()
+        acknowledgements.reject.assert_awaited_once_with(requeue=True)
+        assert await worker.observer.post_service.list_posts() == []
+        assert await worker.observer.channel_service.watermark(channel_id) is None
+
+        photo_storage.upload_photo.side_effect = upload
+        worker.client.download_media.side_effect = None
+        result = await request_command(worker.broker, message)
+    assert result.status == "done"
+    acknowledgements.ack.assert_awaited_once()
 
 
 async def test_unknown_command_is_failed_and_next_command_succeeds(worker, acknowledgements):

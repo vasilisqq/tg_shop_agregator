@@ -5,7 +5,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
-from tg_market.db.models import Message, Post, PostMessage
+from tg_market.db.models import Channel, Message, Post, PostMessage
 from tg_market.repositories._sql import insert
 from tg_market.schemas.post import PostData
 
@@ -17,32 +17,34 @@ class PostRepository:
         self.session = session
 
     async def get(
-        self, channel_id: int, last_message_id: int, grouped_id: int | None,
+        self, channel_id: int, message_id: int, grouped_id: int | None,
     ) -> Post | None:
-        query = select(Post).where(Post.channel_id == channel_id)
-        # При удалении края альбома last_message_id меняется, поэтому ищем по grouped_id.
-        query = query.where(
-            Post.grouped_id == grouped_id if grouped_id is not None
-            else (Post.last_message_id == last_message_id) & Post.grouped_id.is_(None),
+        # Одиночный пост определяется постоянной связью, альбом — ID группы внутри канала.
+        if grouped_id is None:
+            row = await self.get_for_message(channel_id, message_id, for_update=True)
+            if row is not None and row.grouped_id is not None:
+                raise ValueError("Сообщение уже принадлежит другой публикации")
+            return row
+        query = select(Post).where(
+            Post.channel_id == channel_id, Post.grouped_id == grouped_id,
         )
         return await self.session.scalar(query.with_for_update())
 
     @staticmethod
     def _values(post: PostData) -> dict:
         return {
-            "channel_id": post.channel_id, "last_message_id": post.last_message_id,
-            "grouped_id": post.grouped_id,
-            "message_len": post.message_len, "text": post.text,
-            "photos": [photo.model_dump(mode="json") for photo in post.photos],
-            "source_url": post.source_url, "last_update": post.last_update, "deleted": False,
+            "channel_id": post.channel_id, "grouped_id": post.grouped_id,
+            "text": post.text, "last_update": post.last_update, "deleted": False,
         }
 
     async def get_or_create(self, post: PostData) -> Post:
         """Сохранить тот же UUID при повторном чтении одиночного поста или альбома."""
+        row = await self.get(post.channel_id, post.last_message_id, post.grouped_id)
+        if row is not None:
+            return row
         statement = insert(self.session, Post).values(**self._values(post))
         row = await self.session.scalar(statement.on_conflict_do_nothing(
-            index_elements=["channel_id", "grouped_id" if post.grouped_id is not None
-                            else "last_message_id"],
+            index_elements=["channel_id", "grouped_id"],
         ).returning(Post))
         if row is None:
             row = await self.get(post.channel_id, post.last_message_id, post.grouped_id)
@@ -57,11 +59,9 @@ class PostRepository:
 
     @staticmethod
     def mark_deleted(row: Post, observed_at: datetime) -> None:
-        # UUID, ссылка, последняя граница и связи сохраняются для поиска удалённого поста.
+        # UUID и связи сохраняются; граница и ссылка вычисляются из известных сообщений.
         row.deleted = True
-        row.message_len = 0
         row.text = ""
-        row.photos = []
         row.last_update = observed_at
 
     async def link_messages(self, post: Post, message_ids: Collection[int]) -> None:
@@ -83,7 +83,11 @@ class PostRepository:
     def _with_messages(query):
         # Один SELECT сохраняет согласованность агрегата и его состава при конкурентной правке.
         return query.options(
-            joinedload(Post.messages).load_only(Message.message_id, raiseload=True),
+            joinedload(Post.messages).load_only(
+                Message.message_id, Message.deleted, Message.photo_id, Message.photo_url,
+                raiseload=True,
+            ),
+            joinedload(Post.channel).load_only(Channel.username, raiseload=True),
         )
 
     async def get_for_message(
@@ -104,7 +108,7 @@ class PostRepository:
         self, *, channel_id: int | None = None, limit: int = 20,
         include_deleted: bool = False,
     ) -> list[Post]:
-        query = select(Post).order_by(Post.last_update.desc(), Post.last_message_id.desc())
+        query = select(Post).order_by(Post.last_update.desc(), Post.id.desc())
         if channel_id is not None:
             query = query.where(Post.channel_id == channel_id)
         if not include_deleted:
@@ -115,7 +119,9 @@ class PostRepository:
     async def counts(self, channel_id: int) -> tuple[int, int]:
         """Число активных публикаций и входящих в них сообщений."""
         result = await self.session.execute(select(
-            func.count(), func.coalesce(func.sum(Post.message_len), 0),
-        ).select_from(Post).where(Post.channel_id == channel_id, Post.deleted.is_(False)))
+            func.count(func.distinct(Post.id)), func.count(Message.message_id),
+        ).select_from(Post).join(PostMessage).join(Message).where(
+            Post.channel_id == channel_id, Post.deleted.is_(False), Message.deleted.is_(False),
+        ))
         posts, messages = result.one()
         return posts, messages

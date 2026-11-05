@@ -1,31 +1,23 @@
 import asyncio
 from datetime import UTC, datetime
-from pathlib import Path
 from uuid import UUID
 
 from alembic import command
 from alembic.autogenerate import compare_metadata
-from alembic.config import Config
 from alembic.migration import MigrationContext
 from sqlalchemy import MetaData, inspect, select
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from tg_market.db.database import Database
-from tg_market.db.migrate import migrate
 from tg_market.db.models import Base, Channel, Message, PostMessage
 from tg_market.services import PostService
 from tg_market.telegram.records import deletion
 
 
 async def test_post_membership_migration_preserves_sources_and_recovers_deleted_members(
-    database_settings, monkeypatch,
+    database_settings, alembic_config, monkeypatch,
 ):
-    config = Config()
-    config.set_main_option(
-        "script_location", str(Path(__file__).parents[1] / "src/tg_market/db/migrations"),
-    )
-    config.attributes["settings"] = database_settings
-    await asyncio.to_thread(command.upgrade, config, "a64b31d8e025")
+    await asyncio.to_thread(command.upgrade, alembic_config, "a64b31d8e025")
     engine = create_async_engine(database_settings.database_url.get_secret_value())
     monkeypatch.setattr("tg_market.db.database.settings", database_settings)
     database = Database()
@@ -36,7 +28,7 @@ async def test_post_membership_migration_preserves_sources_and_recovers_deleted_
 
     def source(channel_id, message_id, group, *, deleted=False, payload=True):
         return {
-            "channel_id": channel_id, "message_id": message_id, "deleted": deleted,
+            "channel_id": channel_id, "message_id": message_id, "deleted": deleted, "revision": 1,
             "observed_at": now, "source_at": now, "last_origin": "history",
             "payload": {
                 "grouped_id": str(group) if group is not None else None,
@@ -60,7 +52,8 @@ async def test_post_membership_migration_preserves_sources_and_recovers_deleted_
             await connection.execute(Channel.__table__.insert(), [
                 {"id": 123, "title": "Первый канал"}, {"id": 456, "title": "Второй канал"},
             ])
-            await connection.execute(Message.__table__.insert(), [
+            messages = previous_schema.tables["telegram_messages"]
+            await connection.execute(messages.insert(), [
                 source(123, 3, grouped_id, deleted=True),
                 source(123, 5, grouped_id), source(123, 9, grouped_id),
                 source(123, 12, None, deleted=True, payload=False),
@@ -75,12 +68,27 @@ async def test_post_membership_migration_preserves_sources_and_recovers_deleted_
                 legacy_post(123, 789, [20], deleted=True),
                 legacy_post(456, grouped_id, [5]),
             ])
-            original_sources = (await connection.execute(select(Message.__table__).order_by(
-                Message.channel_id, Message.message_id,
+            kept_columns = (
+                "channel_id", "message_id", "deleted", "source_at", "observed_at",
+                "last_pts", "last_origin",
+            )
+            original_sources = (await connection.execute(select(
+                *(messages.c[name] for name in kept_columns),
+            ).order_by(
+                messages.c.channel_id, messages.c.message_id,
             ))).all()
 
-        await asyncio.to_thread(migrate, database_settings)
-        await asyncio.to_thread(migrate, database_settings)
+        await asyncio.to_thread(command.upgrade, alembic_config, "b17d942e6ac0")
+        membership_schema = MetaData()
+        async with engine.connect() as connection:
+            await connection.run_sync(membership_schema.reflect)
+            table = membership_schema.tables["telegram_posts"]
+            original_ids = {
+                (row.channel_id, row.grouped_id): UUID(str(row.id))
+                for row in (await connection.execute(select(table))).all()
+            }
+        await asyncio.to_thread(command.upgrade, alembic_config, "head")
+        await asyncio.to_thread(command.upgrade, alembic_config, "head")
         async with engine.connect() as connection:
             columns = await connection.run_sync(
                 lambda sync: inspect(sync).get_columns("telegram_posts"),
@@ -90,12 +98,15 @@ async def test_post_membership_migration_preserves_sources_and_recovers_deleted_
                 lambda sync: compare_metadata(MigrationContext.configure(sync), Base.metadata),
             )
             assert differences == []
-            assert (await connection.execute(select(Message.__table__).order_by(
+            assert (await connection.execute(select(
+                *(Message.__table__.c[name] for name in kept_columns),
+            ).order_by(
                 Message.channel_id, Message.message_id,
             ))).all() == original_sources
 
         album = await service.get_for_message(123, 3)
         assert isinstance(album.id, UUID)
+        assert album.id == original_ids[123, grouped_id]
         assert album.message_ids == (5, 9)
         assert album.last_message_id == 9
         assert album.text == "Сохранённый текст"
@@ -117,7 +128,8 @@ async def test_post_membership_migration_preserves_sources_and_recovers_deleted_
             assert deleted.message_len == 0
             assert deleted.text == ""
             assert deleted.photos == ()
-        assert deleted_album.last_message_id == 20
+        assert deleted_album.id == original_ids[123, 789]
+        assert deleted_album.last_message_id == 24
         assert await service.get_for_message(123, 20) == deleted_album
         _, post_id = await service.capture(deletion(123, 20, origin="live_delete", pts=2))
         assert post_id == deleted_album.id
@@ -132,7 +144,7 @@ async def test_post_membership_migration_preserves_sources_and_recovers_deleted_
 
         await database.close()
         await engine.dispose()
-        await asyncio.to_thread(command.downgrade, config, "a64b31d8e025")
+        await asyncio.to_thread(command.downgrade, alembic_config, "a64b31d8e025")
         async with engine.connect() as connection:
             differences = await connection.run_sync(
                 lambda sync: compare_metadata(MigrationContext.configure(sync), previous_schema),
@@ -150,7 +162,7 @@ async def test_post_membership_migration_preserves_sources_and_recovers_deleted_
             assert restored[123, 789].message_len == 2
 
         await engine.dispose()
-        await asyncio.to_thread(migrate, database_settings)
+        await asyncio.to_thread(command.upgrade, alembic_config, "head")
         # Повторный upgrade восстанавливает в том числе удалённые ID вне старого массива.
         migrated_again = await service.get_for_message(123, 3)
         assert migrated_again.message_ids == (5, 9)

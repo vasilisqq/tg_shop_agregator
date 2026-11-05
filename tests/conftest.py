@@ -1,9 +1,13 @@
 import asyncio
 import os
 from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -11,8 +15,8 @@ from telethon import types, utils
 
 from tg_market.config import Settings
 from tg_market.db.database import Database
-from tg_market.db.migrate import migrate
 from tg_market.services import ChannelService, MessageService, PostService
+from tg_market.storage import S3Storage
 
 
 def pytest_addoption(parser):
@@ -63,6 +67,32 @@ def make_message(channel):
 
 
 @pytest.fixture
+def make_photo_message(channel, make_message):
+    def factory(message_id=1, *, photo_id=None, **overrides):
+        return make_message(message_id, media=types.MessageMediaPhoto(photo=types.Photo(
+            id=photo_id if photo_id is not None else 100 + message_id,
+            access_hash=42, file_reference=b"reference", date=channel.date,
+            sizes=[types.PhotoSize(type="x", w=1280, h=960, size=1000)], dc_id=2,
+        )), **overrides)
+
+    return factory
+
+
+@pytest.fixture
+def photo_storage():
+    storage = Mock(spec=S3Storage)
+    storage.objects = {}
+
+    def upload(key, content):
+        storage.objects[key] = content
+
+    storage.exists.side_effect = lambda key: key in storage.objects
+    storage.upload_photo.side_effect = upload
+    storage.public_url.side_effect = lambda key: f"https://photos.example.com/{key}"
+    return storage
+
+
+@pytest.fixture
 async def database_settings(tmp_path, request):
     postgres_url = request.config.getoption("--postgres-url")
     admin = None
@@ -87,8 +117,15 @@ async def database_settings(tmp_path, request):
 
 
 @pytest.fixture
-async def database(database_settings, monkeypatch):
-    await asyncio.to_thread(migrate, database_settings)
+def alembic_config(database_settings):
+    config = Config(str(Path(__file__).parents[1] / "alembic.ini"))
+    config.attributes["settings"] = database_settings
+    return config
+
+
+@pytest.fixture
+async def database(database_settings, alembic_config, monkeypatch):
+    await asyncio.to_thread(command.upgrade, alembic_config, "head")
     monkeypatch.setattr("tg_market.db.database.settings", database_settings)
     result = Database()
     try:

@@ -11,29 +11,15 @@ from telethon import errors
 from tg_market.command_worker import CommandWorker
 from tg_market.config import settings
 from tg_market.db.database import db
-from tg_market.db.migrate import migrate
+from tg_market.storage import open_storage
 from tg_market.telegram.client import open_client
-
-logger = logging.getLogger(__name__)
 
 
 async def run() -> None:
     """Держать пользовательскую сессию и получать команды через RabbitMQ."""
-    logger.info("Обновление миграций")
     try:
-        # Синхронный Alembic выполняется вне event loop до запуска обработчика команд.
-        await asyncio.wait_for(
-            asyncio.to_thread(migrate, settings),
-            timeout=1.0,
-        )
-    except TimeoutError as exc:
-        logger.error("Миграции превысили лимит времени 1 сек")
-        raise RuntimeError("Запуск остановлен: миграции не завершились вовремя") from exc
-    logger.info("Миграции выполнены")
-
-    try:
-        async with open_client(settings) as client:
-            worker = CommandWorker(client)
+        async with open_storage(settings) as storage, open_client(settings) as client:
+            worker = CommandWorker(client, photo_storage=storage)
             await worker.run()
     finally:
         await db.close()
