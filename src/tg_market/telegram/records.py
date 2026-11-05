@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from telethon import types, utils
 
 from tg_market.parsing.text import parse_text
-
+from tg_market.schemas.message import Message
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
@@ -17,35 +17,7 @@ def digest(value) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-@dataclass(frozen=True)
-class ObservedEvent:
-    """Наблюдение для журнала и выбора актуальной версии сообщения."""
-
-    channel_id: int
-    message_id: int
-    kind: str
-    origin: str
-    raw: dict
-    payload: dict | None = None
-    # Дата создания или последней правки по часам Telegram.
-    source_at: datetime | None = None
-    pts: int | None = None
-    content_hash: str | None = None
-    # Начало RPC нужно, чтобы заметить конкурентную правку во время чтения.
-    read_started_at: datetime | None = None
-    observed_at: datetime = field(default_factory=utcnow)
-
-    @property
-    def key(self) -> str:
-        # observed_at исключён: повтор доставки live-события не создаёт запись в журнале.
-        # read_started_at отличает новую сверку от повтора уже обработанного ответа.
-        return digest([
-            self.channel_id, self.message_id, self.kind, self.origin, self.pts, self.raw,
-            self.read_started_at.isoformat() if self.read_started_at else None,
-        ])
-
-
-def snapshot(message, channel, *, origin: str, pts=None, read_started_at=None) -> ObservedEvent:
+def snapshot(message, channel) -> Message:
     """Нормализовать сообщение Telegram, сохранив исходный ответ для журнала."""
     if not isinstance(message.peer_id, types.PeerChannel):
         raise ValueError("Ожидается полное сообщение канала")
@@ -56,19 +28,9 @@ def snapshot(message, channel, *, origin: str, pts=None, read_started_at=None) -
         expected_id = utils.get_peer_id(types.PeerChannel(expected_id))
     if channel_id != expected_id:
         raise ValueError("Peer сообщения не совпадает с выбранным каналом")
-    reply = message.reply_to
-    reply_to = None
-    if isinstance(reply, types.MessageReplyHeader):
-        peer = reply.reply_to_peer_id or message.peer_id
-        reply_to = {
-            "peer_id": str(utils.get_peer_id(peer)),
-            "message_id": str(reply.reply_to_msg_id) if reply.reply_to_msg_id else None,
-            "top_message_id": str(reply.reply_to_top_id) if reply.reply_to_top_id else None,
-        }
     media = None
     if message.photo:
         media = {
-            "kind": "photo",
             "id": str(message.photo.id),
             "sizes": [
                 {"width": size.w, "height": size.h}
@@ -77,36 +39,14 @@ def snapshot(message, channel, *, origin: str, pts=None, read_started_at=None) -
             ],
         }
 
-    source_url = (
-        f"https://t.me/{channel.username}/{message.id}"
-        if channel.username else f"https://t.me/c/{message.peer_id.channel_id}/{message.id}"
-    )
-    raw = json.loads(message.to_json())
-    payload = {
-        "channel_id": str(channel_id),
-        "message_id": str(message.id),
-        "grouped_id": str(message.grouped_id) if message.grouped_id is not None else None,
-        "text": message.message or "",
-        "reply_to": reply_to,
-        "media": media,
-        "views": message.views,
-        "parsed": parse_text(message.message or "", message.entities),
-        "source_url": source_url,
-        "message": message.message or "",
-    }
-    # Рост просмотров и смена username канала не создают новую ревизию содержимого.
-    content = {key: value for key, value in payload.items() if key not in {"views", "source_url"}}
-    return ObservedEvent(
+    return Message(
         channel_id=channel_id,
         message_id=message.id,
-        kind="message_snapshot",
-        origin=origin,
-        raw=raw,
-        payload=payload,
         source_at=message.edit_date or message.date,
-        pts=pts,
-        content_hash=digest(content),
-        read_started_at=read_started_at,
+        observed_at=utcnow(),
+        photo=media,
+        text=message.message or None,
+        grouped_id=message.grouped_id or None
     )
 
 

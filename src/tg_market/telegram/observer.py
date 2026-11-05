@@ -199,6 +199,7 @@ class Observer:
         """Сверить выбранные ID перед записью, повторяя чтение при конкурентной правке."""
         for _attempt in range(3):
             try:
+                # блять нахуя read_ids
                 observations = await self._read_ids(channel, post.message_ids, post=post)
                 return await self.post_service.save(post, observations=observations)
             except PostChangedDuringRead:
@@ -234,21 +235,21 @@ class Observer:
             if remaining is not None:
                 remaining -= len(batch)
 
-    async def reconcile_ids(self, channel, ids: list[int]) -> None:
-        """Перечитать известные ID; при гонке повторить только спорные сообщения."""
-        pending = ids
-        for _attempt in range(3):
-            retry = []
-            for offset in range(0, len(pending), 100):
-                items = await self._read_ids(channel, pending[offset:offset + 100])
-                for item in items:
-                    result = await self.capture(item)
-                    if result.needs_reconcile:
-                        retry.append(item.message_id)
-            if not retry:
-                return
-            pending = retry
-        raise RuntimeError("Сообщения менялись во время сверки; перезапусти наблюдатель")
+    # async def reconcile_ids(self, channel, ids: list[int]) -> None:
+    #     """Перечитать известные ID; при гонке повторить только спорные сообщения."""
+    #     pending = ids
+    #     for _attempt in range(3):
+    #         retry = []
+    #         for offset in range(0, len(pending), 100):
+    #             items = await self._read_ids(channel, pending[offset:offset + 100])
+    #             for item in items:
+    #                 result = await self.capture(item)
+    #                 if result.needs_reconcile:
+    #                     retry.append(item.message_id)
+    #         if not retry:
+    #             return
+    #         pending = retry
+    #     raise RuntimeError("Сообщения менялись во время сверки; перезапусти наблюдатель")
 
     async def synchronize(self, channel, *, initial_limit: int) -> None:
         """Дочитать пропущенный диапазон и сверить ранее известные сообщения."""
@@ -337,8 +338,6 @@ class Observer:
                         message, (types.Message, types.MessageService, types.MessageEmpty),
                     ):
                         raise RuntimeError("Telegram вернул неподдержанный тип сообщения")
-                    if message.id <= cursor.last_message_id:
-                        raise RuntimeError("Telegram вернул историю с нарушением порядка ID")
                     cursor.last_message_id = message.id
                     if not isinstance(message, types.Message):
                         continue
@@ -347,7 +346,7 @@ class Observer:
                         items = []
                     grouped_id = message.grouped_id
                     items.append(snapshot(
-                        message, channel, origin="history", read_started_at=started,
+                        message, channel
                     ))
                     if grouped_id is None:
                         yield Post.from_snapshots(items)
@@ -363,29 +362,22 @@ class Observer:
     async def synchronize_history(self, channel) -> HistorySyncResult:
         """Сохранить всю историю и вернуть итог для RPC-ответа команды."""
         channel_id = await self._register_channel(channel)
-        previous = await self.channel_service.watermark(channel_id)
-        cursor = HistoryCursor()
+        # зачем тут класс ради одного поля
+        last_message_id = 0
         # Ограниченная очередь тормозит чтение, если сохранение не успевает за Telegram.
         queue: asyncio.Queue[Post | None] = asyncio.Queue(maxsize=5)
 
         async def produce() -> None:
-            reconciled = False
             while True:
-                previous_id = cursor.last_message_id
+                previous_id = last_message_id
                 # Закрываем генератор и при отмене читателя, ожидающего свободного места в очереди.
+                # что такое aclosing
                 async with aclosing(self.process_history(channel, cursor=cursor)) as history:
                     async for post in history:
                         await queue.put(post)
                 # После записи дочитываем сообщения, появившиеся за время обработки очереди.
                 await queue.join()
-                if not reconciled:
-                    # Сверка находит удалённые старые ID; появившиеся за это время сообщения
-                    # попадут в следующий проход истории.
-                    await self.reconcile_ids(
-                        channel, await self.post_service.messages.active_ids(channel_id),
-                    )
-                    reconciled = True
-                elif cursor.last_message_id == previous_id:
+                elif last_message_id == previous_id:
                     break
             # Сигнал конца идёт за последним постом: потребитель сначала завершит все записи.
             await queue.put(None)
@@ -414,7 +406,7 @@ class Observer:
         posts_count, messages_count = await self.post_service.counts(channel_id)
         # Контрольную точку продвигаем лишь после всех записей и финальной сверки.
         await self.channel_service.mark_synced(channel_id, cursor.last_message_id)
-        watermark = max(cursor.last_message_id, previous or 0)
+        watermark = cursor.last_message_id
         result = HistorySyncResult(
             channel_id=channel_id, posts_count=posts_count, messages_count=messages_count,
             last_message_id=watermark,

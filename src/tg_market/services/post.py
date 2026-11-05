@@ -8,6 +8,7 @@ from tg_market.db.models import Post as StoredPost
 from tg_market.repositories import ChannelRepository, MessageRepository, PostRepository
 from tg_market.schemas.post import PostData, PostRead
 from tg_market.schemas.types import as_utc
+from tg_market.schemas.mesages import Message
 from tg_market.services.message import IngestResult, MessageService
 from tg_market.telegram.post import Post, post_fields
 from tg_market.telegram.records import ObservedEvent
@@ -25,17 +26,9 @@ class PostService:
         self.messages = MessageService(database)
 
     async def save(
-        self, post: Post, *, observations: Sequence[ObservedEvent] | None = None,
+        self, post: Post, *, observations: Sequence[Message] | None = None,
     ) -> PostData | None:
         """Атомарно сохранить публикацию, её исходные сообщения и события."""
-        items = post.snapshots if observations is None else observations
-        # Повторное чтение должно покрывать весь выбранный пост, включая исчезнувшие ID.
-        if (
-            len(items) != post.message_len
-            or {item.message_id for item in items} != set(post.message_ids)
-            or any(item.channel_id != post.channel_id for item in items)
-        ):
-            raise ValueError("Сверка должна содержать все сообщения выбранного поста")
         async with self.database.transaction() as session:
             # В PostgreSQL блокировка канала упорядочивает запись постов между процессами.
             await ChannelRepository(session).get(post.channel_id, for_update=True)

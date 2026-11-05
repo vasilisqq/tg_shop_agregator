@@ -37,12 +37,8 @@ class Post(Base):
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
     channel_id: Mapped[int] = mapped_column(ForeignKey("telegram_channels.id"))
-    last_message_id: Mapped[int] = mapped_column(Integer)
     grouped_id: Mapped[int | None] = mapped_column(BigInteger)
-    message_len: Mapped[int] = mapped_column(Integer)
     text: Mapped[str] = mapped_column(Text)
-    photos: Mapped[list[dict]] = mapped_column(JSON)
-    source_url: Mapped[str] = mapped_column(Text)
     deleted: Mapped[bool] = mapped_column(Boolean, default=False)
     last_update: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
