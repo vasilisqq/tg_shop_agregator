@@ -5,6 +5,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from tg_market.db.models.base import Base
 from tg_market.db.models.channel import Channel
+from tg_market.db.models.message_photo import MessagePhoto
 
 
 class Message(Base):
@@ -23,11 +24,10 @@ class Message(Base):
     source_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     grouped_id: Mapped[int | None] = mapped_column(BigInteger)
     text: Mapped[str] = mapped_column(Text, default="")
-    # ID позволяет заметить замену фото; наличие фото вычисляется как photo_id is not None.
-    photo_id: Mapped[int | None] = mapped_column(BigInteger)
-    # Заполняется после успешного PUT/HEAD в S3, относится только к текущему photo_id.
-    photo_url: Mapped[str | None] = mapped_column(Text)
     last_pts: Mapped[int | None] = mapped_column(Integer)
     last_origin: Mapped[str] = mapped_column(String(32))
 
     channel: Mapped[Channel] = relationship(lazy="raise")
+    photos: Mapped[list[MessagePhoto]] = relationship(
+        order_by=MessagePhoto.position, cascade="all, delete-orphan", lazy="raise",
+    )

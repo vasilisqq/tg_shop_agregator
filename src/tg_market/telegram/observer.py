@@ -10,6 +10,7 @@ from tg_market.schemas import HistorySyncResult, Message, PostData
 from tg_market.services import ChannelService, PostService
 from tg_market.services.post import PostChangedDuringRead
 from tg_market.storage import S3Storage, photo_key
+from tg_market.telegram.content import photo_resources
 from tg_market.telegram.post import Post
 from tg_market.telegram.records import deletion, snapshot, utcnow
 
@@ -47,36 +48,36 @@ class Observer:
         self.photo_storage = photo_storage
         self.failure = None
 
-    async def _upload_photo(self, message: types.Message, item: Message) -> Message:
-        """Подтвердить S3-объект до записи URL, вне транзакции БД."""
-        if self.photo_storage is None or item.photo is None:
+    async def _upload_photos(self, message: types.Message, item: Message) -> Message:
+        """Подтвердить все S3-объекты до записи снимка, вне транзакции БД."""
+        if self.photo_storage is None or not item.photos:
             return item
-        photo = message.photo
-        key = photo_key(item.channel_id, item.message_id, item.photo.id)
-        if not await self.photo_storage.exists(key):
-            # У Photo бывает видеоверсия; download_media без thumb предпочитает её.
-            # Передаём сам Photo: у web preview может быть ещё и отдельный document.
-            sizes = [size for size in photo.sizes if isinstance(size, (
-                types.PhotoSize, types.PhotoSizeProgressive,
-                types.PhotoCachedSize, types.PhotoStrippedSize,
-            ))]
-            if not sizes:
-                raise RuntimeError(
-                    f"Telegram не вернул размеры фотографии {item.channel_id}/{item.message_id}",
+        resources = photo_resources(message)
+        photos = []
+        for metadata in item.photos:
+            photo = resources[metadata.id]
+            key = photo_key(item.channel_id, item.message_id, metadata.id)
+            if not await self.photo_storage.exists(key):
+                # У Photo бывает видеоверсия; download_media без thumb предпочитает её.
+                # Передаём сам Photo: у web preview может быть ещё и отдельный document.
+                sizes = [size for size in photo.sizes if isinstance(size, (
+                    types.PhotoSize, types.PhotoSizeProgressive,
+                    types.PhotoCachedSize, types.PhotoStrippedSize,
+                ))]
+                if not sizes:
+                    raise RuntimeError(
+                        f"Telegram не вернул размеры фотографии {key}",
+                    )
+                size = max(sizes, key=lambda size: getattr(size, "w", 0) * getattr(size, "h", 0))
+                content = await telegram_call(
+                    self.client.download_media, photo, file=bytes, thumb=size.type,
                 )
-            size = max(sizes, key=lambda size: getattr(size, "w", 0) * getattr(size, "h", 0))
-            content = await telegram_call(
-                self.client.download_media, photo, file=bytes, thumb=size.type,
-            )
-            if not isinstance(content, bytes) or not content:
-                raise RuntimeError(
-                    f"Telegram не вернул фотографию {item.channel_id}/{item.message_id}",
-                )
-            await self.photo_storage.upload_photo(key, content)
-            logger.info("Фотография сохранена в S3: %s", key)
-        return item.model_copy(update={
-            "photo": item.photo.model_copy(update={"url": self.photo_storage.public_url(key)}),
-        })
+                if not isinstance(content, bytes) or not content:
+                    raise RuntimeError(f"Telegram не вернул фотографию {key}")
+                await self.photo_storage.upload_photo(key, content)
+                logger.info("Фотография сохранена в S3: %s", key)
+            photos.append(metadata.model_copy(update={"url": self.photo_storage.public_url(key)}))
+        return item.model_copy(update={"photos": tuple(photos)})
 
     async def _register_channel(self, channel) -> int:
         channel_id = utils.get_peer_id(channel)
@@ -137,7 +138,7 @@ class Observer:
                 "live_edit" if isinstance(update, types.UpdateEditChannelMessage) else "live_new"
             )
             item = snapshot(message, channel, origin=origin, pts=update.pts)
-            result = await self.capture(await self._upload_photo(message, item))
+            result = await self.capture(await self._upload_photos(message, item))
             if result.needs_reconcile:
                 await self.reconcile_ids(channel_id, [message.id])
 
@@ -229,7 +230,7 @@ class Observer:
         # Сначала проверяем полный ответ, затем загружаем медиа выбранных сообщений.
         for index, (message, item) in enumerate(zip(batch, items, strict=True)):
             if not item.deleted:
-                items[index] = await self._upload_photo(message, item)
+                items[index] = await self._upload_photos(message, item)
         return items
 
     async def _store_publication(self, channel, post: Post) -> PostData | None:
@@ -267,7 +268,7 @@ class Observer:
             for message in batch:
                 if isinstance(message, types.Message):
                     item = snapshot(message, channel, origin="history", read_started_at=started)
-                    await self.capture(await self._upload_photo(message, item))
+                    await self.capture(await self._upload_photos(message, item))
             offset_id = min(message.id for message in batch)
             if remaining is not None:
                 remaining -= len(batch)

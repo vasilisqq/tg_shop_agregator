@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from telethon import types, utils
 
 from tg_market.schemas.message import Message
+from tg_market.telegram.content import message_content
 
 
 def utcnow() -> datetime:
@@ -22,24 +23,22 @@ def snapshot(
         expected_id = utils.get_peer_id(types.PeerChannel(expected_id))
     if channel_id != expected_id:
         raise ValueError("Peer сообщения не совпадает с выбранным каналом")
-    media = None
-    if message.photo:
-        media = {
-            "id": str(message.photo.id),
-            "sizes": [
-                {"width": size.w, "height": size.h}
-                for size in message.photo.sizes
-                if hasattr(size, "w") and hasattr(size, "h")
-            ],
-        }
+    text, photos = message_content(message)
 
     return Message(
         channel_id=channel_id,
         message_id=message.id,
         source_at=message.edit_date or message.date,
         observed_at=utcnow(),
-        photo=media,
-        text=message.message or "",
+        photos=[{
+            "id": photo.id,
+            "sizes": [
+                {"width": size.w, "height": size.h}
+                for size in photo.sizes
+                if hasattr(size, "w") and hasattr(size, "h")
+            ],
+        } for photo in photos],
+        text=text,
         grouped_id=message.grouped_id,
         origin=origin,
         pts=pts,

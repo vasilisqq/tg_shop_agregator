@@ -14,14 +14,21 @@ class MessageRepository:
     async def get(
         self, channel_id: int, message_id: int, *, for_update: bool = False,
     ) -> Message | None:
-        return await self.session.get(
-            Message, (channel_id, message_id), with_for_update=for_update,
+        query = select(Message).options(joinedload(Message.photos)).where(
+            Message.channel_id == channel_id, Message.message_id == message_id,
         )
+        if for_update:
+            query = query.with_for_update(of=Message)
+        result = await self.session.execute(query)
+        return result.unique().scalar_one_or_none()
 
     async def for_post(self, post_id: UUID) -> list[Message]:
         """Все связанные сообщения, включая маркеры удаления."""
-        query = select(Message).join(PostMessage).where(PostMessage.post_id == post_id)
-        return list(await self.session.scalars(query.order_by(Message.message_id)))
+        query = select(Message).options(joinedload(Message.photos)).join(PostMessage).where(
+            PostMessage.post_id == post_id,
+        )
+        rows = await self.session.scalars(query.order_by(Message.message_id))
+        return list(rows.unique())
 
     async def unlinked_for_group(self, channel_id: int, grouped_id: int) -> list[int]:
         """Подхватить снимки альбома, полученные до первого сохранения публикации."""
@@ -42,7 +49,9 @@ class MessageRepository:
         self, *, channel_id: int | None = None, limit: int = 20,
         include_deleted: bool = False,
     ) -> list[Message]:
-        query = select(Message).options(joinedload(Message.channel)).order_by(
+        query = select(Message).options(
+            joinedload(Message.channel), joinedload(Message.photos),
+        ).order_by(
             Message.observed_at.desc(), Message.message_id.desc(),
         )
         if channel_id is not None:
@@ -50,4 +59,4 @@ class MessageRepository:
         if not include_deleted:
             query = query.where(Message.deleted.is_(False))
         rows = await self.session.scalars(query.limit(limit))
-        return list(rows)
+        return list(rows.unique())

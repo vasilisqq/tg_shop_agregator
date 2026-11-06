@@ -77,6 +77,8 @@ uv run tg-market-command join_channel --payload '{"channel": "@username"}'
 5. `PUT` отправляет файл с `Content-Type: image/jpeg` и `Cache-Control: public, max-age=31536000, immutable`.
 6. После успешного `PUT` или `HEAD` URL сохраняется вместе с сообщениями и публикацией. Фото доступны через `PostService.list_posts()`, `get_for_message()` и `PostPhoto.url`.
 
+У `rich_message` несколько фотографий могут принадлежать одному `message_id`. Каждая получает собственный ключ по `photo_id`; их порядок и URL сохраняются в `telegram_message_photos`. Запись сообщения выполняется после подтверждения всех его фотографий.
+
 Сеть работает вне транзакции БД; синхронные запросы `boto3` выполняются в потоках. При завершении процесса S3-клиент закрывается после окончания уже начатых запросов.
 
 Сбой S3 или скачивания прерывает синхронизацию без продвижения контрольной точки. Для текущего альбома запись атомарная. RabbitMQ повторяет команду по общим правилам; завершённые загрузки используются повторно, даже если последующая запись БД не состоялась. Повторные проверки существования тоже являются запросами к R2.
@@ -93,10 +95,11 @@ URL привязан к текущему `photo_id`: правка подписи
 - Сохранённые адреса можно посмотреть SQL-запросом:
 
 ```sql
-SELECT channel_id, message_id, photo_id, photo_url
-FROM telegram_messages
-WHERE NOT deleted AND photo_url IS NOT NULL
-ORDER BY observed_at DESC
+SELECT m.channel_id, m.message_id, p.photo_id, p.position, p.url
+FROM telegram_messages AS m
+JOIN telegram_message_photos AS p USING (channel_id, message_id)
+WHERE NOT m.deleted AND p.url IS NOT NULL
+ORDER BY m.observed_at DESC, m.message_id DESC, p.position
 LIMIT 5;
 ```
 
@@ -125,3 +128,24 @@ uv run pytest -q tests/test_storage.py tests/test_observer.py tests/test_message
 Подставь адрес своего Mini App. Загрузка из Python выполняется сервером и от CORS не зависит.
 
 Документация Cloudflare: [ключи R2](https://developers.cloudflare.com/r2/api/tokens/), [boto3](https://developers.cloudflare.com/r2/examples/aws/boto3/), [публичные бакеты](https://developers.cloudflare.com/r2/buckets/public-buckets/), [CORS](https://developers.cloudflare.com/r2/buckets/cors/).
+
+## DBByte
+
+Создай публичный бакет и ключ с правами чтения и записи. Для DBByte блок настроек выглядит так:
+
+```dotenv
+TG_S3_ENDPOINT_URL=https://s3.dbbyte.com
+TG_S3_REGION=auto
+TG_S3_BUCKET=tg-market-photos
+TG_S3_ACCESS_KEY_ID=<S3 Access Key ID>
+TG_S3_SECRET_ACCESS_KEY=<API Key>
+TG_S3_PUBLIC_BASE_URL=https://cdn.dbbyte.com/<PUBLIC_TOKEN>/tg-market-photos
+```
+
+В `TG_S3_BUCKET` укажи slug своего бакета. Публичный базовый адрес возьми из CDN-ссылки файла в панели, убрав имя файла: в адресе должны остаться и публичный токен, и slug бакета.
+
+CDN DBByte ожидает имя файла одним сегментом URL. `S3Storage.public_url()` кодирует слеши ключа как `%2F` для `cdn.dbbyte.com`; обычная ссылка с вложенными путями возвращает `404`.
+
+После смены хранилища или исправления ссылок перезапусти смотрителя и повтори `/join` для каналов, чтобы обновить сохранённые URL фотографий.
+
+Документация DBByte: [boto3](https://dbbyte.com/guides/use-dbbyte-with-boto3), [публичные CDN-ссылки](https://dbbyte.com/guides/s3-compatible-object-storage-with-cdn).

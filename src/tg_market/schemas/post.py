@@ -53,10 +53,13 @@ class PostData(BaseModel):
         if self.grouped_id is None and self.message_len > 1:
             raise ValueError("Одиночный пост содержит ровно одно сообщение")
         photo_messages = {photo.message_id for photo in self.photos}
-        if len(photo_messages) != len(self.photos) or not photo_messages.issubset(
+        photo_ids = {(photo.message_id, photo.photo_id) for photo in self.photos}
+        if len(photo_ids) != len(self.photos) or not photo_messages.issubset(
             self.message_ids,
         ):
-            raise ValueError("Фотографии должны принадлежать разным сообщениям этого поста")
+            raise ValueError(
+                "Фотографии должны быть уникальны внутри сообщения и принадлежать посту",
+            )
         return self
 
 

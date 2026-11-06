@@ -9,7 +9,8 @@ from sqlalchemy import MetaData, Uuid, inspect, literal, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from tg_market.db.database import Database
-from tg_market.db.models import Base, Message
+from tg_market.db.models import Base
+from tg_market.repositories import MessageRepository
 from tg_market.services import PostService
 
 
@@ -71,15 +72,15 @@ async def test_compaction_preserves_uuid_photos_ordering_and_unknown_deletions(
         assert saved.source_url == "https://t.me/market_test/1"
         assert saved.text == "Подпись 1\n\nПодпись 3"
         async with database.session() as session:
-            source = await session.get(Message, (channel_id, 1))
-            assert source.photo_id == photo_id
+            source = await MessageRepository(session).get(channel_id, 1)
+            assert [photo.id for photo in source.photos] == [photo_id]
             assert source.grouped_id == grouped_id
             assert source.text == "Подпись 1"
             assert source.last_pts == 20
             assert source.last_origin == "live_edit"
-            tombstone = await session.get(Message, (channel_id, 5))
+            tombstone = await MessageRepository(session).get(channel_id, 5)
             assert tombstone.deleted and tombstone.source_at is None
-            assert tombstone.photo_id is None
+            assert tombstone.photos == []
         async with engine.connect() as connection:
             assert "telegram_events" not in await connection.run_sync(
                 lambda sync: inspect(sync).get_table_names(),

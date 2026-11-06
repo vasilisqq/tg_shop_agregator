@@ -84,9 +84,8 @@ class PostRepository:
         # Один SELECT сохраняет согласованность агрегата и его состава при конкурентной правке.
         return query.options(
             joinedload(Post.messages).load_only(
-                Message.message_id, Message.deleted, Message.photo_id, Message.photo_url,
-                raiseload=True,
-            ),
+                Message.message_id, Message.deleted, raiseload=True,
+            ).joinedload(Message.photos),
             joinedload(Post.channel).load_only(Channel.username, raiseload=True),
         )
 

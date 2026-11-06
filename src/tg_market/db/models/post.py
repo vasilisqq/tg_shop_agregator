@@ -61,10 +61,10 @@ class Post(Base):
     def photos(self) -> list[dict]:
         return [
             {
-                "photo_id": message.photo_id, "message_id": message.message_id,
-                "url": message.photo_url,
+                "photo_id": photo.id, "message_id": message.message_id, "url": photo.url,
             }
-            for message in self.messages if not message.deleted and message.photo_id is not None
+            for message in self.messages if not message.deleted
+            for photo in message.photos
         ]
 
     @property

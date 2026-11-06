@@ -23,8 +23,9 @@ KEY = "-1001234567890/42/9007199254740993.jpg"
 
 
 @pytest.fixture
-async def storage():
-    async with open_storage(Settings(_env_file=None, **S3_CONFIG)) as result:
+async def storage(request):
+    values = S3_CONFIG | getattr(request, "param", {})
+    async with open_storage(Settings(_env_file=None, **values)) as result:
         yield result
 
 
@@ -69,7 +70,17 @@ def test_s3_credentials_are_redacted():
     assert "test-secret-access-key" not in repr(settings)
 
 
-async def test_sdk_signs_r2_requests_and_uploads_jpeg_without_aws_trailers(storage, monkeypatch):
+@pytest.mark.parametrize(("storage", "public_url"), [
+    ({}, f"https://pub-example.r2.dev/{KEY}"),
+    ({
+        "s3_endpoint_url": "https://s3.dbbyte.com",
+        "s3_public_base_url": "https://cdn.dbbyte.com/public-token/tg-market-photos",
+    }, "https://cdn.dbbyte.com/public-token/tg-market-photos/"
+       "-1001234567890%2F42%2F9007199254740993.jpg"),
+], indirect=["storage"])
+async def test_sdk_signs_requests_and_uploads_jpeg_without_aws_trailers(
+    storage, public_url, monkeypatch,
+):
     requests = []
 
     def send(request):
@@ -91,7 +102,7 @@ async def test_sdk_signs_r2_requests_and_uploads_jpeg_without_aws_trailers(stora
     assert await storage.exists(KEY)
     assert [request[0] for request in requests] == ["PUT", "HEAD"]
     for _method, url, headers, _body in requests:
-        assert url == f"https://account.r2.cloudflarestorage.com/tg-market-photos/{KEY}"
+        assert url == f"{storage.client.meta.endpoint_url}/tg-market-photos/{KEY}"
         assert headers["authorization"].startswith("AWS4-HMAC-SHA256 ")
         assert "Credential=test-access-key-id/" in headers["authorization"]
         assert "/auto/s3/aws4_request" in headers["authorization"]
@@ -100,7 +111,7 @@ async def test_sdk_signs_r2_requests_and_uploads_jpeg_without_aws_trailers(stora
     assert requests[0][2]["content-type"] == "image/jpeg"
     assert requests[0][2]["cache-control"] == "public, max-age=31536000, immutable"
     assert requests[0][3] == content
-    assert storage.public_url(KEY) == f"https://pub-example.r2.dev/{KEY}"
+    assert storage.public_url(KEY) == public_url
 
 
 @pytest.mark.parametrize("code", ["404", "NoSuchKey", "NotFound"])

@@ -10,6 +10,7 @@ from tg_market.db.models import Channel, Message
 from tg_market.schemas import PostData
 from tg_market.services import ChannelService
 from tg_market.telegram.observer import Observer, telegram_call
+from tg_market.telegram.post import Post
 from tg_market.telegram.records import snapshot, utcnow
 
 
@@ -188,7 +189,7 @@ async def test_latest_album_saves_all_photos_and_its_own_caption(
     assert {row.message_id for row in rows} == {3, 5, 7}
     for row in rows:
         assert row.grouped_id == grouped_id
-        assert row.photo.id == 100 + row.message_id
+        assert row.photos[0].id == 100 + row.message_id
         assert row.text == (caption if row.message_id == caption_id else "")
     assert await channel_service.watermark(channel_id) == 2
     async with database.session() as session:
@@ -788,13 +789,112 @@ async def test_history_backfills_photo_urls_and_reuses_uploaded_objects(
         for message in photos
     ]
     assert [photo.url for photo in saved.photos] == expected_urls
-    assert {item.message_id: item.photo_url for item in await message_service.list_messages()} == {
-        1: None, 3: expected_urls[0], 5: expected_urls[1],
-    }
+    assert {
+        item.message_id: [photo.url for photo in item.photos]
+        for item in await message_service.list_messages()
+    } == {1: [], 3: [expected_urls[0]], 5: [expected_urls[1]]}
     assert photo_storage.upload_photo.await_count == len(photo_storage.objects) == 2
     assert client.download_media.await_args_list == [
         call(message.photo, file=bytes, thumb="x") for message in photos
     ]
+
+
+@pytest.mark.parametrize("method", ["synchronize_latest", "synchronize_history"])
+async def test_rich_message_resync_recovers_empty_post_with_all_seven_photos(
+    make_observer, photo_storage, post_service, message_service,
+    channel, make_message, make_rich_message, method,
+):
+    await post_service.save(Post.from_messages([make_message(21, text="")], channel))
+    channel_id = utils.get_peer_id(channel)
+    original = await post_service.get_for_message(channel_id, 21)
+    assert original.text == "" and original.photos == ()
+    photo_ids = (105, 101, 107, 103, 102, 104, 9007199254740993)
+    message = make_rich_message(21, text="Полный текст 🧥🔥", photo_ids=photo_ids)
+    client = FakeTelegram(channel, [message])
+    observer = make_observer(client, photo_storage=photo_storage)
+
+    await getattr(observer, method)(channel)
+    await getattr(observer, method)(channel)
+
+    [saved] = await post_service.list_posts()
+    assert saved.id == original.id
+    assert saved.text == "Полный текст 🧥🔥"
+    assert saved.message_ids == (21,) and saved.message_len == 1
+    assert saved.source_url == "https://t.me/market_test/21"
+    assert [(photo.message_id, photo.photo_id) for photo in saved.photos] == [
+        (21, photo_id) for photo_id in photo_ids
+    ]
+    assert [photo.url for photo in saved.photos] == [
+        f"https://photos.example.com/{channel_id}/21/{photo_id}.jpg" for photo_id in photo_ids
+    ]
+    [source] = await message_service.list_messages()
+    assert source.text == saved.text
+    assert tuple(photo.id for photo in source.photos) == photo_ids
+    assert [photo.url for photo in source.photos] == [photo.url for photo in saved.photos]
+    assert await post_service.counts(channel_id) == (1, 1)
+    assert photo_storage.upload_photo.await_count == len(photo_storage.objects) == 7
+    assert [args.args[0].id for args in client.download_media.await_args_list] == list(photo_ids)
+
+
+async def test_failed_rich_upload_keeps_existing_post_until_complete_retry(
+    make_observer, photo_storage, post_service, channel_service,
+    channel, make_message, make_rich_message,
+):
+    await post_service.save(Post.from_messages([make_message(21, text="")], channel))
+    channel_id = utils.get_peer_id(channel)
+    original = await post_service.get_for_message(channel_id, 21)
+    await channel_service.mark_synced(channel_id, 5)
+    client = FakeTelegram(channel, [make_rich_message(21, photo_ids=(30, 10, 20))])
+    observer = make_observer(client, photo_storage=photo_storage)
+    upload = photo_storage.upload_photo.side_effect
+
+    def interrupted_upload(key, content):
+        if key == f"{channel_id}/21/10.jpg":
+            raise ConnectionError("Загрузка rich_message прервана")
+        upload(key, content)
+
+    photo_storage.upload_photo.side_effect = interrupted_upload
+    with pytest.raises(ConnectionError, match="rich_message прервана"):
+        await observer.synchronize_history(channel)
+    assert await post_service.get_for_message(channel_id, 21) == original
+    assert await channel_service.watermark(channel_id) == 5
+    assert set(photo_storage.objects) == {f"{channel_id}/21/30.jpg"}
+
+    photo_storage.upload_photo.side_effect = upload
+    result = await observer.synchronize_history(channel)
+    saved = await post_service.get_for_message(channel_id, 21)
+    assert saved.id == original.id and saved.text == "Куртка 🔥"
+    assert len(saved.photos) == 3 and all(photo.url for photo in saved.photos)
+    assert result.posts_count == result.messages_count == 1
+    assert result.last_message_id == await channel_service.watermark(channel_id) == 21
+    assert [args.args[0].id for args in client.download_media.await_args_list] == [30, 10, 10, 20]
+
+
+async def test_live_rich_message_edit_uploads_new_photo_set_and_preserves_post_id(
+    make_observer, photo_storage, post_service, message_service, channel, make_rich_message,
+):
+    client = FakeTelegram(channel, [make_rich_message(photo_ids=(10, 20))])
+    await make_observer(client).synchronize_latest(channel)
+    channel_id = utils.get_peer_id(channel)
+    original = await post_service.get_for_message(channel_id, 1)
+    observer = make_observer(client, photo_storage=photo_storage)
+    edited = make_rich_message(
+        text="Новые фото ✨", photo_ids=(20, 30), edit_date=channel.date + timedelta(hours=1),
+    )
+    await observer.on_update(types.UpdateEditChannelMessage(edited, pts=2, pts_count=1))
+    saved = await post_service.get_for_message(channel_id, 1)
+    assert saved.id == original.id and saved.text == "Новые фото ✨"
+    assert [(photo.photo_id, photo.url) for photo in saved.photos] == [
+        (20, f"https://photos.example.com/{channel_id}/1/20.jpg"),
+        (30, f"https://photos.example.com/{channel_id}/1/30.jpg"),
+    ]
+    await observer.on_update(types.UpdateDeleteChannelMessages(
+        channel_id=channel.id, messages=[1], pts=3, pts_count=1,
+    ))
+    deleted = await post_service.get_for_message(channel_id, 1)
+    assert deleted.id == saved.id and deleted.deleted and deleted.photos == ()
+    [source] = await message_service.list_messages(include_deleted=True)
+    assert source.deleted and [photo.id for photo in source.photos] == [20, 30]
 
 
 async def test_failed_album_upload_is_atomic_and_retry_reuses_completed_photos(

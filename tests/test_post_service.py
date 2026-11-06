@@ -7,7 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from telethon import types, utils
 
 from tg_market.db.models import Message, PostMessage
-from tg_market.repositories import PostRepository
+from tg_market.repositories import MessageRepository, PostRepository
 from tg_market.schemas import PostRead
 from tg_market.telegram.post import Post
 from tg_market.telegram.records import deletion, snapshot, utcnow
@@ -207,10 +207,10 @@ async def test_deletion_before_first_save_retains_ownership_without_source_conte
     ))
     assert post_id == saved.id
     async with database.session() as session:
-        removed = await session.get(Message, (post.channel_id, 5))
+        removed = await MessageRepository(session).get(post.channel_id, 5)
         assert removed.source_at is None
         assert removed.text == ""
-        assert removed.photo_id is None
+        assert removed.photos == []
 
     # Ни запоздалый снимок, ни повтор удаления не создают новую публикацию.
     await post_service.save(post)
@@ -350,3 +350,27 @@ async def test_membership_constraints_reject_invalid_links(
         async with database.transaction() as session:
             session.add(PostMessage(**values))
             await session.flush()
+
+
+async def test_rich_photo_edit_failure_rolls_back_photos_text_and_post(
+    post_service, message_service, channel, make_rich_message, monkeypatch,
+):
+    post = Post.from_messages([make_rich_message(photo_ids=(10, 20))], channel)
+    await post_service.save(post)
+    saved = await post_service.get_for_message(post.channel_id, 1)
+    [source] = await message_service.list_messages()
+    update = PostRepository.update
+
+    def fail_after_update(row, data):
+        update(row, data)
+        raise ConnectionError("Refresh failed")
+
+    monkeypatch.setattr(PostRepository, "update", staticmethod(fail_after_update))
+    edited = snapshot(make_rich_message(
+        text="Новый текст", photo_ids=(20, 30), edit_date=channel.date + timedelta(hours=1),
+    ), channel, origin="live_edit", pts=2)
+    with pytest.raises(ConnectionError, match="Refresh failed"):
+        await post_service.capture(edited)
+    assert await post_service.get_for_message(post.channel_id, 1) == saved
+    [unchanged] = await message_service.list_messages()
+    assert unchanged == source

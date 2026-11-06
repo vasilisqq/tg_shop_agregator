@@ -79,6 +79,21 @@ def make_photo_message(channel, make_message):
 
 
 @pytest.fixture
+def make_rich_message(make_message, make_photo_message):
+    def factory(message_id=1, text="Куртка 🔥", *, photo_ids=(101, 102), blocks=None, **overrides):
+        photos = [make_photo_message(message_id, photo_id=photo_id).photo for photo_id in photo_ids]
+        if blocks is None:
+            caption = types.PageCaption(types.TextEmpty(), types.TextEmpty())
+            blocks = [types.PageBlockPhoto(photo_id, caption) for photo_id in photo_ids]
+            blocks.append(types.PageBlockParagraph(types.TextPlain(text)))
+        return make_message(message_id, text="", rich_message=types.RichMessage(
+            blocks=blocks, photos=list(reversed(photos)), documents=[],
+        ), **overrides)
+
+    return factory
+
+
+@pytest.fixture
 def photo_storage():
     storage = Mock(spec=S3Storage)
     storage.objects = {}

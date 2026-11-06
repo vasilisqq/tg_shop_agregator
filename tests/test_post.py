@@ -1,6 +1,7 @@
 import pytest
 from telethon import types, utils
 
+from tg_market.schemas import PostData
 from tg_market.telegram.post import Post
 from tg_market.telegram.records import deletion, snapshot
 
@@ -62,3 +63,31 @@ def test_post_rejects_unrelated_or_invalid_snapshots(channel, make_message, inva
 def test_post_requires_at_least_one_message():
     with pytest.raises(ValueError, match="хотя бы одно сообщение"):
         Post.from_snapshots([])
+
+
+def test_post_preserves_photo_order_with_multiple_photos_per_message(
+    channel, make_rich_message, make_photo_message,
+):
+    post = Post.from_messages([
+        make_photo_message(7, photo_id=30, text="Подпись", grouped_id=123),
+        make_rich_message(3, photo_ids=(30, 10), grouped_id=123),
+    ], channel)
+    assert post.message_ids == (3, 7)
+    assert post.message_len == 2
+    assert post.text == "Куртка 🔥\n\nПодпись"
+    assert [(photo.message_id, photo.photo_id) for photo in post.photos] == [
+        (3, 30), (3, 10), (7, 30),
+    ]
+
+
+@pytest.mark.parametrize("invalid", ["duplicate", "foreign_message"])
+def test_post_rejects_duplicate_or_foreign_photos(channel, make_rich_message, invalid):
+    post = Post.from_messages([make_rich_message(photo_ids=(10, 20))], channel)
+    assert post.message_len == 1 and len(post.photos) == 2
+    values = post.model_dump()
+    if invalid == "duplicate":
+        values["photos"][1]["photo_id"] = 10
+    else:
+        values["photos"][1]["message_id"] = 2
+    with pytest.raises(ValueError, match="Фотографии"):
+        PostData.model_validate(values)

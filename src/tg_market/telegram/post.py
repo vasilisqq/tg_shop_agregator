@@ -33,8 +33,8 @@ def post_fields(items: Sequence["Message | StoredMessage"], *, username: str | N
         "message_len": len(items),
         "text": "\n\n".join(item.text for item in items if item.text),
         "photos": [
-            {"photo_id": item.photo_id, "message_id": item.message_id, "url": item.photo_url}
-            for item in items if item.photo_id is not None
+            {"photo_id": photo.id, "message_id": item.message_id, "url": photo.url}
+            for item in items for photo in item.photos
         ],
         "source_url": message_url(first.channel_id, first.message_id, username),
         "last_update": max(as_utc(item.source_at or item.observed_at) for item in items),

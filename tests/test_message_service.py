@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from telethon import utils
 
-from tg_market.db.models import Message
+from tg_market.db.models import Message, MessagePhoto
 from tg_market.services import MessageService
 from tg_market.telegram.records import deletion, snapshot, utcnow
 
@@ -43,7 +43,7 @@ async def test_deletion_is_peer_scoped_and_prevents_resurrection(
     assert rows[0].deleted
     assert rows[0].source_at is None
     assert rows[0].text == ""
-    assert rows[0].photo is None
+    assert rows[0].photos == ()
 
 
 async def test_read_race_can_be_retried(message_service, channel, make_message):
@@ -195,10 +195,10 @@ async def test_photo_url_backfills_a_duplicate_and_survives_caption_edits(
     item = snapshot(make_photo_message(photo_id=10), channel, origin="live_new", pts=1)
     await message_service.ingest(item)
     url = f"https://photos.example.com/{item.channel_id}/1/10.jpg"
-    uploaded = item.model_copy(update={"photo": item.photo.model_copy(update={"url": url})})
+    uploaded = item.model_copy(update={"photos": (item.photos[0].model_copy(update={"url": url}),)})
 
     assert (await message_service.ingest(uploaded)).reason == "duplicate"
-    assert (await message_service.list_messages())[0].photo_url == url
+    assert (await message_service.list_messages())[0].photos[0].url == url
 
     edited = snapshot(make_photo_message(
         photo_id=10, text="Новая подпись", edit_date=channel.date + timedelta(hours=1),
@@ -206,8 +206,8 @@ async def test_photo_url_backfills_a_duplicate_and_survives_caption_edits(
     await message_service.ingest(edited)
     [saved] = await message_service.list_messages()
     assert saved.text == "Новая подпись"
-    assert saved.photo.id == 10
-    assert saved.photo.url == url
+    assert saved.photos[0].id == 10
+    assert saved.photos[0].url == url
     assert saved.pts == 2 and saved.origin == "live_edit"
 
 
@@ -216,28 +216,74 @@ async def test_photo_replacement_never_reuses_another_photos_url(
     message_service, database, channel, make_photo_message, make_message, uploaded,
 ):
     first = snapshot(make_photo_message(photo_id=10), channel, origin="live_new", pts=1)
-    first = first.model_copy(update={"photo": first.photo.model_copy(update={
+    first = first.model_copy(update={"photos": (first.photos[0].model_copy(update={
         "url": f"https://photos.example.com/{first.channel_id}/1/10.jpg",
-    })})
+    }),)})
     await message_service.ingest(first)
     replacement = snapshot(make_photo_message(
         photo_id=20, edit_date=channel.date + timedelta(hours=1),
     ), channel, origin="live_edit", pts=2)
     url = f"https://photos.example.com/{first.channel_id}/1/20.jpg" if uploaded else None
     replacement = replacement.model_copy(update={
-        "photo": replacement.photo.model_copy(update={"url": url}),
+        "photos": (replacement.photos[0].model_copy(update={"url": url}),),
     })
     await message_service.ingest(replacement)
 
     # Запоздалое завершение загрузки старой фотографии не меняет новую версию.
     assert not (await message_service.ingest(first)).applied
     [saved] = await message_service.list_messages()
-    assert saved.photo.id == 20
-    assert saved.photo.url == url
+    assert saved.photos[0].id == 20
+    assert saved.photos[0].url == url
 
     await message_service.ingest(snapshot(make_message(
         text="Теперь без фотографии", edit_date=channel.date + timedelta(hours=2),
     ), channel, origin="live_edit", pts=3))
     async with database.session() as session:
-        row = await session.get(Message, (first.channel_id, 1))
-        assert row.photo_id is None and row.photo_url is None
+        assert await session.scalar(select(func.count()).select_from(MessagePhoto)) == 0
+
+
+async def test_multiple_photos_version_order_and_preserve_urls_by_identity(
+    message_service, database, channel, make_rich_message,
+):
+    first = snapshot(make_rich_message(photo_ids=(10, 20, 30)), channel, origin="live_new", pts=1)
+    await message_service.ingest(first)
+    uploaded = first.model_copy(update={"photos": tuple(
+        photo.model_copy(update={"url": f"https://photos.example.com/{photo.id}.jpg"})
+        for photo in first.photos
+    )})
+    assert (await message_service.ingest(uploaded)).reason == "duplicate"
+
+    reordered = snapshot(
+        make_rich_message(photo_ids=(30, 10, 20)), channel, origin="live_edit", pts=2,
+    )
+    assert (await message_service.ingest(reordered)).reason == "updated"
+    [saved] = await message_service.list_messages()
+    assert [(photo.id, photo.url) for photo in saved.photos] == [
+        (30, "https://photos.example.com/30.jpg"),
+        (10, "https://photos.example.com/10.jpg"),
+        (20, "https://photos.example.com/20.jpg"),
+    ]
+
+    replacement = snapshot(make_rich_message(
+        text="Новая подпись", photo_ids=(30, 10, 40),
+    ), channel, origin="live_edit", pts=3)
+    assert (await message_service.ingest(replacement)).applied
+    # Поздняя загрузка удалённого из сообщения фото не возвращает его в состав.
+    assert (await message_service.ingest(uploaded)).reason == "older_pts"
+    [saved] = await message_service.list_messages()
+    assert saved.text == "Новая подпись"
+    assert [(photo.id, photo.url) for photo in saved.photos] == [
+        (30, "https://photos.example.com/30.jpg"),
+        (10, "https://photos.example.com/10.jpg"),
+        (40, None),
+    ]
+    async with database.session() as session:
+        rows = await session.execute(select(MessagePhoto.id, MessagePhoto.position).order_by(
+            MessagePhoto.position,
+        ))
+        assert rows.all() == [(30, 0), (10, 1), (40, 2)]
+
+    await message_service.ingest(deletion(first.channel_id, 1, origin="live_delete", pts=4))
+    assert (await message_service.ingest(replacement)).reason == "tombstone"
+    [deleted] = await message_service.list_messages(include_deleted=True)
+    assert deleted.deleted and deleted.photos == saved.photos

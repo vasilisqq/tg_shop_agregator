@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import boto3
 from botocore.config import Config
@@ -25,7 +25,9 @@ class S3Storage:
         self._pending: set[asyncio.Task] = set()
 
     def public_url(self, key: str) -> str:
-        return f"{self.public_base_url}/{quote(key, safe='/')}"
+        # CDN DBByte принимает полное имя объекта одним сегментом URL.
+        safe = "" if urlsplit(self.public_base_url).hostname == "cdn.dbbyte.com" else "/"
+        return f"{self.public_base_url}/{quote(key, safe=safe)}"
 
     def _finished(self, task: asyncio.Task) -> None:
         self._pending.discard(task)

@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
+from typing import Self
 
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, model_validator
 
 from tg_market.schemas.types import TelegramID, UTCDateTime
 from tg_market.telegram.references import message_url
@@ -34,7 +35,7 @@ class Message(BaseModel):
     # У удаления, полученного до самого сообщения, дата Telegram неизвестна.
     source_at: UTCDateTime | None = None
     observed_at: UTCDateTime = Field(default_factory=lambda: datetime.now(UTC))
-    photo: MessagePhoto | None = None
+    photos: tuple[MessagePhoto, ...] = ()
     text: str = ""
     deleted: bool = False
 
@@ -44,13 +45,11 @@ class Message(BaseModel):
     read_started_at: UTCDateTime | None = Field(default=None, exclude=True)
     channel_username: str | None = Field(default=None, exclude=True)
 
-    @property
-    def photo_id(self) -> int | None:
-        return self.photo.id if self.photo is not None else None
-
-    @property
-    def photo_url(self) -> str | None:
-        return self.photo.url if self.photo is not None else None
+    @model_validator(mode="after")
+    def validate_photos(self) -> Self:
+        if len({photo.id for photo in self.photos}) != len(self.photos):
+            raise ValueError("ID фотографий сообщения должны быть уникальны")
+        return self
 
     @property
     def source_url(self) -> str:

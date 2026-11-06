@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tg_market.db.database import Database
-from tg_market.db.models import Message
+from tg_market.db.models import Message, MessagePhoto
 from tg_market.repositories import ChannelRepository, MessageRepository
 from tg_market.schemas.message import Message as MessageData
 from tg_market.schemas.types import as_utc
@@ -26,8 +26,8 @@ class MessageService:
 
     @staticmethod
     def _same_content(row: Message, item: MessageData) -> bool:
-        return (row.grouped_id, row.text, row.photo_id) == (
-            item.grouped_id, item.text, item.photo_id,
+        return (row.grouped_id, row.text, tuple(photo.id for photo in row.photos)) == (
+            item.grouped_id, item.text, tuple(photo.id for photo in item.photos),
         )
 
     @classmethod
@@ -83,19 +83,20 @@ class MessageService:
         messages = MessageRepository(session)
         row = await messages.get(item.channel_id, item.message_id, for_update=True)
         decision = self._decision(row, item)
-        if (
-            row is not None and not row.deleted and row.photo_id == item.photo_id
-            and item.photo_url is not None
-        ):
-            # Загрузка медиа независима от версии текста. Повтор может заполнить URL,
-            # но URL прежнего photo_id никогда не прикрепляется к новой фотографии.
-            row.photo_url = item.photo_url
+        existing = {photo.id: photo for photo in row.photos} if row is not None else {}
+        if row is not None and not row.deleted:
+            # Загрузка независима от версии текста и позиции фото. Даже запоздалый
+            # снимок может заполнить URL оставшегося в текущей версии photo_id.
+            for photo in item.photos:
+                if photo.id in existing and photo.url is not None:
+                    existing[photo.id].url = photo.url
         if not decision.applied:
             return decision
         if row is None:
             row = Message(
                 channel_id=item.channel_id, message_id=item.message_id,
-                deleted=False, text="", last_origin=item.origin, observed_at=item.observed_at,
+                deleted=False, text="", photos=[],
+                last_origin=item.origin, observed_at=item.observed_at,
             )
             session.add(row)
         row.observed_at = max(as_utc(row.observed_at), item.observed_at)
@@ -111,9 +112,14 @@ class MessageService:
             row.source_at = item.source_at
             row.grouped_id = item.grouped_id
             row.text = item.text
-            if row.photo_id != item.photo_id:
-                row.photo_url = item.photo_url
-            row.photo_id = item.photo_id
+            photos = []
+            for position, photo in enumerate(item.photos):
+                stored = existing.get(photo.id)
+                if stored is None:
+                    stored = MessagePhoto(id=photo.id, url=photo.url)
+                stored.position = position
+                photos.append(stored)
+            row.photos = photos
         return IngestResult(False, "unchanged") if decision.reason == "refreshed" else decision
 
     async def active_ids(self, channel_id: int) -> list[int]:
@@ -132,7 +138,6 @@ class MessageService:
                 channel_id=row.channel_id, message_id=row.message_id, grouped_id=row.grouped_id,
                 deleted=row.deleted, source_at=row.source_at, observed_at=row.observed_at,
                 text=row.text,
-                photo={"id": row.photo_id, "url": row.photo_url}
-                if row.photo_id is not None else None,
+                photos=[{"id": photo.id, "url": photo.url} for photo in row.photos],
                 origin=row.last_origin, pts=row.last_pts, channel_username=row.channel.username,
             ) for row in rows]
