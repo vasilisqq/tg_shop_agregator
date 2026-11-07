@@ -40,8 +40,7 @@ class CommandWorker:
             await declare_command_queues(self.broker)
             await self.broker.start()
             logger.info("Смотритель ожидает команды RabbitMQ: %s", COMMAND_QUEUE.name)
-            await self.client.disconnected
-            raise RuntimeError("Telegram-сессия отключилась")
+            await self.observer.run()
         finally:
             await self.broker.stop()
 

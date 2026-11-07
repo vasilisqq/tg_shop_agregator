@@ -16,7 +16,7 @@ from tg_market.telegram.client import open_client
 
 
 async def run() -> None:
-    """Держать пользовательскую сессию и получать команды через RabbitMQ."""
+    """Открыть смотритель с начальной сверкой, live-обновлениями и командами RabbitMQ."""
     try:
         async with open_storage(settings) as storage, open_client(settings) as client:
             worker = CommandWorker(client, photo_storage=storage)

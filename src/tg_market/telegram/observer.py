@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections import defaultdict
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -47,6 +48,8 @@ class Observer:
         self.post_service = post_service
         self.photo_storage = photo_storage
         self.failure = None
+        self._history_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._update_tasks: set[asyncio.Task] = set()
 
     async def _upload_photos(self, message: types.Message, item: Message) -> Message:
         """Подтвердить все S3-объекты до записи снимка, вне транзакции БД."""
@@ -84,8 +87,8 @@ class Observer:
         await self.channel_service.register(channel_id, channel.title, channel.username)
         return channel_id
 
-    async def capture(self, item: Message):
-        result, post_id = await self.post_service.capture(item)
+    async def capture(self, item: Message, *, create_post: bool = False):
+        result, post_id = await self.post_service.capture(item, create_post=create_post)
         if result.applied and result.reason != "refreshed":
             if item.deleted:
                 logger.info(
@@ -103,6 +106,17 @@ class Observer:
                 "Нужна сверка %s/%s: %s", item.channel_id, item.message_id, result.reason
             )
         return result
+
+    async def _dispatch_update(self, update) -> None:
+        # Поздний callback после остановки уже не должен обращаться к БД или S3.
+        if self.failure is None or self.failure.done():
+            return
+        task = asyncio.create_task(self.on_update(update), name="telegram-update")
+        self._update_tasks.add(task)
+        try:
+            await task
+        finally:
+            self._update_tasks.discard(task)
 
     async def on_update(self, update) -> None:
         try:
@@ -138,7 +152,9 @@ class Observer:
                 "live_edit" if isinstance(update, types.UpdateEditChannelMessage) else "live_new"
             )
             item = snapshot(message, channel, origin=origin, pts=update.pts)
-            result = await self.capture(await self._upload_photos(message, item))
+            result = await self.capture(
+                await self._upload_photos(message, item), create_post=True,
+            )
             if result.needs_reconcile:
                 await self.reconcile_ids(channel_id, [message.id])
 
@@ -211,6 +227,11 @@ class Observer:
         for message_id, message in zip(ids, batch, strict=True):
             if message is not None and message.id != message_id:
                 raise RuntimeError("Порядок ID в ответе сверки не совпадает с запросом")
+            if (
+                isinstance(message, types.MessageEmpty) and message.peer_id is not None
+                and utils.get_peer_id(message.peer_id) != channel_id
+            ):
+                raise RuntimeError("Peer пустого сообщения не совпадает с выбранным каналом")
             if message is None or isinstance(message, types.MessageEmpty):
                 items.append(deletion(
                     channel_id, message_id, origin="reconcile", read_started_at=started,
@@ -323,38 +344,54 @@ class Observer:
                 await asyncio.Future()
             await asyncio.sleep(interval)
 
-    async def run(self, *, initial_limit: int, reconcile_interval: int) -> None:
-        """Совместить live-обновления с начальной и периодической сверкой каналов."""
+    async def run(self) -> None:
+        """Принимать новые посты, правки и удаления одновременно с начальной сверкой."""
+        if self.failure is not None:
+            raise RuntimeError("Наблюдатель уже запущен")
         self.failure = asyncio.get_running_loop().create_future()
         builder = events.Raw(types=(
             types.UpdateNewChannelMessage, types.UpdateEditChannelMessage,
             types.UpdateDeleteChannelMessages,
         ))
         # Обработчик регистрируется до включения приёма и догоняющего чтения обновлений.
-        self.client.add_event_handler(self.on_update, builder)
-        tasks = set()
-        try:
+        self.client.add_event_handler(self._dispatch_update, builder)
+
+        async def start() -> None:
             await self.client.set_receive_updates(True)
             await self.client.catch_up()
-            tasks = {
-                asyncio.create_task(self._sync_loop(initial_limit, reconcile_interval)),
-                asyncio.create_task(self.client.run_until_disconnected()),
-            }
-            done, _pending = await asyncio.wait(
-                tasks | {self.failure}, return_when=asyncio.FIRST_COMPLETED
-            )
-            if self.failure in done:
-                raise self.failure.result()
-            for task in done:
-                task.result()
-            raise ConnectionError("Соединение с Telegram закрыто; перезапусти наблюдатель")
+            logger.info("Обработчики Telegram активны: новые посты, правки и удаления")
+            await self.synchronize_registered()
+
+        synchronization = None
+        disconnected = None
+        try:
+            synchronization = asyncio.create_task(start(), name="startup-sync")
+            disconnected = self.client.disconnected
+            pending = {synchronization, disconnected, self.failure}
+            while True:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                if self.failure in done:
+                    raise self.failure.result()
+                if synchronization in done:
+                    synchronization.result()
+                if disconnected in done:
+                    disconnected.result()
+                    raise RuntimeError("Telegram-сессия отключилась")
         finally:
-            self.client.remove_event_handler(self.on_update, builder)
+            self.failure.cancel()
+            self.client.remove_event_handler(self._dispatch_update, builder)
+            tasks = list(self._update_tasks)
+            if synchronization is not None:
+                tasks.append(synchronization)
             for task in tasks:
                 task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            self.failure.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if disconnected is not None:
+                disconnected.cancel()
+            try:
+                await self.client.set_receive_updates(False)
+            finally:
+                self.failure = None
 
     async def process_history(
         self, channel, *, cursor: HistoryCursor | None = None,
@@ -399,12 +436,63 @@ class Observer:
         if items:
             yield Post.from_snapshots(items)
 
-    async def synchronize_history(self, channel) -> HistorySyncResult:
-        """Сохранить всю историю и вернуть итог для RPC-ответа команды."""
+    async def synchronize_registered(self) -> None:
+        """При запуске восстановить пропуски и проверить посты всех зарегистрированных каналов."""
+        channel_ids = await self.channel_service.list_ids()
+        logger.info("Синхронизация при запуске: каналов %s", len(channel_ids))
+        synchronized = 0
+        for channel_id in channel_ids:
+            try:
+                try:
+                    channel = await telegram_call(self.client.get_entity, channel_id)
+                except ValueError:
+                    logger.error(
+                        "Канал %s не найден в Telegram-сессии; повтори /join для этого канала",
+                        channel_id,
+                    )
+                    continue
+                if isinstance(channel, types.ChannelForbidden):
+                    logger.error("Канал %s недоступен: синхронизация пропущена", channel_id)
+                    continue
+                if (
+                    not isinstance(channel, types.Channel)
+                    or utils.get_peer_id(channel) != channel_id
+                ):
+                    raise RuntimeError("Telegram вернул неверный канал при синхронизации")
+                await self.synchronize_history(channel, resume=True)
+            except (
+                errors.ChannelPrivateError, errors.ChannelInvalidError,
+                errors.UserBannedInChannelError,
+            ):
+                logger.error("Канал %s недоступен: синхронизация пропущена", channel_id)
+            except Exception as exc:
+                logger.error(
+                    "Синхронизация при запуске прервана: канал %s, %s",
+                    channel_id, type(exc).__name__,
+                )
+                raise
+            else:
+                synchronized += 1
+        logger.info(
+            "Синхронизация при запуске завершена: %s из %s каналов",
+            synchronized, len(channel_ids),
+        )
+
+    async def synchronize_history(self, channel, *, resume: bool = False) -> HistorySyncResult:
+        """Сохранить историю целиком или с контрольной точки и сверить известные сообщения."""
+        # Автосинхронизация и /join могут прийти одновременно. Один канал читается по очереди.
+        async with self._history_locks[utils.get_peer_id(channel)]:
+            return await self._synchronize_history(channel, resume=resume)
+
+    async def _synchronize_history(self, channel, *, resume: bool) -> HistorySyncResult:
         channel_id = await self._register_channel(channel)
         previous = await self.channel_service.watermark(channel_id)
         # int при присваивании внутри генератора не обновит переменную вызывающей функции.
-        cursor = HistoryCursor()
+        cursor = HistoryCursor(last_message_id=(previous or 0) if resume else 0)
+        logger.info(
+            "Синхронизация истории канала %s: после сообщения %s",
+            channel_id, cursor.last_message_id,
+        )
         # Ограниченная очередь тормозит чтение, если сохранение не успевает за Telegram.
         queue: asyncio.Queue[Post | None] = asyncio.Queue(maxsize=5)
 

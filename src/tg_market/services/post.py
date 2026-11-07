@@ -59,8 +59,10 @@ class PostService:
             # Собираем из принятых версий: старый снимок не должен вернуть удалённое фото.
             return await self._refresh(session, row)
 
-    async def capture(self, item: Message) -> tuple[IngestResult, UUID | None]:
-        """Применить событие и обновить уже известную публикацию одной транзакцией."""
+    async def capture(
+        self, item: Message, *, create_post: bool = False,
+    ) -> tuple[IngestResult, UUID | None]:
+        """Применить событие и обновить либо создать публикацию одной транзакцией."""
         async with self.database.transaction() as session:
             await ChannelRepository(session).get(item.channel_id, for_update=True)
             result = await self.messages.ingest_in_session(session, item)
@@ -68,16 +70,22 @@ class PostService:
             posts = PostRepository(session)
             row = await posts.get_for_message(item.channel_id, item.message_id, for_update=True)
             if row is None:
-                # Новый участник сохранённого альбома ещё не имеет связи. Если самого поста
-                # пока нет, снимок останется сохранённым до сборки публикации.
+                # Используем принятую версию источника: поздняя правка не должна вернуть
+                # старый текст или создать пост из уже удалённого сообщения.
                 source = await MessageRepository(session).get(item.channel_id, item.message_id)
                 grouped_id = source.grouped_id
-                if grouped_id is None:
-                    return result, None
-                row = await posts.get(item.channel_id, item.message_id, grouped_id)
+                if grouped_id is not None:
+                    row = await posts.get(item.channel_id, item.message_id, grouped_id)
                 if row is None:
-                    return result, None
-                await posts.link_messages(row, [item.message_id])
+                    if not create_post or source.deleted:
+                        return result, None
+                    row = await posts.get_or_create(PostData(**post_fields([source])))
+                message_ids = {item.message_id}
+                if grouped_id is not None:
+                    message_ids.update(await MessageRepository(session).unlinked_for_group(
+                        item.channel_id, grouped_id,
+                    ))
+                await posts.link_messages(row, message_ids)
             await self._refresh(session, row)
             return result, row.id
 
