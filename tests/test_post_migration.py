@@ -42,7 +42,8 @@ async def test_post_membership_migration_preserves_sources_and_recovers_deleted_
         return {
             "channel_id": channel_id, "grouped_id": group, "message_ids": message_ids,
             "last_message_id": message_ids[-1], "message_len": len(message_ids),
-            "text": "Сохранённый текст", "photos": [], "deleted": deleted,
+            "text": "\n\n".join(f"Сообщение {message_id}" for message_id in message_ids),
+            "photos": [], "deleted": deleted,
             "source_url": f"https://t.me/c/{channel_id}/{message_ids[0]}", "last_update": now,
         }
 
@@ -109,7 +110,7 @@ async def test_post_membership_migration_preserves_sources_and_recovers_deleted_
         assert album.id == original_ids[123, grouped_id]
         assert album.message_ids == (5, 9)
         assert album.last_message_id == 9
-        assert album.text == "Сохранённый текст"
+        assert album.text == "Сообщение 5\n\nСообщение 9"
         assert album.grouped_id == grouped_id
         assert await service.get_for_message(123, 5) == album
         assert await service.get_for_message(123, 9) == album

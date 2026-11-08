@@ -1,5 +1,7 @@
+from datetime import timedelta
+
 import pytest
-from telethon import types
+from telethon import types, utils
 
 from tg_market.schemas import Message
 from tg_market.telegram.records import deletion, snapshot
@@ -161,3 +163,22 @@ def test_missing_rich_photo_resource_cannot_silently_save_incomplete_content(
 def test_message_rejects_duplicate_photo_ids():
     with pytest.raises(ValueError, match="ID фотографий"):
         Message(channel_id=-1001234567890, message_id=1, photos=[{"id": 10}, {"id": 10}])
+
+
+def test_reply_keeps_exact_peer_and_original_date_without_including_quoted_price(
+    channel, make_message,
+):
+    edited_at = channel.date + timedelta(days=1)
+    message = make_message(3, "Теперь 60 €", edit_date=edited_at, reply_to=types.MessageReplyHeader(
+        reply_to_msg_id=2, reply_to_top_id=1, quote_text="Куртка 80 €",
+    ))
+    result = snapshot(message, channel)
+    assert result.reply_to_message_id == 2
+    assert result.reply_to_channel_id == utils.get_peer_id(channel)
+    assert result.text == "Теперь 60 €"
+    assert result.published_at == channel.date and result.source_at == edited_at
+    assert result.model_dump(mode="json")["reply_to_channel_id"] == str(utils.get_peer_id(channel))
+    message.reply_to.reply_to_peer_id = types.PeerChannel(channel.id + 1)
+    assert snapshot(message, channel).reply_to_channel_id == utils.get_peer_id(
+        types.PeerChannel(channel.id + 1),
+    )

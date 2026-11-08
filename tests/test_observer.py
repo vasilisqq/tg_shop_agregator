@@ -69,6 +69,18 @@ class FakeTelegram:
 @pytest.fixture
 def make_observer(channel_service, post_service):
     def factory(client, *, photo_storage=None):
+        # Эти проверки изолируют синхронизацию на произвольном содержимом.
+        # Входной фильтр по умолчанию проверяется ниже через make_filtered_observer.
+        return Observer(
+            client, channel_service=channel_service, post_service=post_service,
+            photo_storage=photo_storage, post_filter=None,
+        )
+    return factory
+
+
+@pytest.fixture
+def make_filtered_observer(channel_service, post_service):
+    def factory(client, *, photo_storage=None):
         return Observer(
             client, channel_service=channel_service, post_service=post_service,
             photo_storage=photo_storage,
@@ -1241,3 +1253,276 @@ async def test_out_of_order_history_does_not_advance_checkpoint(
     with pytest.raises(RuntimeError, match="порядка ID"):
         await make_observer(client).synchronize_history(channel)
     assert await channel_service.watermark(utils.get_peer_id(channel)) is None
+
+
+async def test_history_admits_only_photo_listings_before_upload_and_advances_past_skipped_posts(
+    make_filtered_observer, post_service, message_service, channel_service, photo_storage,
+    channel, make_message, make_photo_message,
+):
+    preview = make_photo_message(11)
+    preview.media = types.MessageMediaWebPage(webpage=types.WebPage(
+        id=1, url="https://example.com", display_url="example.com", hash=0, photo=preview.photo,
+    ))
+    client = FakeTelegram(channel, [
+        make_message(1),
+        make_photo_message(2, text="Куртка без цены"),
+        make_photo_message(3, text="80 €, писать @seller"),
+        make_photo_message(4, text="Реклама магазина: куртки по 2500 ₽"),
+        make_photo_message(5, text="Куртка", grouped_id=123),
+        make_photo_message(7, text="Размер L, 2500 ₽", grouped_id=123),
+        make_photo_message(8, text="Новое поступление!", grouped_id=456),
+        make_photo_message(9, text="", grouped_id=456),
+        make_photo_message(10, text="Ноутбук 40 000 ₽"),
+        preview,
+        make_message(12, "Завтра магазин закрыт"),
+    ])
+    observer = make_filtered_observer(client, photo_storage=photo_storage)
+    result = await observer.synchronize_history(channel)
+    assert (result.posts_count, result.messages_count, result.last_message_id) == (2, 3, 12)
+    assert await message_service.active_ids(result.channel_id) == [3, 5, 7]
+    assert {key for key in photo_storage.objects} == {
+        f"{result.channel_id}/{message_id}/{100 + message_id}.jpg" for message_id in (3, 5, 7)
+    }
+    posts = await post_service.list_posts()
+    await observer.synchronize_history(channel)
+    await make_filtered_observer(client, photo_storage=photo_storage).synchronize_registered()
+    assert await post_service.list_posts() == posts
+    assert await channel_service.watermark(result.channel_id) == 12
+    assert photo_storage.upload_photo.await_count == 3
+
+
+@pytest.mark.parametrize("caption_id", [3, 5, 7])
+async def test_live_album_reads_all_members_even_when_event_has_no_caption(
+    make_filtered_observer, post_service, photo_storage, channel, make_photo_message, caption_id,
+):
+    messages = [make_photo_message(
+        message_id, text="Куртка 2500 ₽" if message_id == caption_id else "", grouped_id=123,
+    ) for message_id in (3, 5, 7)]
+    client = FakeTelegram(channel, messages)
+    observer = make_filtered_observer(client, photo_storage=photo_storage)
+    await observer.on_update(types.UpdateNewChannelMessage(messages[1], pts=10, pts_count=1))
+    [post] = await post_service.list_posts()
+    assert post.message_ids == (3, 5, 7)
+    assert post.text == "Куртка 2500 ₽"
+    assert len(post.photos) == 3 and all(photo.url for photo in post.photos)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_late_caption_recovers_previously_skipped_album_members(
+    make_filtered_observer, post_service, message_service, channel_service, photo_storage,
+    channel, make_photo_message, restart,
+):
+    first = make_photo_message(2, text="", grouped_id=123)
+    client = FakeTelegram(channel, [first])
+    observer = make_filtered_observer(client, photo_storage=photo_storage)
+    if restart:
+        result = await observer.synchronize_history(channel)
+        assert result.last_message_id == 2 and result.posts_count == 0
+    else:
+        await observer.on_update(types.UpdateNewChannelMessage(first, pts=1, pts_count=1))
+    assert await post_service.list_posts(include_deleted=True) == []
+    assert await message_service.list_messages(include_deleted=True) == []
+    photo_storage.upload_photo.assert_not_awaited()
+
+    last = make_photo_message(5, text="Куртка, цена 2500", grouped_id=123)
+    client.messages[5] = last
+    if restart:
+        await make_filtered_observer(client, photo_storage=photo_storage).synchronize_registered()
+        assert await channel_service.watermark(utils.get_peer_id(channel)) == 5
+    else:
+        await observer.on_update(types.UpdateNewChannelMessage(last, pts=2, pts_count=1))
+    [post] = await post_service.list_posts()
+    assert post.message_ids == (2, 5) and len(post.photos) == 2
+    assert all(photo.url for photo in post.photos)
+
+
+async def test_live_price_edit_admits_skipped_post_and_known_sold_edit_keeps_identity(
+    make_filtered_observer, post_service, message_service, photo_storage,
+    channel, make_photo_message,
+):
+    original = make_photo_message(text="Куртка, цену уточняйте")
+    client = FakeTelegram(channel, [original])
+    observer = make_filtered_observer(client, photo_storage=photo_storage)
+    await observer.on_update(types.UpdateNewChannelMessage(original, pts=1, pts_count=1))
+    assert await message_service.list_messages(include_deleted=True) == []
+    photo_storage.upload_photo.assert_not_awaited()
+    edited = make_photo_message(text="Куртка 2500 ₽", edit_date=channel.date + timedelta(hours=1))
+    client.messages[1] = edited
+    await observer.on_update(types.UpdateEditChannelMessage(edited, pts=2, pts_count=1))
+    [post] = await post_service.list_posts()
+    sold = make_photo_message(text="Продано", edit_date=channel.date + timedelta(hours=2))
+    client.messages[1] = sold
+    await observer.on_update(types.UpdateEditChannelMessage(sold, pts=3, pts_count=1))
+    [updated] = await post_service.list_posts()
+    assert updated.id == post.id and updated.text == "Продано"
+    await observer.on_update(types.UpdateDeleteChannelMessages(
+        channel_id=channel.id, messages=[1], pts=4, pts_count=1,
+    ))
+    assert await post_service.list_posts() == []
+    [deleted] = await post_service.list_posts(include_deleted=True)
+    assert deleted.id == post.id and deleted.deleted
+
+
+async def test_stale_live_listing_cannot_admit_current_advertisement(
+    make_filtered_observer, post_service, message_service, photo_storage,
+    channel, make_photo_message,
+):
+    old = make_photo_message()
+    current = make_photo_message(
+        text="Подписывайтесь на наш канал! Куртки 2500 ₽",
+        edit_date=channel.date + timedelta(hours=1),
+    )
+    client = FakeTelegram(channel, [current])
+    observer = make_filtered_observer(client, photo_storage=photo_storage)
+    await observer.on_update(types.UpdateEditChannelMessage(current, pts=2, pts_count=1))
+    await observer.on_update(types.UpdateNewChannelMessage(old, pts=1, pts_count=1))
+    assert await post_service.list_posts(include_deleted=True) == []
+    assert await message_service.list_messages(include_deleted=True) == []
+    photo_storage.upload_photo.assert_not_awaited()
+
+
+async def test_history_keeps_pricing_sources_without_creating_products_or_uploading_their_media(
+    make_filtered_observer, post_service, message_service, photo_storage,
+    channel, make_message, make_photo_message,
+):
+    client = FakeTelegram(channel, [
+        make_photo_message(1, text="Куртка 100 €"),
+        make_message(2, "Теперь 80", date=channel.date + timedelta(hours=1),
+                     reply_to=types.MessageReplyHeader(reply_to_msg_id=1)),
+        make_photo_message(3, text="На всё скидка 10%", date=channel.date + timedelta(hours=2)),
+        make_message(4, "Доставка по пятницам"),
+    ])
+    observer = make_filtered_observer(client, photo_storage=photo_storage)
+    result = await observer.synchronize_history(channel)
+    assert (result.posts_count, result.messages_count, result.last_message_id) == (1, 1, 4)
+    assert await message_service.active_ids(result.channel_id) == [1, 2, 3]
+    [post] = await post_service.list_posts()
+    assert post.pricing.effective_price.amount_minor == "7200"
+    assert post.text == "Куртка 100 €" and post.message_ids == (1,)
+    client.download_media.assert_awaited_once()
+    assert set(photo_storage.objects) == {f"{result.channel_id}/1/101.jpg"}
+    await make_filtered_observer(client, photo_storage=photo_storage).synchronize_registered()
+    assert await post_service.list_posts() == [post]
+    assert len(await post_service.list_pricing_events(result.channel_id)) == 2
+
+
+@pytest.mark.parametrize("mode", ["live", "latest", "limited_history"])
+async def test_price_reply_fetches_original_album_outside_history_window(
+    make_filtered_observer, post_service, channel, make_photo_message, make_message, mode,
+):
+    reply = make_message(100, "Теперь 60 €", date=channel.date + timedelta(hours=1),
+                         reply_to=types.MessageReplyHeader(reply_to_msg_id=2))
+    client = FakeTelegram(channel, [
+        make_photo_message(1, text="Куртка 80 €", grouped_id=123),
+        make_photo_message(2, text="", grouped_id=123), reply,
+    ])
+    observer = make_filtered_observer(client)
+    if mode == "live":
+        await observer.on_update(types.UpdateNewChannelMessage(reply, pts=10, pts_count=1))
+    elif mode == "latest":
+        assert await observer.synchronize_latest(channel) is None
+    else:
+        await observer.synchronize(channel, initial_limit=1)
+    [post] = await post_service.list_posts()
+    assert post.message_ids == (1, 2)
+    assert post.pricing.base_price.amount_minor == "8000"
+    assert post.pricing.effective_price.amount_minor == "6000"
+    assert post.pricing.price_source.message_id == 100
+
+
+async def test_live_price_album_is_one_event_and_known_sources_are_reconciled_after_restart(
+    make_filtered_observer, post_service, photo_storage, channel, make_photo_message, make_message,
+):
+    replies = [
+        make_photo_message(2, text="Теперь", grouped_id=456,
+                           date=channel.date + timedelta(hours=1),
+                           reply_to=types.MessageReplyHeader(reply_to_msg_id=1)),
+        make_photo_message(3, text="60 €", grouped_id=456,
+                           date=channel.date + timedelta(hours=1)),
+    ]
+    client = FakeTelegram(channel, [make_photo_message(1, text="Куртка 80 €"), *replies])
+    observer = make_filtered_observer(client, photo_storage=photo_storage)
+    await observer.on_update(types.UpdateNewChannelMessage(replies[1], pts=10, pts_count=1))
+    [post] = await post_service.list_posts()
+    assert post.pricing.effective_price.amount_minor == "6000"
+    assert len(await post_service.list_pricing_events(post.channel_id)) == 1
+    client.download_media.assert_awaited_once()
+    # Удаления ответа во время простоя обнаруживаются сверкой сохранённых source IDs.
+    del client.messages[2]
+    del client.messages[3]
+    await make_filtered_observer(client).synchronize_history(channel, resume=True)
+    [post] = await post_service.list_posts()
+    assert post.pricing.effective_price.amount_minor == "8000"
+    [event] = await post_service.list_pricing_events(post.channel_id)
+    assert not event.active
+
+
+async def test_live_discount_edit_and_delete_revoke_effect_without_creating_a_listing(
+    make_filtered_observer, post_service, channel, make_photo_message, make_message,
+):
+    promotion = make_message(2, "На всё скидка 20%", date=channel.date + timedelta(hours=1))
+    client = FakeTelegram(channel, [make_photo_message(1, text="Куртка 100 €"), promotion])
+    observer = make_filtered_observer(client)
+    await observer.synchronize_history(channel)
+    [post] = await post_service.list_posts()
+    assert post.pricing.effective_price.amount_minor == "8000"
+    updated = make_message(2, "На всё скидка 30%", date=promotion.date,
+                           edit_date=channel.date + timedelta(hours=2))
+    client.messages[2] = updated
+    await observer.on_update(types.UpdateEditChannelMessage(updated, pts=10, pts_count=1))
+    [post] = await post_service.list_posts()
+    assert post.pricing.effective_price.amount_minor == "7000"
+    del client.messages[2]
+    await observer.on_update(types.UpdateDeleteChannelMessages(
+        channel_id=channel.id, messages=[2], pts=11, pts_count=1,
+    ))
+    # Старое событие проверяется по текущему Telegram и не восстанавливает акцию.
+    await observer.on_update(types.UpdateNewChannelMessage(promotion, pts=1, pts_count=1))
+    [post] = await post_service.list_posts()
+    assert post.pricing.effective_price.amount_minor == "10000"
+    assert post.pricing.discount is None
+
+
+@pytest.mark.parametrize("mode", ["history", "live"])
+async def test_numbered_album_cards_survive_restart_and_missed_shared_caption_edit(
+    make_filtered_observer, post_service, photo_storage, channel, make_photo_message, mode,
+):
+    text = "1) Куртка L, 100 €\n2) Брюки M, 60 €"
+    messages = [make_photo_message(
+        message_id, text=text if message_id == 2 else "", grouped_id=123,
+    ) for message_id in (1, 2, 3, 4)]
+    client = FakeTelegram(channel, messages)
+    observer = make_filtered_observer(client, photo_storage=photo_storage)
+    if mode == "history":
+        result = await observer.synchronize_history(channel)
+        assert (result.posts_count, result.messages_count) == (2, 4)
+    else:
+        await observer.on_update(types.UpdateNewChannelMessage(messages[2], pts=10, pts_count=1))
+    before = {card.item_number: card for card in await post_service.list_posts()}
+    assert len(before) == 2 and all(len(card.photos) == 2 for card in before.values())
+    assert all(photo.url for card in before.values() for photo in card.photos)
+    client.download_media.assert_has_awaits([
+        call(message.photo, file=bytes, thumb="x") for message in messages
+    ])
+
+    del client.messages[1]
+    client.messages[2] = make_photo_message(
+        2, text="1) Брюки M, 50 €", grouped_id=123,
+        edit_date=channel.date + timedelta(hours=1),
+    )
+    restarted = make_filtered_observer(client, photo_storage=photo_storage)
+    await restarted.synchronize_registered()
+    [survivor] = await post_service.list_posts()
+    assert survivor.id == before[2].id and survivor.item_number == 1
+    assert survivor.photos == before[2].photos
+    assert survivor.pricing.effective_price.amount_minor == "5000"
+    removed = await post_service.get_by_id(before[1].id)
+    assert removed.deleted and removed.data.processing.status == "skipped"
+    source = await post_service.get_by_id(survivor.parent_id)
+    assert source.source_url == survivor.source_url == removed.source_url
+    assert source.source_url.endswith("/2")
+    assert {card.id for card in source.items} == {card.id for card in before.values()}
+    result = await restarted.synchronize_history(channel)
+    assert (result.posts_count, result.messages_count) == (1, 3)
+    assert await post_service.list_posts() == [survivor]
+    assert photo_storage.upload_photo.await_count == 4

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from telethon import errors, events, types, utils
 
+from tg_market.parsing.admission import post_rejection_reason
 from tg_market.schemas import HistorySyncResult, Message, PostData
 from tg_market.services import ChannelService, PostService
 from tg_market.services.post import PostChangedDuringRead
@@ -42,11 +43,13 @@ class Observer:
         self, client, *,
         channel_service: ChannelService, post_service: PostService,
         photo_storage: S3Storage | None = None,
+        post_filter: Callable[[PostData], str | None] | None = post_rejection_reason,
     ):
         self.client = client
         self.channel_service = channel_service
         self.post_service = post_service
         self.photo_storage = photo_storage
+        self.post_filter = post_filter
         self.failure = None
         self._history_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._update_tasks: set[asyncio.Task] = set()
@@ -152,11 +155,21 @@ class Observer:
                 "live_edit" if isinstance(update, types.UpdateEditChannelMessage) else "live_new"
             )
             item = snapshot(message, channel, origin=origin, pts=update.pts)
+            await self._capture_message(message, item)
+
+    async def _capture_message(self, message: types.Message, item: Message) -> None:
+        if self.post_filter is not None and not await self.post_service.has_post(
+            item.channel_id, item.message_id, item.grouped_id,
+        ):
+            # Отклонённые источники не сохраняются, поэтому перед первым приёмом
+            # перечитываем Telegram: запоздалое событие не вернёт старую цену/рекламу.
+            await self._store_publication(item.channel_id, Post.from_snapshots([item]))
+        else:
             result = await self.capture(
                 await self._upload_photos(message, item), create_post=True,
             )
             if result.needs_reconcile:
-                await self.reconcile_ids(channel_id, [message.id])
+                await self.reconcile_ids(item.channel_id, [message.id])
 
     async def synchronize_latest(self, channel) -> PostData | None:
         """Прочитать и сохранить последнюю публикацию, вернув принятые данные."""
@@ -210,6 +223,7 @@ class Observer:
 
     async def _read_ids(
         self, channel, ids: Sequence[int], *, post: Post | None = None,
+        upload_photos: bool = True,
     ) -> list[Message]:
         """Проверить весь ответ Telegram до применения снимков и удалений."""
         channel_id = utils.get_peer_id(channel)
@@ -246,24 +260,113 @@ class Observer:
                     message, metadata, origin=post.snapshots[0].origin if post else "reconcile",
                     read_started_at=started,
                 ))
+                if (
+                    self.post_filter is not None and message.rich_message is None
+                    and isinstance(message.media, types.MessageMediaWebPage)
+                ):
+                    # Картинка превью ссылки не является приложенной фотографией лота.
+                    items[-1] = items[-1].model_copy(update={"photos": ()})
             else:
                 raise RuntimeError("Telegram вернул неподдержанный тип сообщения при сверке")
+        if not upload_photos:
+            return items
+        # Ценовые события сохраняют текст/метаданные, не требуют фотографии товара.
+        if post is not None and await self.post_service.is_pricing_publication(items):
+            return items
+        # Фильтр смотрит на все подписи альбома до скачивания и загрузки фотографий.
+        if post is not None and self.post_filter is not None:
+            active = [item for item in items if not item.deleted]
+            reason = self.post_filter(Post.from_snapshots(active)) if active else "deleted"
+            if reason is not None and not await self.post_service.has_post(
+                post.channel_id, post.last_message_id, post.grouped_id,
+            ):
+                logger.info("SKIP %s/%s: %s", post.channel_id, post.message_ids, reason)
+                return items
         # Сначала проверяем полный ответ, затем загружаем медиа выбранных сообщений.
         for index, (message, item) in enumerate(zip(batch, items, strict=True)):
-            if not item.deleted:
+            if not item.deleted and not (
+                post is None and await self.post_service.is_pricing_publication([item])
+            ):
                 items[index] = await self._upload_photos(message, item)
         return items
 
-    async def _store_publication(self, channel, post: Post) -> PostData | None:
+    async def _store_publication(
+        self, channel, post: Post, *, reply_ancestors: tuple[int, ...] = (),
+    ) -> PostData | None:
         """Сверить выбранные ID перед записью, повторяя чтение при конкурентной правке."""
+        if (
+            self.post_filter is not None and post.grouped_id is not None
+            and not await self.post_service.has_post(
+                post.channel_id, post.last_message_id, post.grouped_id,
+            )
+        ):
+            post = await self._complete_album(channel, post)
         for _attempt in range(3):
             try:
                 # Пока альбом собирался или ждал в очереди, ранние части могли изменить/удалить.
                 observations = await self._read_ids(channel, post.message_ids, post=post)
-                return await self.post_service.save(post, observations=observations)
+                saved = await self.post_service.save(
+                    post, observations=observations, post_filter=self.post_filter,
+                )
+                await self._ensure_price_target(channel, post, reply_ancestors)
+                return saved
             except PostChangedDuringRead:
                 logger.info("Повторная сверка публикации %s/%s", post.channel_id, post.message_ids)
         raise RuntimeError("Публикация менялась во время сверки; повтори синхронизацию")
+
+    async def _ensure_price_target(
+        self, channel, post: Post, ancestors: tuple[int, ...] = (),
+    ) -> None:
+        target = await self.post_service.unresolved_price_target(
+            post.channel_id, post.message_ids[0], post.grouped_id,
+        )
+        if target is None or target in (*ancestors, *post.message_ids) or len(ancestors) >= 10:
+            return
+        # Ответ может ссылаться на оригинал за пределами начального окна истории.
+        items = await self._read_ids(channel, [target], upload_photos=False)
+        if items[0].deleted:
+            await self.capture(items[0])
+            return
+        await self._store_publication(
+            channel, Post.from_snapshots(items), reply_ancestors=(*ancestors, post.message_ids[0]),
+        )
+
+    async def _complete_album(self, channel, post: Post) -> Post:
+        """Дочитать соседей live-части или альбома, пересекающего контрольную точку."""
+        metadata = await self.channel_service.get(post.channel_id)
+        if metadata is None:
+            raise ValueError(f"Канал {post.channel_id} ещё не зарегистрирован")
+        items = {item.message_id: item for item in post.snapshots}
+        for reverse, boundary in ((False, min(items)), (True, max(items))):
+            while True:
+                started = utcnow()
+                try:
+                    async for message in self.client.iter_messages(
+                        channel, reverse=reverse,
+                        **{"min_id" if reverse else "max_id": boundary},
+                    ):
+                        if not isinstance(
+                            message, (types.Message, types.MessageService, types.MessageEmpty),
+                        ):
+                            raise RuntimeError("Telegram вернул неподдержанный тип сообщения")
+                        if (reverse and message.id <= boundary) or (
+                            not reverse and message.id >= boundary
+                        ):
+                            raise RuntimeError("Telegram вернул альбом с нарушением порядка ID")
+                        boundary = message.id
+                        if not isinstance(message, types.Message):
+                            continue
+                        if message.grouped_id != post.grouped_id:
+                            break
+                        items[message.id] = snapshot(
+                            message, metadata, origin=post.snapshots[0].origin,
+                            read_started_at=started,
+                        )
+                    break
+                except errors.FloodWaitError as exc:
+                    logger.warning("Telegram просит подождать %s с", exc.seconds)
+                    await asyncio.sleep(exc.seconds)
+        return Post.from_snapshots(list(items.values()))
 
     async def history(self, channel, *, limit: int | None, min_id: int = 0,
                       max_id: int = 0) -> None:
@@ -289,7 +392,10 @@ class Observer:
             for message in batch:
                 if isinstance(message, types.Message):
                     item = snapshot(message, channel, origin="history", read_started_at=started)
-                    await self.capture(await self._upload_photos(message, item))
+                    if self.post_filter is None:
+                        await self.capture(await self._upload_photos(message, item))
+                    else:
+                        await self._capture_message(message, item)
             offset_id = min(message.id for message in batch)
             if remaining is not None:
                 remaining -= len(batch)

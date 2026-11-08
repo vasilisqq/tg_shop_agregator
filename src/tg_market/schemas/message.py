@@ -32,6 +32,11 @@ class Message(BaseModel):
     channel_id: TelegramID
     message_id: PositiveInt
     grouped_id: TelegramID | None = None
+    published_at: UTCDateTime | None = None
+    reply_to_channel_id: TelegramID | None = None
+    reply_to_message_id: PositiveInt | None = None
+    # Только собственные публикации издателя канала могут менять цены.
+    pricing_allowed: bool = True
     # У удаления, полученного до самого сообщения, дата Telegram неизвестна.
     source_at: UTCDateTime | None = None
     observed_at: UTCDateTime = Field(default_factory=lambda: datetime.now(UTC))

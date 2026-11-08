@@ -107,7 +107,10 @@ async def test_compaction_preserves_uuid_photos_ordering_and_unknown_deletions(
             assert payload["media"]["id"] == str(photo_id)
         await engine.dispose()
         await asyncio.to_thread(command.upgrade, alembic_config, "head")
-        assert await service.get_for_message(channel_id, 5) == saved
+        restored = await service.get_for_message(channel_id, 5)
+        # После отката ниже версии LLM очередь создаётся заново с текущим временем.
+        exclude = {"data": {"processing": {"available_at"}}}
+        assert restored.model_dump(exclude=exclude) == saved.model_dump(exclude=exclude)
     finally:
         await database.close()
         await engine.dispose()

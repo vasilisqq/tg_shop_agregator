@@ -24,10 +24,19 @@ def snapshot(
     if channel_id != expected_id:
         raise ValueError("Peer сообщения не совпадает с выбранным каналом")
     text, photos = message_content(message)
+    reply = message.reply_to
+    reply_id = reply.reply_to_msg_id if isinstance(reply, types.MessageReplyHeader) else None
+    reply_peer = reply.reply_to_peer_id if reply_id else None
 
     return Message(
         channel_id=channel_id,
         message_id=message.id,
+        published_at=message.date,
+        reply_to_message_id=reply_id,
+        reply_to_channel_id=utils.get_peer_id(reply_peer) if reply_peer else (
+            channel_id if reply_id else None
+        ),
+        pricing_allowed=bool(message.post) and message.fwd_from is None,
         source_at=message.edit_date or message.date,
         observed_at=utcnow(),
         photos=[{

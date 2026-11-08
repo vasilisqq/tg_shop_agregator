@@ -10,6 +10,8 @@ from pydantic import (
     model_validator,
 )
 
+from tg_market.schemas.pricing import PostPricing
+from tg_market.schemas.product import PostContent
 from tg_market.schemas.types import TelegramID, UTCDateTime
 
 
@@ -70,9 +72,20 @@ class PostRead(PostData):
     message_ids: tuple[PositiveInt, ...] = Field(min_length=0)
     message_len: NonNegativeInt
     deleted: bool
+    data: PostContent
+    pricing: PostPricing = Field(default_factory=PostPricing)
+    parent_id: UUID | None = None
+    item_number: PositiveInt | None = None
+    is_container: bool = False
+    split_issues: tuple[str, ...] = ()
+    items: tuple["PostRead", ...] = ()
 
     @model_validator(mode="after")
     def validate_deletion(self) -> Self:
         if self.deleted != (self.message_len == 0):
             raise ValueError("Удалённый пост не содержит активных сообщений")
+        if (self.parent_id is None) != (self.item_number is None):
+            raise ValueError("Карточка нумерованного товара требует родителя и номер")
+        if self.parent_id is not None and self.is_container:
+            raise ValueError("Товар не может содержать вложенные публикации")
         return self

@@ -11,6 +11,8 @@ from telethon import errors
 from tg_market.command_worker import CommandWorker
 from tg_market.config import settings
 from tg_market.db.database import db
+from tg_market.extraction_worker import ExtractionWorker
+from tg_market.parsing.llm import open_extractor
 from tg_market.storage import open_storage
 from tg_market.telegram.client import open_client
 
@@ -18,9 +20,30 @@ from tg_market.telegram.client import open_client
 async def run() -> None:
     """Открыть смотритель с начальной сверкой, live-обновлениями и командами RabbitMQ."""
     try:
-        async with open_storage(settings) as storage, open_client(settings) as client:
+        async with (
+            open_storage(settings) as storage,
+            open_extractor(settings) as extractor,
+            open_client(settings) as client,
+        ):
             worker = CommandWorker(client, photo_storage=storage)
-            await worker.run()
+            if extractor is None:
+                await worker.run()
+            else:
+                tasks = [
+                    asyncio.create_task(worker.run(), name="observer"),
+                    asyncio.create_task(
+                        ExtractionWorker(db, extractor, settings).run(), name="product-extraction",
+                    ),
+                ]
+                try:
+                    done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        task.result()
+                    raise RuntimeError("Фоновый обработчик неожиданно завершился")
+                finally:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
     finally:
         await db.close()
 

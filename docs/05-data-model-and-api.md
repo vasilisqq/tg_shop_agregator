@@ -1,5 +1,13 @@
 # 05. Модель данных и API
 
+Текущие результаты текстового разбора хранятся одним JSONB в `telegram_posts.data`
+и доступны через `PostRead.data`; состояние обработки находится в `data.processing`.
+Формат и обновление описаны в [инструкции LLM](product-text-extraction.md#фоновая-обработка-и-хранение).
+
+Нумерованные товары из одного поста получают отдельные `telegram_posts.id` и
+`parent_id` общего источника. Состав и правила чтения `PostRead.items`, `item_number`
+и `split_issues` описаны в [обработке нескольких товаров](numbered-posts.md).
+
 ## 1. Общие правила
 
 - PostgreSQL; время — UTC, `timestamptz`; схема описана SQLAlchemy, изменения — Alembic.

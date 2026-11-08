@@ -6,13 +6,17 @@ from uuid import uuid4
 
 import pytest
 from faststream.rabbit import TestRabbitBroker
+from pydantic import SecretStr
 from telethon import types, utils
 
 from tg_market import app, command_worker
 from tg_market.config import Settings
 from tg_market.messaging import CommandMessage, create_broker, request_command
+from tg_market.parsing.llm import ExtractionResponse
 from tg_market.repositories import PostRepository
+from tg_market.schemas.product import ProductExtraction
 from tg_market.services import ChannelService
+from tg_market.services.extraction import ExtractionService
 from tg_market.telegram.post import Post
 
 
@@ -21,9 +25,12 @@ class FakeTelegram:
         self.connection_lost = asyncio.get_running_loop().create_future()
         self.opened = 0
         self.closed = 0
+        self.messages = {}
+        self.versions = {}
         self.iter_dialogs = Mock(side_effect=AssertionError("Обход архива отключён"))
         self.get_entity = AsyncMock(side_effect=AssertionError("Реестр каналов пуст"))
-        self.get_messages = AsyncMock(side_effect=AssertionError("Реестр каналов пуст"))
+        self.get_messages = AsyncMock(side_effect=self._get_messages)
+        self.download_media = AsyncMock(return_value=b"jpeg")
         self.handlers = []
         self.receive_updates = False
         self.live_ready = asyncio.Event()
@@ -44,9 +51,24 @@ class FakeTelegram:
 
     async def emit(self, update):
         assert self.receive_updates
+        if isinstance(update, (types.UpdateNewChannelMessage, types.UpdateEditChannelMessage)):
+            key = (utils.get_peer_id(update.message.peer_id), update.message.id)
+            if update.pts > self.versions.get(key, -1):
+                self.messages[key] = update.message
+                self.versions[key] = update.pts
+        elif isinstance(update, types.UpdateDeleteChannelMessages):
+            channel_id = utils.get_peer_id(types.PeerChannel(update.channel_id))
+            for message_id in update.messages:
+                key = (channel_id, message_id)
+                self.messages.pop(key, None)
+                self.versions[key] = update.pts
         for callback, builder in list(self.handlers):
             if builder.filter(update):
                 await callback(update)
+
+    async def _get_messages(self, channel, *, ids):
+        channel_id = utils.get_peer_id(channel)
+        return [self.messages.get((channel_id, message_id)) for message_id in ids]
 
     def is_connected(self):
         return self.opened > self.closed and not self.connection_lost.done()
@@ -57,11 +79,12 @@ class FakeTelegram:
 
 
 @pytest.fixture
-async def environment(monkeypatch, database):
+async def environment(monkeypatch, database, photo_storage):
     client = FakeTelegram()
     monkeypatch.setattr(database, "close", AsyncMock(wraps=database.close))
     settings = Settings(_env_file=None)
-    storage = SimpleNamespace(opened=0, closed=0)
+    storage = photo_storage
+    storage.opened = storage.closed = 0
     workers = []
 
     @asynccontextmanager
@@ -143,7 +166,8 @@ async def test_application_keeps_session_and_answers_with_empty_channel_registry
 
 
 async def test_application_syncs_saved_channels_in_background_on_startup(
-    environment, channel_service, post_service, channel, make_message, monkeypatch,
+    environment, channel_service, post_service, channel, make_message, make_photo_message,
+    monkeypatch,
 ):
     env = environment
     channel_id = utils.get_peer_id(channel)
@@ -153,8 +177,8 @@ async def test_application_syncs_saved_channels_in_background_on_startup(
     await channel_service.mark_synced(channel_id, 2)
     messages = {
         1: make_message(1, "Изменено за время простоя"),
-        3: make_message(3, "Новый альбом", grouped_id=123),
-        4: make_message(4, "", grouped_id=123),
+        3: make_photo_message(3, text="Куртка 2500 ₽", grouped_id=123),
+        4: make_photo_message(4, text="", grouped_id=123),
     }
     started, release, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -163,9 +187,9 @@ async def test_application_syncs_saved_channels_in_background_on_startup(
         await release.wait()
         return channel
 
-    async def iter_messages(_channel, *, min_id=0, **_kwargs):
-        for message_id, message in sorted(messages.items()):
-            if message_id > min_id:
+    async def iter_messages(_channel, *, min_id=0, max_id=0, reverse=False):
+        for message_id, message in sorted(messages.items(), reverse=not reverse):
+            if message_id > min_id and (not max_id or message_id < max_id):
                 yield message
 
     mark_synced = ChannelService.mark_synced
@@ -255,11 +279,11 @@ async def test_running_application_handles_new_posts_edits_deletions_and_late_al
     env.workers[0].observer.photo_storage = photo_storage
     env.client.download_media = AsyncMock(return_value=b"jpeg")
     channel_id = utils.get_peer_id(channel)
-    message = make_rich_message(1, text="Новый пост", photo_ids=(10, 20))
+    message = make_rich_message(1, text="Куртка 2500 ₽", photo_ids=(10, 20))
     for _ in range(2):
         await env.client.emit(types.UpdateNewChannelMessage(message, pts=1, pts_count=1))
     [original] = await post_service.list_posts()
-    assert original.text == "Новый пост" and all(photo.url for photo in original.photos)
+    assert original.text == "Куртка 2500 ₽" and all(photo.url for photo in original.photos)
 
     edited = make_rich_message(1, text="Новая цена", photo_ids=(20, 30))
     await env.client.emit(types.UpdateEditChannelMessage(edited, pts=2, pts_count=1))
@@ -271,7 +295,10 @@ async def test_running_application_handles_new_posts_edits_deletions_and_late_al
     # Части альбома приходят отдельными updates и могут иметь другой порядок доставки.
     for message_id in (5, 3, 4):
         await env.client.emit(types.UpdateNewChannelMessage(
-            make_photo_message(message_id, text=f"Фото {message_id}", grouped_id=123),
+            make_photo_message(
+                message_id, text="Куртка 2500 ₽" if message_id == 5 else f"Фото {message_id}",
+                grouped_id=123,
+            ),
             pts=message_id + 10, pts_count=1,
         ))
         album = await post_service.get_for_message(channel_id, message_id)
@@ -279,7 +306,7 @@ async def test_running_application_handles_new_posts_edits_deletions_and_late_al
             album_id = album.id
         assert album.id == album_id
     assert album.message_ids == (3, 4, 5)
-    assert album.text == "Фото 3\n\nФото 4\n\nФото 5"
+    assert album.text == "Фото 3\n\nФото 4\n\nКуртка 2500 ₽"
     assert [photo.message_id for photo in album.photos] == [3, 4, 5]
 
     await env.client.emit(types.UpdateDeleteChannelMessages(
@@ -311,7 +338,7 @@ async def test_running_application_handles_new_posts_edits_deletions_and_late_al
 
 
 async def test_live_post_write_failure_rolls_back_and_stops_running_application(
-    running_observer, post_service, message_service, make_message, monkeypatch,
+    running_observer, post_service, message_service, make_photo_message, monkeypatch,
 ):
     env = running_observer
     link_messages = PostRepository.link_messages
@@ -322,7 +349,9 @@ async def test_live_post_write_failure_rolls_back_and_stops_running_application(
 
     monkeypatch.setattr(PostRepository, "link_messages", interrupted)
     async with asyncio.timeout(3):
-        await env.client.emit(types.UpdateNewChannelMessage(make_message(), pts=1, pts_count=1))
+        await env.client.emit(types.UpdateNewChannelMessage(
+            make_photo_message(), pts=1, pts_count=1,
+        ))
         with pytest.raises(RuntimeError, match="Не удалось сохранить новый пост"):
             await env.application_task
     assert await post_service.list_posts(include_deleted=True) == []
@@ -330,7 +359,7 @@ async def test_live_post_write_failure_rolls_back_and_stops_running_application(
 
 
 async def test_shutdown_drains_live_transaction_and_ignores_late_callback(
-    running_observer, post_service, message_service, make_message, monkeypatch,
+    running_observer, post_service, message_service, make_photo_message, monkeypatch,
 ):
     env = running_observer
     writing = asyncio.Event()
@@ -345,7 +374,7 @@ async def test_shutdown_drains_live_transaction_and_ignores_late_callback(
         await asyncio.Future()
 
     monkeypatch.setattr(messages, "ingest_in_session", blocked_write)
-    update = types.UpdateNewChannelMessage(make_message(), pts=1, pts_count=1)
+    update = types.UpdateNewChannelMessage(make_photo_message(), pts=1, pts_count=1)
     delivery = asyncio.create_task(env.client.emit(update))
     try:
         async with asyncio.timeout(3):
@@ -486,3 +515,95 @@ async def test_telegram_start_failure_closes_storage_and_database(environment, m
         await app.run()
     assert env.storage.opened == env.storage.closed == 1
     env.database.close.assert_awaited_once()
+
+
+async def test_application_extracts_live_posts_and_drains_http_before_closing_resources(
+    environment, channel_service, post_service, channel, make_message, make_photo_message,
+    monkeypatch,
+):
+    env = environment
+    for key, value in {
+        "llm_api_key": SecretStr("test-key"), "llm_poll_interval": 0.01,
+        "llm_debounce_seconds": 0, "llm_requests_per_minute": 1000,
+    }.items():
+        monkeypatch.setattr(app.settings, key, value)
+    synced, completed, entered, cancelled = (asyncio.Event() for _ in range(4))
+    http = SimpleNamespace(closed=False)
+    mark_synced = ChannelService.mark_synced
+    complete = ExtractionService.complete
+
+    async def notify_synced(service, *args):
+        await mark_synced(service, *args)
+        synced.set()
+
+    async def notify_completed(service, *args):
+        result = await complete(service, *args)
+        completed.set()
+        return result
+
+    async def empty_history(*_args, **_kwargs):
+        for message in ():
+            yield message
+
+    async def extract(text):
+        if text == "Куртка 2500 ₽":
+            return ExtractionResponse(
+                ProductExtraction(classification="product", title="Куртка"),
+                "openai/gpt-oss-20b", 500, 100,
+            )
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    @asynccontextmanager
+    async def open_extractor(_settings):
+        try:
+            yield SimpleNamespace(parser_key="a" * 64, extract=extract)
+        finally:
+            http.closed = True
+
+    monkeypatch.setattr(app, "open_extractor", open_extractor)
+    monkeypatch.setattr(ChannelService, "mark_synced", notify_synced)
+    monkeypatch.setattr(ExtractionService, "complete", notify_completed)
+    env.client.get_entity.side_effect = None
+    env.client.get_entity.return_value = channel
+    env.client.iter_messages = empty_history
+    task = asyncio.create_task(app.run())
+    try:
+        async with asyncio.timeout(5):
+            await synced.wait()
+            await env.client.emit(types.UpdateNewChannelMessage(
+                make_message(3, "Подписывайтесь на канал!"), pts=1, pts_count=1,
+            ))
+            assert await post_service.list_posts(include_deleted=True) == []
+            assert not entered.is_set() and not completed.is_set()
+            await env.client.emit(types.UpdateNewChannelMessage(
+                make_photo_message(1, text="Куртка 2500 ₽"), pts=2, pts_count=1,
+            ))
+            await completed.wait()
+            [post] = await post_service.list_posts()
+            assert post.data.title == "Куртка"
+            await env.client.emit(types.UpdateNewChannelMessage(
+                make_photo_message(2, text="Худи 3000 ₽"), pts=3, pts_count=1,
+            ))
+            await entered.wait()
+            result = await request_command(
+                env.broker, CommandMessage(command_id=uuid4(), name="ping"),
+            )
+            assert result.result["pong"]
+            assert not http.closed
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert cancelled.is_set() and http.closed
+    assert env.client.closed == env.storage.closed == 1
+    env.database.close.assert_awaited_once()
+    env.broker.stop.assert_awaited_once()
+    pending = await post_service.get_for_message(utils.get_peer_id(channel), 2)
+    assert pending.data.processing.status == "pending" and pending.data.classification is None
+    assert not any(task.get_name() == "product-extraction" for task in asyncio.all_tasks())

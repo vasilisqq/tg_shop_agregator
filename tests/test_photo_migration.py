@@ -106,7 +106,10 @@ async def test_photo_migration_preserves_urls_tombstones_ordering_and_post_uuid(
             )) == []
         await engine.dispose()
         await asyncio.to_thread(command.upgrade, alembic_config, "head")
-        assert await PostService(database).get_for_message(channel_id, 4) == saved
+        restored = await PostService(database).get_for_message(channel_id, 4)
+        # После отката ниже версии LLM очередь создаётся заново с текущим временем.
+        exclude = {"data": {"processing": {"available_at"}}}
+        assert restored.model_dump(exclude=exclude) == saved.model_dump(exclude=exclude)
     finally:
         await database.close()
         await engine.dispose()
@@ -117,11 +120,28 @@ async def test_downgrade_with_multiple_photos_leaves_schema_and_data_intact(
 ):
     item = snapshot(make_rich_message(), channel)
     await message_service.ingest(item)
-    [saved] = await message_service.list_messages()
+    await database.engine.dispose()
+    await asyncio.to_thread(command.downgrade, alembic_config, "e7f31c9a2046")
+    legacy = MetaData()
+    async with database.engine.connect() as connection:
+        await connection.run_sync(legacy.reflect)
+        queries = {
+            name: select(table).order_by(*table.primary_key.columns)
+            for name, table in legacy.tables.items()
+        }
+        before = {
+            name: (await connection.execute(query)).mappings().all()
+            for name, query in queries.items()
+        }
+    await database.engine.dispose()
     with pytest.raises(RuntimeError, match="multiple photos"):
         await asyncio.to_thread(command.downgrade, alembic_config, "d9e20a6b7134")
-    assert await message_service.list_messages() == [saved]
     async with database.engine.connect() as connection:
+        for name, query in queries.items():
+            assert (await connection.execute(query)).mappings().all() == before[name]
+        assert await connection.run_sync(lambda sync: compare_metadata(
+            MigrationContext.configure(sync), legacy,
+        )) == []
         assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == (
             "e7f31c9a2046"
         )

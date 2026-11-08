@@ -1,5 +1,6 @@
 from collections.abc import Collection
 from datetime import datetime
+from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,7 +27,7 @@ class PostRepository:
                 raise ValueError("Сообщение уже принадлежит другой публикации")
             return row
         query = select(Post).where(
-            Post.channel_id == channel_id, Post.grouped_id == grouped_id,
+            Post.channel_id == channel_id, Post.grouped_id == grouped_id, Post.parent_id.is_(None),
         )
         return await self.session.scalar(query.with_for_update())
 
@@ -34,7 +35,7 @@ class PostRepository:
     def _values(post: PostData) -> dict:
         return {
             "channel_id": post.channel_id, "grouped_id": post.grouped_id,
-            "text": post.text, "last_update": post.last_update, "deleted": False,
+            "last_update": post.last_update, "deleted": False,
         }
 
     async def get_or_create(self, post: PostData) -> Post:
@@ -45,6 +46,7 @@ class PostRepository:
         statement = insert(self.session, Post).values(**self._values(post))
         row = await self.session.scalar(statement.on_conflict_do_nothing(
             index_elements=["channel_id", "grouped_id"],
+            index_where=Post.parent_id.is_(None),
         ).returning(Post))
         if row is None:
             row = await self.get(post.channel_id, post.last_message_id, post.grouped_id)
@@ -61,11 +63,12 @@ class PostRepository:
     def mark_deleted(row: Post, observed_at: datetime) -> None:
         # UUID и связи сохраняются; граница и ссылка вычисляются из известных сообщений.
         row.deleted = True
-        row.text = ""
         row.last_update = observed_at
 
     async def link_messages(self, post: Post, message_ids: Collection[int]) -> None:
         """Закрепить каждый ID за единственным постом без переназначения чужих сообщений."""
+        if post.parent_id is not None:
+            raise ValueError("Исходные сообщения закрепляются за родительской публикацией")
         ids = sorted(set(message_ids))
         await self.session.execute(insert(self.session, PostMessage).values([
             {"channel_id": post.channel_id, "message_id": message_id, "post_id": post.id}
@@ -84,7 +87,10 @@ class PostRepository:
         # Один SELECT сохраняет согласованность агрегата и его состава при конкурентной правке.
         return query.options(
             joinedload(Post.messages).load_only(
-                Message.message_id, Message.deleted, raiseload=True,
+                Message.message_id, Message.deleted, Message.text, raiseload=True,
+            ).joinedload(Message.photos),
+            joinedload(Post.parent).joinedload(Post.messages).load_only(
+                Message.message_id, Message.deleted, Message.text, raiseload=True,
             ).joinedload(Message.photos),
             joinedload(Post.channel).load_only(Channel.username, raiseload=True),
         )
@@ -103,11 +109,35 @@ class PostRepository:
         result = await self.session.execute(query)
         return result.unique().scalar_one_or_none()
 
+    async def get_by_id(self, post_id: UUID) -> Post | None:
+        result = await self.session.execute(self._with_messages(select(Post).where(
+            Post.id == post_id,
+        )))
+        return result.unique().scalar_one_or_none()
+
+    async def children(self, parent_id: UUID) -> list[Post]:
+        query = select(Post).where(Post.parent_id == parent_id).order_by(Post.item_number, Post.id)
+        result = await self.session.scalars(query.with_for_update(of=Post))
+        return list(result.unique())
+
+    async def family(self, parent_id: UUID) -> list[Post]:
+        # Исходник и пункты должны принадлежать одной редакции даже при READ COMMITTED.
+        query = select(Post).where(
+            (Post.id == parent_id) | (Post.parent_id == parent_id),
+        ).order_by(Post.item_number, Post.id)
+        result = await self.session.scalars(self._with_messages(query).execution_options(
+            populate_existing=True,
+        ))
+        return list(result.unique())
+
     async def list_recent(
         self, *, channel_id: int | None = None, limit: int = 20,
         include_deleted: bool = False,
     ) -> list[Post]:
-        query = select(Post).order_by(Post.last_update.desc(), Post.id.desc())
+        query = select(Post).where(Post.is_container.is_(False)).order_by(
+            Post.last_update.desc(), func.coalesce(Post.parent_id, Post.id).desc(),
+            Post.item_number, Post.id.desc(),
+        )
         if channel_id is not None:
             query = query.where(Post.channel_id == channel_id)
         if not include_deleted:
@@ -116,11 +146,12 @@ class PostRepository:
         return list(result.unique())
 
     async def counts(self, channel_id: int) -> tuple[int, int]:
-        """Число активных публикаций и входящих в них сообщений."""
-        result = await self.session.execute(select(
-            func.count(func.distinct(Post.id)), func.count(Message.message_id),
-        ).select_from(Post).join(PostMessage).join(Message).where(
+        """Карточки считаются отдельно; общее исходное сообщение учитывается один раз."""
+        posts = select(func.count()).select_from(Post).where(
+            Post.channel_id == channel_id, Post.deleted.is_(False), Post.is_container.is_(False),
+        ).scalar_subquery()
+        messages = select(func.count()).select_from(Post).join(PostMessage).join(Message).where(
             Post.channel_id == channel_id, Post.deleted.is_(False), Message.deleted.is_(False),
-        ))
-        posts, messages = result.one()
-        return posts, messages
+        ).scalar_subquery()
+        result = await self.session.execute(select(posts, messages))
+        return tuple(result.one())

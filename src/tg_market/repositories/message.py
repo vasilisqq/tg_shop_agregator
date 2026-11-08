@@ -1,3 +1,4 @@
+from collections.abc import Collection
 from uuid import UUID
 
 from sqlalchemy import select
@@ -30,6 +31,13 @@ class MessageRepository:
         rows = await self.session.scalars(query.order_by(Message.message_id))
         return list(rows.unique())
 
+    async def by_ids(self, channel_id: int, message_ids: Collection[int]) -> list[Message]:
+        query = select(Message).options(joinedload(Message.photos)).where(
+            Message.channel_id == channel_id, Message.message_id.in_(message_ids),
+        ).order_by(Message.message_id)
+        rows = await self.session.scalars(query)
+        return list(rows.unique())
+
     async def unlinked_for_group(self, channel_id: int, grouped_id: int) -> list[int]:
         """Подхватить снимки альбома, полученные до первого сохранения публикации."""
         query = select(Message.message_id).outerjoin(PostMessage).where(
@@ -38,6 +46,12 @@ class MessageRepository:
             PostMessage.post_id.is_(None),
         )
         return list(await self.session.scalars(query))
+
+    async def for_group(self, channel_id: int, grouped_id: int) -> list[Message]:
+        rows = await self.session.scalars(select(Message).options(joinedload(Message.photos)).where(
+            Message.channel_id == channel_id, Message.grouped_id == grouped_id,
+        ).order_by(Message.message_id))
+        return list(rows.unique())
 
     async def active_ids(self, channel_id: int) -> list[int]:
         result = await self.session.scalars(select(Message.message_id).where(

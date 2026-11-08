@@ -26,8 +26,12 @@ class MessageService:
 
     @staticmethod
     def _same_content(row: Message, item: MessageData) -> bool:
-        return (row.grouped_id, row.text, tuple(photo.id for photo in row.photos)) == (
+        return (
+            row.grouped_id, row.text, tuple(photo.id for photo in row.photos),
+            row.reply_to_channel_id, row.reply_to_message_id, row.pricing_allowed,
+        ) == (
             item.grouped_id, item.text, tuple(photo.id for photo in item.photos),
+            item.reply_to_channel_id, item.reply_to_message_id, item.pricing_allowed,
         )
 
     @classmethod
@@ -110,6 +114,10 @@ class MessageService:
             row.deleted = True
         else:
             row.source_at = item.source_at
+            row.published_at = item.published_at or row.published_at
+            row.reply_to_channel_id = item.reply_to_channel_id
+            row.reply_to_message_id = item.reply_to_message_id
+            row.pricing_allowed = item.pricing_allowed
             row.grouped_id = item.grouped_id
             row.text = item.text
             photos = []
@@ -137,6 +145,8 @@ class MessageService:
             return [MessageData(
                 channel_id=row.channel_id, message_id=row.message_id, grouped_id=row.grouped_id,
                 deleted=row.deleted, source_at=row.source_at, observed_at=row.observed_at,
+                published_at=row.published_at, reply_to_channel_id=row.reply_to_channel_id,
+                reply_to_message_id=row.reply_to_message_id, pricing_allowed=row.pricing_allowed,
                 text=row.text,
                 photos=[{"id": photo.id, "url": photo.url} for photo in row.photos],
                 origin=row.last_origin, pts=row.last_pts, channel_username=row.channel.username,

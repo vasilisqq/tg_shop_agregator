@@ -1,5 +1,6 @@
 from pathlib import Path
 from typing import Literal, Self
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -36,6 +37,59 @@ class Settings(BaseSettings):
     s3_access_key_id: SecretStr | None = None
     s3_secret_access_key: SecretStr | None = None
     s3_public_base_url: str | None = None
+    llm_api_key: SecretStr | None = None
+    llm_base_url: str = "https://api.groq.com/openai/v1"
+    llm_model: str = Field(default="openai/gpt-oss-20b", min_length=1, max_length=200)
+    llm_timeout: float = Field(default=30, gt=0, le=120)
+    llm_max_input_chars: int = Field(default=8000, ge=1, le=100_000)
+    llm_max_output_tokens: int = Field(default=2048, ge=256, le=8192)
+    llm_requests_per_minute: int = Field(default=2, ge=1, le=1000)
+    llm_daily_request_limit: int = Field(default=100, ge=1)
+    llm_debounce_seconds: float = Field(default=3, ge=0, le=300)
+    llm_poll_interval: float = Field(default=2, gt=0, le=60)
+    pricing_timezone: str = "Europe/Moscow"
+
+    @field_validator("pricing_timezone")
+    @classmethod
+    def validate_pricing_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(
+                "TG_PRICING_TIMEZONE: нужен часовой пояс IANA, например Europe/Moscow",
+            ) from exc
+        return value
+
+    @field_validator("llm_base_url")
+    @classmethod
+    def validate_llm_url(cls, value: str) -> str:
+        try:
+            url = URL(value)
+            if (
+                url.scheme not in {"http", "https"} or not url.host or url.port == 0
+                or url.user is not None or url.password is not None or url.query or url.fragment
+            ):
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError("TG_LLM_BASE_URL: нужен HTTP(S) URL без пароля и параметров") from exc
+        return str(url).rstrip("/")
+
+    @field_validator("llm_api_key")
+    @classmethod
+    def validate_llm_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None:
+            key = value.get_secret_value().strip()
+            if not key:
+                raise ValueError("TG_LLM_API_KEY не должен состоять из пробелов")
+            return SecretStr(key)
+        return value
+
+    @field_validator("llm_model")
+    @classmethod
+    def validate_llm_model(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("TG_LLM_MODEL не должен быть пустым")
+        return value.strip()
 
     @field_validator("s3_endpoint_url", "s3_public_base_url")
     @classmethod

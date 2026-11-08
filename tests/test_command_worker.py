@@ -42,9 +42,10 @@ def acknowledgements(monkeypatch):
 
 
 @pytest.fixture
-def channel_history(worker, make_message):
+def channel_history(worker, make_message, make_photo_message):
     messages = [
-        make_message(2, "Куртка", grouped_id=123), make_message(3, "Размер M", grouped_id=123),
+        make_message(2, "Куртка 2500 ₽", grouped_id=123),
+        make_photo_message(3, text="Размер M", grouped_id=123),
     ]
 
     async def get_messages(_channel, *, ids=None, **_kwargs):
@@ -53,9 +54,9 @@ def channel_history(worker, make_message):
             return [by_id.get(message_id) for message_id in ids]
         return messages[-1:]
 
-    async def iter_messages(_channel, *, min_id=0, **_kwargs):
-        for message in messages:
-            if message.id > min_id:
+    async def iter_messages(_channel, *, min_id=0, max_id=0, reverse=False):
+        for message in sorted(messages, key=lambda item: item.id, reverse=not reverse):
+            if message.id > min_id and (not max_id or message.id < max_id):
                 yield message
 
     worker.client.get_messages.side_effect = get_messages
@@ -438,7 +439,7 @@ async def test_join_rpc_result_and_ack_follow_committed_history(
 
     async def acknowledged(**_kwargs):
         [post] = await worker.observer.post_service.list_posts()
-        assert post.text == "Куртка\n\nРазмер M"
+        assert post.text == "Куртка 2500 ₽\n\nРазмер M"
         assert await worker.observer.channel_service.watermark(channel_id) == 3
 
     acknowledgements.ack.side_effect = acknowledged

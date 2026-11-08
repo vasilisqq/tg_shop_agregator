@@ -20,19 +20,21 @@ dependencies = [
     "fastapi>=0.115,<1",
     "uvicorn>=0.34,<1",
     "boto3>=1.40,<2",
+    "httpx>=0.28,<1",
 ]
 
 [project.scripts]
 tg-market = "tg_market.app:main"
 tg-market-command = "tg_market.send_command:main"
 tg-market-api = "tg_market.api:main"
+tg-market-parse = "tg_market.parse_product:main"
 
 [build-system]
 requires = ["uv_build>=0.12.19,<0.13.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
-dev = ["pytest>=8.3", "pytest-asyncio>=0.26", "ruff>=0.11", "httpx>=0.28,<1"]
+dev = ["pytest>=8.3", "pytest-asyncio>=0.26", "ruff>=0.11"]
 
 [tool.ruff]
 target-version = "py312"
