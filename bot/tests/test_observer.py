@@ -129,6 +129,17 @@ async def test_join_sends_one_command_and_logs_its_id(make_harness, backend, cap
     assert f"command_id={submitted['command_id']} name=join_channel: done" in caplog.text
 
 
+async def test_repeated_join_reports_that_channel_is_already_joined(make_harness, backend):
+    backend.response = {
+        "status": "done",
+        "result": {"joined": True, "already_joined": True, "channel": "@market_test"},
+    }
+    harness = make_harness(api_url=backend.url)
+    await harness.feed("/join @market_test")
+    assert harness.messages()[-1].text == "В канал уже войдено"
+    assert len(backend.submissions) == 1
+
+
 @pytest.mark.parametrize(("response", "expected"), [
     (
         {"status": "done", "result": {"joined": False, "request_sent": True}},

@@ -67,7 +67,7 @@ async def join_channel(message: Message, command: CommandObject, bot_settings: B
         await message.answer("Укажи один канал без пробелов. Например: /join @username.")
         return
     # Сохранение истории может занять много времени; сразу подтверждаем получение команды.
-    await message.answer("Подписываю смотрителя на канал…")
+    await message.answer("Проверяю подключение к каналу…")
     try:
         response = await request_command(
             bot_settings, "join_channel", payload={"channel": args[0]},
@@ -96,7 +96,10 @@ async def join_channel(message: Message, command: CommandObject, bot_settings: B
             reason = response.error or "Причина не указана; проверь логи смотрителя."
             text = f"Не удалось подписаться на канал: {reason}"
         elif result.get("joined") is True:
-            text = f"Смотритель подписан на канал: {result.get('channel') or args[0]}"
+            if result.get("already_joined") is True:
+                text = "В канал уже войдено"
+            else:
+                text = f"Смотритель подписан на канал: {result.get('channel') or args[0]}"
         elif result.get("joined") is False and result.get("request_sent") is True:
             text = "Заявка на вступление отправлена. Ожидается одобрение администратора канала."
         else:

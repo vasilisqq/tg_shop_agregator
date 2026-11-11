@@ -25,3 +25,9 @@ wheels/
 .mypy_cache/
 .coverage
 htmlcov/
+
+# Frontend
+node_modules/
+*.tsbuildinfo
+playwright-report/
+test-results/

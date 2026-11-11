@@ -12,11 +12,10 @@ from tg_market.parsing.product import (
     _price_context,
     _price_prefix,
 )
-from tg_market.parsing.text import _NUMBER, _amount_minor, parse_text
+from tg_market.parsing.text import _NUMBER, _amount_minor, group_prices, parse_text
 from tg_market.schemas.pricing import Discount, PriceQuote
 from tg_market.schemas.types import as_utc
 
-_RUBLES = re.compile(rf"(?<![\w.,])(?P<number>{_NUMBER})[ \t]*р\.?(?!\w)", re.I)
 _REDUCED = r"(?:снижен[аоы]?|снизил[аи]?|снижаю|подешевел[ао]?)"
 _BARE = re.compile(
     rf"\b(?:(?:цена|стоимость|теперь|сейчас|стало|отдам|отдаю|забирайте|price|now)"
@@ -51,25 +50,20 @@ def price_quote(text: str, *, reply: bool = False) -> PriceQuote | None:
     candidates = []
     for item in parse_text(text)["price_candidates"]:
         candidates.append({**item, "end": item["offset"] + len(item["raw"]), "inherit": False})
-    for pattern in (_RUBLES, _BARE):
-        for match in pattern.finditer(text):
-            group = "number" if pattern is _RUBLES else "label" if match["label"] else "line"
-            start, end = match.span(group)
-            if any(item["offset"] < end and start < item["end"] for item in candidates):
-                continue
-            if pattern is _BARE and group == "line" and not reply and match[group].isdigit():
-                if int(match[group]) < 100:
-                    continue
-            candidates.append({
-                "offset": start, "end": match.end() if pattern is _RUBLES else end,
-                "raw": match.group() if pattern is _RUBLES else match[group],
-                "amount_minor": _amount_minor(match[group]),
-                "currency": "RUB" if pattern is _RUBLES else None,
-                "inherit": pattern is _BARE,
-            })
+    for match in _BARE.finditer(text):
+        group = "label" if match["label"] else "line"
+        start, end = match.span(group)
+        if any(item["offset"] < end and start < item["end"] for item in candidates):
+            continue
+        if group == "line" and not reply and match[group].isdigit() and int(match[group]) < 100:
+            continue
+        candidates.append({
+            "offset": start, "end": end, "raw": match[group],
+            "amount_minor": _amount_minor(match[group]), "currency": None, "inherit": True,
+        })
     eligible = []
     previous_end = 0
-    for item in sorted(candidates, key=lambda item: item["offset"]):
+    for item in group_prices(text, candidates):
         start, end = item["offset"], item["end"]
         prefix = _price_prefix(text, start, previous_end)
         reduced = bool(_REDUCED_TO.search(prefix))
@@ -94,10 +88,16 @@ def price_quote(text: str, *, reply: bool = False) -> PriceQuote | None:
         if reply and _CHANGE.search(text) and re.search(r"\d", text):
             return PriceQuote(raw=text, issues=("ambiguous_price_update",))
         return None
-    values = {(item["amount_minor"], item["currency"]) for item in eligible}
     selected = eligible[-1]
-    if len(values) > 1 and not selected["current"]:
+    competing = any(
+        (item["amount_minor"], item["currency"], item.get("alternatives", [])) != (
+            selected["amount_minor"], selected["currency"], selected.get("alternatives", []),
+        ) for item in eligible
+    )
+    if competing and not selected["current"]:
         return PriceQuote(raw=text, issues=("multiple_prices",))
+    if selected.get("issues"):
+        return PriceQuote(raw=selected["raw"], issues=selected["issues"])
     amount = selected["amount_minor"]
     if selected["inherit"] and _CURRENCY_WORD.match(text[selected["end"]:]):
         word = _CURRENCY_WORD.match(text[selected["end"]:]).group().strip().lower()
@@ -112,6 +112,7 @@ def price_quote(text: str, *, reply: bool = False) -> PriceQuote | None:
     return PriceQuote(
         amount_minor=amount, currency=selected["currency"],
         currency_inheritable=selected["inherit"], raw=selected["raw"],
+        alternatives=selected.get("alternatives", ()),
     )
 
 

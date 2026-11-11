@@ -187,7 +187,7 @@ async def test_join_rpc_waits_for_history_beyond_the_short_command_timeout(
             last_message_id=0,
         )
 
-    monkeypatch.setattr(environment.worker.observer, "synchronize_history", synchronize)
+    monkeypatch.setattr(environment.worker.observer, "synchronize_initial_history", synchronize)
     monkeypatch.setattr(messaging.settings, "command_timeout", 0.01)
     monkeypatch.setattr(messaging.settings, "history_sync_timeout", 2)
     message = CommandMessage(

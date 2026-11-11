@@ -17,6 +17,9 @@ MOSCOW = ZoneInfo("Europe/Moscow")
     ("Новая цена: 1 500 ₽. Доставка 300 ₽", "150000", "RUB"),
     ("Цена снижена до 2,5к ₽", "250000", "RUB"),
     ("1500р", "150000", "RUB"),
+    ("Цена: 65ОО Р", "650000", "RUB"),
+    ("Теперь 5.600₽", "560000", "RUB"),
+    ("Теперь 1,500 USD", "150000", "USD"),
     ("Теперь 60 евро", "6000", "EUR"),
     ("Сейчас 19,99 EUR", "1999", "EUR"),
     ("Забирайте за 50 GBP", "5000", "GBP"),
@@ -27,6 +30,19 @@ def test_explicit_reply_price(text, amount, currency):
     assert result.as_price().kind == "fixed"
     assert result.as_price().amount_minor == amount
     assert result.as_price().currency == currency
+
+
+@pytest.mark.parametrize("text", [
+    "Шуба 5.600₽/200BYN", "Теперь 5.600₽ / 200BYN",
+    "Было 6.000₽/220BYN, теперь 5.600₽/200BYN. Доставка 500₽/20BYN",
+])
+def test_explicit_currency_variants_are_one_quote(text):
+    quote = price_quote(text, reply=True)
+    assert quote.issues == ()
+    assert [(amount.currency, amount.amount_minor) for amount in quote.as_price().amounts] == [
+        ("RUB", "560000"), ("BYN", "20000"),
+    ]
+    assert quote.raw in text
 
 
 @pytest.mark.parametrize("text", [
@@ -62,6 +78,8 @@ def test_reply_without_price_assertion_is_not_a_price_update(text):
     "Цена 60–80 €", "Цена от 60 €", "Скидка 20%", "60 € или 70 USD",
     "Цена снижена до 60–80 €", "Скидка 500 ₽", "Цена снижена на 500 ₽",
     "Теперь на 500 ₽ дешевле",
+    "Теперь 500₽/700₽", "Теперь 5.600₽/$200", "Теперь 5.600₽/0.200BYN",
+    "Теперь 500₽/200JPY", "Теперь 200JPY/500₽", "Теперь 500₽/700",
 ])
 def test_ambiguous_reply_is_captured_without_guessing_amount(text):
     quote = price_quote(text, reply=True)

@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     history_sync_timeout: float = Field(default=600, gt=0, le=86400)
     api_host: str = "127.0.0.1"
     api_port: int = Field(default=8000, ge=1, le=65535)
+    frontend_dist: Path = Path("frontend/dist")
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     s3_endpoint_url: str | None = None
     s3_region: str = Field(default="auto", min_length=1)

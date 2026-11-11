@@ -85,7 +85,7 @@ class CommandWorker:
         raise ValueError(f"Команда {command.name!r} пока не поддерживается")
 
     async def join_channel(self, channel: str) -> dict:
-        """Вступить в канал и дождаться сохранения всей доступной истории."""
+        """Вступить в канал и завершить первичное сохранение всей доступной истории."""
         try:
             entity = await resolve_channel(self.client, channel, join=True)
         except errors.InviteRequestSentError:
@@ -123,7 +123,9 @@ class CommandWorker:
             ) from exc
         except (errors.BadRequestError, errors.ForbiddenError, errors.NotFoundError) as exc:
             raise ValueError(f"Telegram отклонил вступление: {type(exc).__name__}.") from exc
-        synchronization = await self.observer.synchronize_history(entity)
+        synchronization = await self.observer.synchronize_initial_history(entity)
+        if synchronization is None:
+            return {"joined": True, "already_joined": True, "channel": channel.strip()}
         # process() отправит итог через RabbitMQ после фиксации истории и её границы.
         return {
             "joined": True, "channel": channel.strip(),

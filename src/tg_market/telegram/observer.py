@@ -584,6 +584,18 @@ class Observer:
             synchronized, len(channel_ids),
         )
 
+    async def synchronize_initial_history(self, channel) -> HistorySyncResult | None:
+        """Завершить первое подключение; None — история уже была успешно сохранена."""
+        channel_id = utils.get_peer_id(channel)
+        if await self.channel_service.watermark(channel_id) is None:
+            async with self._history_locks[channel_id]:
+                # За время ожидания первый /join или начальная сверка могли завершиться.
+                if await self.channel_service.watermark(channel_id) is None:
+                    return await self._synchronize_history(channel, resume=False)
+        # Для завершённого подключения достаточно обновить метаданные, даже во время сверки.
+        await self._register_channel(channel)
+        return None
+
     async def synchronize_history(self, channel, *, resume: bool = False) -> HistorySyncResult:
         """Сохранить историю целиком или с контрольной точки и сверить известные сообщения."""
         # Автосинхронизация и /join могут прийти одновременно. Один канал читается по очереди.

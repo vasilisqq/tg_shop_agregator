@@ -56,10 +56,16 @@ async def test_reply_to_album_member_preserves_original_product_and_currency_pro
 
 
 async def test_original_typo_keeps_reply_price_but_changed_price_takes_precedence(
-    post_service, channel, make_photo_message, price_message,
+    post_service, database, channel, make_photo_message, price_message,
 ):
     await save(post_service, channel, make_photo_message(text="Куртка 80 €"))
     await save(post_service, channel, price_message(2, "Теперь 60 €", reply_to=1))
+    async with database.transaction() as session:
+        original = await session.scalar(select(PricingEvent).where(PricingEvent.kind == "original"))
+        # Старые события ещё не содержат нового необязательного поля.
+        original.data = {
+            key: value for key, value in original.data.items() if key != "alternatives"
+        }
     await post_service.capture(snapshot(make_photo_message(
         text="Куртка без опечатки, 80 €", edit_date=channel.date + timedelta(hours=2),
     ), channel, origin="live_edit", pts=10))
@@ -72,6 +78,67 @@ async def test_original_typo_keeps_reply_price_but_changed_price_takes_precedenc
     [changed] = await post_service.list_posts()
     assert changed.pricing.effective_price.amount_minor == "5500"
     assert changed.pricing.price_source.kind == "original"
+
+
+async def test_currency_variants_survive_discounts_and_expiry(
+    post_service, channel, make_photo_message, price_message,
+):
+    await save(post_service, channel, make_photo_message(text="Шуба 5.600₽/200BYN"))
+    await save(post_service, channel, price_message(2, "На всё скидка 10% весь день"))
+    [during] = await post_service.list_posts(now=channel.date + timedelta(hours=2))
+    assert [(amount.currency, amount.amount_minor)
+            for amount in during.pricing.effective_price.amounts] == [
+        ("RUB", "504000"), ("BYN", "18000"),
+    ]
+    assert during.pricing.discount.applied
+    [expired] = await post_service.list_posts(now=channel.date + timedelta(hours=21))
+    assert expired.pricing.effective_price == during.pricing.base_price
+    assert expired.pricing.discount.status == "expired"
+
+    await save(post_service, channel, price_message(3, "На всё скидка 20 BYN", hour=2))
+    [fixed] = await post_service.list_posts()
+    assert [(amount.currency, amount.amount_minor)
+            for amount in fixed.pricing.effective_price.amounts] == [
+        ("RUB", "560000"), ("BYN", "18000"),
+    ]
+    assert fixed.pricing.discount.applied and fixed.pricing.issues == ()
+
+
+async def test_reply_after_multiple_currencies_requires_an_explicit_currency(
+    post_service, channel, make_photo_message, price_message,
+):
+    await save(post_service, channel, make_photo_message(text="Шуба 5.600₽/200BYN"))
+    await save(post_service, channel, price_message(2, "Теперь 180", reply_to=1))
+    [unknown] = await post_service.list_posts()
+    assert unknown.pricing.effective_price.kind == "unknown"
+    assert unknown.pricing.issues == ("unknown_currency",)
+    await save(post_service, channel, price_message(3, "Теперь 180BYN", hour=2, reply_to=1))
+    await save(post_service, channel, price_message(4, "Теперь 170", hour=3, reply_to=1))
+    [updated] = await post_service.list_posts()
+    assert updated.pricing.effective_price.amount_minor == "17000"
+    assert updated.pricing.effective_price.currency == "BYN"
+    assert updated.pricing.effective_price.alternatives == ()
+    assert updated.pricing.currency_source.message_id == 3
+
+
+async def test_secondary_currency_changes_priority_but_formatting_does_not(
+    post_service, channel, make_photo_message, price_message,
+):
+    await save(post_service, channel, make_photo_message(text="Шуба 5.600₽/200BYN"))
+    await save(post_service, channel, price_message(2, "Теперь 5000₽/180BYN", reply_to=1))
+    await post_service.capture(snapshot(make_photo_message(
+        text="Шуба 5 600 ₽ / 200 BYN", edit_date=channel.date + timedelta(hours=2),
+    ), channel, origin="live_edit", pts=10))
+    [reformatted] = await post_service.list_posts()
+    assert reformatted.pricing.price_source.message_id == 2
+    assert reformatted.pricing.effective_price.amount_minor == "500000"
+    await post_service.capture(snapshot(make_photo_message(
+        text="Шуба 5 600 ₽ / 190 BYN", edit_date=channel.date + timedelta(hours=3),
+    ), channel, origin="live_edit", pts=11))
+    [changed] = await post_service.list_posts()
+    assert changed.pricing.price_source.kind == "original"
+    assert changed.pricing.effective_price.amount_minor == "560000"
+    assert changed.pricing.effective_price.alternatives[0].amount_minor == "19000"
 
 
 async def test_reply_edit_removal_deletion_and_stale_replay_recompute_price(

@@ -6,15 +6,22 @@ from telethon import types
 
 _MENTION = re.compile(r"(?<![\w@])@([A-Za-z][A-Za-z0-9_]{2,31})(?![\w])")
 _LINK = re.compile(r"https?://[^\s<>]+|(?<![\w.])t\.me/[^\s<>]+", re.IGNORECASE)
-_NUMBER = r"\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?(?:\s*[кkКK])?"
-_CURRENCY = r"(?:₽|руб(?:\.|лей|ля)?|RUB|€|EUR|USD|US\$|\$|£|GBP|BYN|KZT|₸|UAH|₴)"
+_NUMBER = r"\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)*(?:[ \t]*[кkКK])?"
+# Буквы О/o внутри числового токена встречаются в стилизованных ценниках.
+# Такой токен должен начинаться с цифры и стоять рядом с явной валютой.
+_MONEY_NUMBER = (
+    r"\d[\dOoОо]*(?:[ \u00a0\u202f][\dOoОо]{3})*"
+    r"(?:[.,][\dOoОо]+)*(?:[ \t]*[кkКK])?"
+)
+_CURRENCY = r"(?:₽|руб(?:\.|лей|ля)?|RUB|[рp]\.?|€|EUR|евро|USD|US\$|\$|£|GBP|BYN|KZT|₸|UAH|₴)"
 _PRICE = re.compile(
-    rf"(?<![\w.,])(?:(?P<before>{_CURRENCY})\s*(?P<prefix>{_NUMBER})"
-    rf"|(?P<suffix>{_NUMBER})\s*(?P<after>{_CURRENCY}))(?!\w)", re.IGNORECASE
+    rf"(?<![\w.,])(?:(?P<before>{_CURRENCY})\s*(?P<prefix>{_MONEY_NUMBER})"
+    rf"|(?P<suffix>{_MONEY_NUMBER})\s*(?P<after>{_CURRENCY}))(?!\w)", re.IGNORECASE
 )
 _CURRENCIES = {
     "₽": "RUB", "руб": "RUB", "руб.": "RUB", "рублей": "RUB", "рубля": "RUB",
-    "rub": "RUB", "€": "EUR", "eur": "EUR", "usd": "USD", "us$": "USD",
+    "р": "RUB", "р.": "RUB", "p": "RUB", "p.": "RUB", "rub": "RUB",
+    "€": "EUR", "eur": "EUR", "евро": "EUR", "usd": "USD", "us$": "USD",
     "£": "GBP", "gbp": "GBP", "byn": "BYN", "kzt": "KZT", "₸": "KZT",
     "uah": "UAH", "₴": "UAH",
 }
@@ -24,14 +31,62 @@ def _amount_minor(number: str) -> str | None:
     number = re.sub(r"[\s\u00a0\u202f]", "", number).lower()
     factor = Decimal(1000) if number.endswith(("к", "k")) else Decimal(1)
     number = number.rstrip("кk")
-    # 1,500 is ambiguous without a channel's number-format profile.
-    if re.search(r"[.,]\d{3,}$", number):
+    if re.fullmatch(r"\d+(?:[.,]\d{1,2})?", number):
+        number = number.replace(",", ".")
+    elif factor == 1 and re.fullmatch(r"[1-9]\d{0,2}(?:\.\d{3})+(?:,\d{1,2})?", number):
+        number = number.replace(".", "").replace(",", ".")
+    elif factor == 1 and re.fullmatch(r"[1-9]\d{0,2}(?:,\d{3})+(?:\.\d{1,2})?", number):
+        number = number.replace(",", "")
+    else:
         return None
     try:
-        minor = Decimal(number.replace(",", ".")) * factor * 100
+        minor = Decimal(number) * factor * 100
     except InvalidOperation:
         return None
     return str(int(minor)) if minor == minor.to_integral_value() else None
+
+
+def group_prices(text: str, candidates: list[dict]) -> list[dict]:
+    """Соседние цены через / образуют одну котировку в нескольких явных валютах."""
+    groups = []
+    for candidate in sorted(candidates, key=lambda item: item["offset"]):
+        if groups:
+            previous = groups[-1][-1]
+            end = previous["offset"] + len(previous["raw"])
+            if re.fullmatch(r"[ \t]*/[ \t]*", text[end:candidate["offset"]]):
+                groups[-1].append(candidate)
+                continue
+        groups.append([candidate])
+    result = []
+    for group in groups:
+        first, last = group[0], group[-1]
+        end = last["offset"] + len(last["raw"])
+        # Неразобранная половина «500 ₽/200JPY» или «500 ₽/700» не должна исчезнуть.
+        partial = re.search(
+            r"\d[\w., \t]*/[ \t]*$", text[max(0, first["offset"] - 100):first["offset"]],
+        ) or re.match(r"[ \t]*/[ \t]*(?:[A-Za-zА-Яа-я$€£₽]{1,8}[ \t]*)?\d", text[end:])
+        if len(group) == 1 and not partial:
+            result.append(first)
+            continue
+        currencies = [item["currency"] for item in group]
+        issue = None
+        if partial or None in currencies:
+            issue = "unknown_currency"
+        elif len(currencies) != len(set(currencies)):
+            issue = "multiple_prices"
+        elif any(item["amount_minor"] is None or int(item["amount_minor"]) > 2**63 - 1
+                 for item in group):
+            issue = "ambiguous_money_format"
+        result.append({
+            **first, "raw": text[first["offset"]:end], "end": end,
+            "amount_minor": None if issue else first["amount_minor"],
+            "issues": (issue,) if issue else (),
+            "alternatives": [] if issue else [
+                {"amount_minor": item["amount_minor"], "currency": item["currency"]}
+                for item in group[1:]
+            ],
+        })
+    return result
 
 
 def _entity_text(text: str, entity) -> str:
@@ -108,7 +163,8 @@ def parse_text(text: str, entities=()) -> dict:
         currency = _CURRENCIES.get(symbol.lower())
         candidates.append({
             "raw": match.group(),
-            "amount_minor": _amount_minor(number) if currency else None,
+            "amount_minor": _amount_minor(number.translate(str.maketrans("OoОо", "0000")))
+            if currency else None,
             "currency": currency,
             "offset": match.start(),
         })

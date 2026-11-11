@@ -47,7 +47,9 @@ class PricingRepository:
             return row
         payload = data.model_dump(mode="json")
         meaningful = {key: value for key, value in payload.items() if key != "raw"}
-        previous = {key: value for key, value in row.data.items() if key != "raw"} if row else None
+        previous = (Discount if row.kind == "discount" else PriceQuote).model_validate(
+            row.data,
+        ).model_dump(mode="json", exclude={"raw"}) if row else None
         changed = (
             row is None or not row.active or previous != meaningful or row.kind != kind
             or row.target_message_id != target_message_id

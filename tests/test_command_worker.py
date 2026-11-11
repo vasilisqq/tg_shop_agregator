@@ -230,40 +230,135 @@ async def test_reusing_id_with_other_command_executes_the_new_handler(worker, ac
     acknowledgements.reject.assert_not_awaited()
 
 
-async def test_repeated_join_checks_membership_without_joining_twice(
-    worker, acknowledgements, caplog, database, channel,
+@pytest.mark.parametrize("reference", [
+    "@market_test", "https://t.me/market_test", "1234567890", "-1001234567890",
+    "https://t.me/+invite",
+])
+@pytest.mark.parametrize("has_history", [False, True])
+async def test_repeated_join_reports_existing_membership_without_reading_history(
+    worker, acknowledgements, caplog, database, channel, channel_history, reference, has_history,
 ):
+    if not has_history:
+        channel_history.clear()
+    worker.client.iter_messages = MagicMock(wraps=worker.client.iter_messages)
     message = CommandMessage(
         command_id=uuid4(), name="join_channel", payload={"channel": " @market_test "},
     )
-    worker.client.side_effect = [errors.UserNotParticipantError(request=None), None, None]
+    invitation = [types.ChatInviteAlready(channel)] if "/+" in reference else []
+    worker.client.side_effect = [
+        errors.UserNotParticipantError(request=None), None, *invitation, None,
+    ]
+    channel_id = utils.get_peer_id(channel)
     with caplog.at_level(logging.INFO, logger="tg_market.command_worker"):
         async with TestRabbitBroker(worker.broker):
-            for _ in range(2):
-                result = await request_command(worker.broker, message)
-                assert result.command_id == message.command_id
-                assert result.status == "done"
-                assert result.result == {
-                    "joined": True, "channel": "@market_test",
-                    "synchronization": {
-                        "channel_id": str(utils.get_peer_id(channel)), "posts_count": 0,
-                        "messages_count": 0, "last_message_id": 0,
-                    },
-                }
-                async with database.session() as session:
-                    [saved] = (await session.scalars(select(Channel))).all()
-                    assert saved.id == utils.get_peer_id(channel)
-                    assert saved.title == channel.title
-                    assert saved.username == channel.username
-                channel.title = "Обновлённое название канала"
+            result = await request_command(worker.broker, message)
+            assert result.command_id == message.command_id
+            assert result.status == "done"
+            assert result.result == {
+                "joined": True, "channel": "@market_test",
+                "synchronization": {
+                    "channel_id": str(channel_id), "posts_count": int(has_history),
+                    "messages_count": 2 if has_history else 0,
+                    "last_message_id": 3 if has_history else 0,
+                },
+            }
+            saved = await worker.observer.channel_service.get(channel_id)
+            posts = await worker.observer.post_service.list_posts()
+            worker.client.iter_messages.reset_mock()
+            worker.client.get_messages.reset_mock()
+            channel.title = "Обновлённое название канала"
+            repeated = CommandMessage(
+                command_id=uuid4(), name="join_channel", payload={"channel": reference},
+            )
+            result = await request_command(worker.broker, repeated)
+            assert result.command_id == repeated.command_id
+            assert result.status == "done"
+            assert result.result == {
+                "joined": True, "already_joined": True, "channel": reference,
+            }
+    worker.client.iter_messages.assert_not_called()
+    worker.client.get_messages.assert_not_awaited()
+    worker.client.download_media.assert_not_awaited()
+    assert await worker.observer.post_service.list_posts() == posts
+    async with database.session() as session:
+        [updated] = (await session.scalars(select(Channel))).all()
+        assert updated.id == channel_id
+        assert updated.title == channel.title
+        assert updated.username == channel.username
+        assert updated.high_watermark == saved.high_watermark
+        assert updated.synced_at == saved.synced_at
     assert [type(call.args[0]) for call in worker.client.await_args_list] == [
         functions.channels.GetParticipantRequest,
         functions.channels.JoinChannelRequest,
+        *([functions.messages.CheckChatInviteRequest] if invitation else []),
         functions.channels.GetParticipantRequest,
     ]
     assert acknowledgements.ack.await_count == 2
     acknowledgements.reject.assert_not_awaited()
     assert f"command_id={message.command_id} name=join_channel: done" in caplog.text
+
+
+@pytest.mark.parametrize("initial", ["join", "startup"])
+async def test_join_waits_for_initial_sync_and_does_not_read_history_twice(
+    worker, channel, channel_history, monkeypatch, initial,
+):
+    started, release, checked = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    history = worker.client.iter_messages
+    reads_from_start = []
+
+    async def blocked_history(entity, **kwargs):
+        if kwargs.get("min_id") == 0:
+            reads_from_start.append(entity.id)
+            started.set()
+            await release.wait()
+        async for item in history(entity, **kwargs):
+            yield item
+
+    worker.client.iter_messages = blocked_history
+    watermark = worker.observer.channel_service.watermark
+    repeated = None
+
+    async def observe_watermark(channel_id):
+        value = await watermark(channel_id)
+        if asyncio.current_task() is repeated:
+            checked.set()
+        return value
+
+    monkeypatch.setattr(worker.observer.channel_service, "watermark", observe_watermark)
+    first = asyncio.create_task(
+        worker.join_channel("@market_test") if initial == "join"
+        else worker.observer.synchronize_history(channel, resume=True),
+    )
+    try:
+        async with asyncio.timeout(3):
+            await started.wait()
+            repeated = asyncio.create_task(worker.join_channel("https://t.me/market_test"))
+            await checked.wait()
+            assert not repeated.done()
+            release.set()
+            await first
+            result = await repeated
+        assert result == {
+            "joined": True, "already_joined": True, "channel": "https://t.me/market_test",
+        }
+        assert reads_from_start == [channel.id]
+        assert await watermark(utils.get_peer_id(channel)) == 3
+    finally:
+        tasks = [first, *([repeated] if repeated is not None else [])]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_completed_join_returns_while_background_history_lock_is_held(worker, channel):
+    await worker.join_channel("@market_test")
+    worker.client.iter_messages.reset_mock()
+    worker.client.get_messages.reset_mock()
+    async with worker.observer._history_locks[utils.get_peer_id(channel)]:
+        result = await asyncio.wait_for(worker.join_channel("@market_test"), timeout=1)
+    assert result == {"joined": True, "already_joined": True, "channel": "@market_test"}
+    worker.client.iter_messages.assert_not_called()
+    worker.client.get_messages.assert_not_awaited()
 
 
 @pytest.mark.parametrize("reference", ["@market_test", "https://t.me/+invite"])

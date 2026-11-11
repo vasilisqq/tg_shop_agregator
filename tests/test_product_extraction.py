@@ -71,6 +71,9 @@ def test_extracts_unordered_fragments_without_inventing_or_losing_defects():
     ("Куртка, 12,50 €", "12,50 €", "1250", "EUR"),
     ("Куртка, USD 75", "USD 75", "7500", "USD"),
     ("Куртка, 1\u202f200 BYN", "1\u202f200 BYN", "120000", "BYN"),
+    ("PPFM, цена 65ОО Р", "65ОО Р", "650000", "RUB"),
+    ("Куртка, 5.600₽", "5.600₽", "560000", "RUB"),
+    ("Куртка, 1,500 ₽", "1,500 ₽", "150000", "RUB"),
     ("Куртка, бесплатно 0 ₽", "0 ₽", "0", "RUB"),
     ("Куртка, 500 ₽ доставка 50 ₽", "500 ₽", "50000", "RUB"),
     ("Куртка. Цена — 500 ₽", "500 ₽", "50000", "RUB"),
@@ -87,7 +90,7 @@ def test_money_is_computed_from_the_source_with_decimal(text, quote, amount, cur
 
 @pytest.mark.parametrize(("text", "quote", "reason"), [
     ("Куртка $100", "$100", "unknown_currency"),
-    ("Куртка 1,500 ₽", "1,500 ₽", "ambiguous_money_format"),
+    ("Куртка 1,5000 ₽", "1,5000 ₽", "ambiguous_money_format"),
     ("Куртка 92233720368547758,08 ₽", "92233720368547758,08 ₽", "ambiguous_money_format"),
     ("Куртка 1 500 ₽", "500 ₽", "ambiguous_price"),
     ("Размер 48, грудь 56 см, доставка 500 ₽", "500 ₽", "ambiguous_price"),
@@ -100,12 +103,63 @@ def test_money_is_computed_from_the_source_with_decimal(text, quote, amount, cur
     ("Куртка 100 € или 80 €", "80 €", "multiple_prices"),
     ("Куртка ~~100 €~~ 80 €", "100 €", "ambiguous_price"),
     ("Куртка 500 ₽, 500 ₽", "500 ₽", "ambiguous_price"),
+    ("Шуба 5.600₽/200BYN", "200BYN", "ambiguous_price"),
+    ("Шуба 5.600₽/200BYN", "5.600₽", "ambiguous_price"),
+    ("Шуба 500 ₽/700 ₽", "500 ₽/700 ₽", "multiple_prices"),
+    ("Шуба 5.600₽/$200", "5.600₽/$200", "unknown_currency"),
+    ("Шуба 500₽/200JPY", "500₽/200JPY", "unknown_currency"),
+    ("Шуба 200JPY/500₽", "200JPY/500₽", "unknown_currency"),
+    ("Шуба 500₽/700", "500₽/700", "unknown_currency"),
+    ("Шуба 5.600₽/0.200BYN", "5.600₽/0.200BYN", "ambiguous_money_format"),
+    (
+        "Шуба 5.600₽/200BYN, куртка 8.400₽/300BYN",
+        "5.600₽/200BYN", "multiple_prices",
+    ),
+    ("Доставка 500₽/20BYN", "500₽/20BYN", "ambiguous_price"),
 ])
 def test_untrusted_price_selection_cannot_bypass_source_checks(text, quote, reason):
     result = validate_product(text, draft(price=quote))
     assert result.price.kind == "unknown" and result.price.amount_minor is None
     assert result.price.raw == quote
     assert reason in result.ambiguities
+
+
+@pytest.mark.parametrize(("quote", "amounts"), [
+    ("5.600₽/200BYN", [("RUB", "560000"), ("BYN", "20000")]),
+    ("8.400₽ / 300BYN", [("RUB", "840000"), ("BYN", "30000")]),
+    ("200BYN/5.600₽", [("BYN", "20000"), ("RUB", "560000")]),
+    ("500₽ / 20BYN / 5 EUR", [("RUB", "50000"), ("BYN", "2000"), ("EUR", "500")]),
+])
+def test_currency_variants_are_normalized_even_if_model_reports_unknown(quote, amounts):
+    value = draft(price=quote, kind="unknown")
+    value.ambiguities = ["unknown_currency", "multiple_prices", "unknown_price"]
+    result = validate_product(f"Куртка, размер M.\n{quote}", value)
+    assert result.price.kind == "fixed"
+    assert [(amount.currency, amount.amount_minor) for amount in result.price.amounts] == amounts
+    assert result.price.raw == result.evidence.price == quote
+    assert result.ambiguities == ()
+    assert ProductExtraction.model_validate_json(result.model_dump_json()) == result
+
+
+def test_old_and_delivery_currency_groups_do_not_compete_with_current_price():
+    text = "Было 6.000₽/220BYN, теперь 5.600₽/200BYN. Доставка 500₽/20BYN"
+    result = validate_product(text, draft(price="теперь 5.600₽/200BYN"))
+    assert [(amount.currency, amount.amount_minor) for amount in result.price.amounts] == [
+        ("RUB", "560000"), ("BYN", "20000"),
+    ]
+    assert result.ambiguities == ()
+
+
+@pytest.mark.parametrize("fields", [
+    {"kind": "unknown", "alternatives": [{"amount_minor": "100", "currency": "EUR"}]},
+    {"kind": "fixed", "amount_minor": "100", "currency": "EUR",
+     "alternatives": [{"amount_minor": "200", "currency": "EUR"}]},
+    {"kind": "fixed", "amount_minor": "100", "currency": "EUR",
+     "alternatives": [{"amount_minor": str(2**63), "currency": "RUB"}]},
+])
+def test_price_variants_enforce_known_amounts_and_unique_currencies(fields):
+    with pytest.raises(ValidationError):
+        Price.model_validate(fields)
 
 
 def test_missing_values_and_unlabelled_number_keep_their_uncertainty():
@@ -181,7 +235,7 @@ def test_repeated_literal_fragments_keep_all_price_occurrences_for_validation():
     assert "ambiguous_price" in result.ambiguities
 
 
-async def test_real_ppfm_response_recovers_capitalization_without_guessing_price(make_extractor):
+async def test_real_ppfm_response_normalizes_price_and_preserves_literal_evidence(make_extractor):
     text = (
         "PPFM\n\nОписание\n\nКрутейшая арафатка, еще и от PPFM, бренд делал много крутых "
         "аксессуаров но этот один из лучших, прямиком из нулевых и прайма существования "
@@ -193,7 +247,7 @@ async def test_real_ppfm_response_recovers_capitalization_without_guessing_price
         description=[
             "Крутейшая арафатка", "от PPFM", "инверсированные звезды", "состояние: Хорошее",
         ],
-        price="65ОО Р",
+        price="65ОО Р", kind="unknown",
     )
     value.ambiguities = ["unknown_currency"]
     extractor = await make_extractor(lambda _: httpx.Response(200, json=completion(value)))
@@ -203,7 +257,8 @@ async def test_real_ppfm_response_recovers_capitalization_without_guessing_price
         "Крутейшая арафатка", "от PPFM", "Инверсированные звезды", "Состояние: Хорошее",
     )
     assert result.description == "\n".join(result.evidence.description)
-    assert result.price == Price(kind="unknown", raw="65ОО Р")
+    assert result.price == Price(kind="fixed", amount_minor="650000", currency="RUB", raw="65ОО Р")
+    assert result.evidence.price == "65ОО Р" and result.ambiguities == ()
 
 
 async def test_api_contract_and_source_instructions_are_kept_as_data(make_extractor):

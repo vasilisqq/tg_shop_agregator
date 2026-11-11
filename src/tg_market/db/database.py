@@ -22,6 +22,11 @@ class Database:
 
     @staticmethod
     def _configure_sqlite(connection, _record) -> None:
+        # Встроенный lower SQLite знает только ASCII; поиск каталога нужен и на русском.
+        connection.create_function(
+            "lower", 1, lambda value: value.lower() if value is not None else None,
+            deterministic=True,
+        )
         # SQLite требует включать проверку внешних ключей для каждого соединения отдельно.
         cursor = connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")

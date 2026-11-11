@@ -3,7 +3,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from tg_market.schemas.product import Currency, Price
+from tg_market.schemas.product import Currency, Price, PriceAmount
 from tg_market.schemas.types import TelegramID, UTCDateTime
 
 
@@ -18,6 +18,7 @@ class PriceQuote(BaseModel):
     on_request: bool = False
     raw: str | None = None
     issues: tuple[str, ...] = ()
+    alternatives: tuple[PriceAmount, ...] = ()
 
     def as_price(self, currency: Currency | None = None) -> Price:
         currency = self.currency or (currency if self.currency_inheritable else None)
@@ -28,6 +29,7 @@ class PriceQuote(BaseModel):
         if self.amount_minor is not None and currency is not None:
             return Price(
                 kind="fixed", amount_minor=self.amount_minor, currency=currency, raw=self.raw,
+                alternatives=self.alternatives,
             )
         return Price(kind="unknown", raw=self.raw)
 

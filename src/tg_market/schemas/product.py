@@ -11,6 +11,21 @@ Classification = Literal["product", "non_product", "multiple_products", "uncerta
 ExtractionStatus = Literal["pending", "processing", "done", "failed", "skipped"]
 
 
+class PriceAmount(BaseModel):
+    """Одна явно указанная сумма; другие валюты не вычисляются по курсу."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    amount_minor: str = Field(pattern=r"^(0|[1-9][0-9]{0,18})$")
+    currency: Currency
+
+    @model_validator(mode="after")
+    def validate_amount(self) -> Self:
+        if int(self.amount_minor) > 2**63 - 1:
+            raise ValueError("Цена не помещается в BIGINT")
+        return self
+
+
 class Price(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -18,6 +33,7 @@ class Price(BaseModel):
     amount_minor: str | None = Field(default=None, pattern=r"^(0|[1-9][0-9]{0,18})$")
     currency: Currency | None = None
     raw: str | None = None
+    alternatives: tuple[PriceAmount, ...] = ()
 
     @model_validator(mode="after")
     def validate_amount(self) -> Self:
@@ -26,9 +42,19 @@ class Price(BaseModel):
                 raise ValueError("Фиксированная цена требует сумму и валюту")
             if int(self.amount_minor) > 2**63 - 1:
                 raise ValueError("Цена не помещается в BIGINT")
-        elif self.amount_minor is not None:
+            currencies = [self.currency, *(amount.currency for amount in self.alternatives)]
+            if len(currencies) != len(set(currencies)):
+                raise ValueError("Для каждой валюты нужна одна цена")
+        elif self.amount_minor is not None or self.alternatives:
             raise ValueError("Неизвестная цена и цена по запросу не содержат сумму")
         return self
+
+    @property
+    def amounts(self) -> tuple[PriceAmount, ...]:
+        if self.kind != "fixed":
+            return ()
+        return (PriceAmount(amount_minor=self.amount_minor, currency=self.currency),
+                *self.alternatives)
 
 
 class TextEvidence(BaseModel):

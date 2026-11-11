@@ -12,8 +12,21 @@ from tg_market.parsing.text import _entity_text, availability_signal, parse_text
         ("2,5к руб.", "250000", "RUB"),
         ("USD 75", "7500", "USD"),
         ("1\u202f200 BYN", "120000", "BYN"),
+        ("65ОО Р", "650000", "RUB"),
+        ("65Oo р.", "650000", "RUB"),
+        ("6500p", "650000", "RUB"),
+        ("5.600₽", "560000", "RUB"),
+        ("1,500 ₽", "150000", "RUB"),
+        ("1.234.567 ₽", "123456700", "RUB"),
+        ("1,234,567.89 USD", "123456789", "USD"),
+        ("1.234.567,89 EUR", "123456789", "EUR"),
+        ("12 евро", "1200", "EUR"),
         ("$100", None, None),
-        ("1,500 ₽", None, "RUB"),
+        ("1,5000 ₽", None, "RUB"),
+        ("0.500 ₽", None, "RUB"),
+        ("1.50.000 ₽", None, "RUB"),
+        ("1.234.56 EUR", None, "EUR"),
+        ("1,500к ₽", None, "RUB"),
     ],
 )
 def test_money_candidates(text, amount, currency):
@@ -21,6 +34,11 @@ def test_money_candidates(text, amount, currency):
     assert len(candidates) == 1
     assert candidates[0]["amount_minor"] == amount
     assert candidates[0]["currency"] == currency
+
+
+@pytest.mark.parametrize("text", ["ООО руб.", "LOO EUR", "SKU65OO Р", "65ОО"])
+def test_lookalike_letters_are_only_normalized_inside_explicit_money(text):
+    assert parse_text(text)["price_candidates"] == []
 
 
 def test_multiple_prices_and_contacts_are_not_silently_selected():

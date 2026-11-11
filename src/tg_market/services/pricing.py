@@ -158,7 +158,9 @@ class PricingService:
             return PostPricing(base_price=base_price)
         if completed and post.data.get("classification") != "product":
             return PostPricing(base_price=base_price, issues=("non_product",))
-        currency, currency_source = None, None
+        currency = base_price.currency if base_price.kind == "fixed" \
+            and not base_price.alternatives else None
+        currency_source = None
         effective, source, issues = base_price, None, []
         for event in prices:
             quote = PriceQuote.model_validate(event.data)
@@ -168,12 +170,14 @@ class PricingService:
             if quote.amount_minor is not None and effective.kind == "unknown" and not issues:
                 issues.append("unknown_currency")
             if effective.kind == "fixed" and (quote.currency or event.kind == "original"):
-                currency, currency_source = effective.currency, source
+                # Ответ без валюты однозначен только после одной явной валюты лота.
+                currency = effective.currency if not effective.alternatives else None
+                currency_source = source if currency else None
         winner = prices[-1] if prices else None
         if winner is not None:
             for other in prices[:-1]:
-                if (other.data.get("amount_minor"), other.data.get("currency")) == (
-                    winner.data.get("amount_minor"), winner.data.get("currency"),
+                if PriceQuote.model_validate(other.data).model_dump(exclude={"raw"}) == (
+                    PriceQuote.model_validate(winner.data).model_dump(exclude={"raw"})
                 ):
                     continue
                 tied = as_utc(other.effective_at) == as_utc(winner.effective_at)
@@ -201,17 +205,22 @@ class PricingService:
                 effective = Price(kind="unknown")
             elif discount.status == "active" and effective.kind == "fixed":
                 terms = discount.terms
-                amount = Decimal(effective.amount_minor)
-                if terms.kind == "percent":
-                    amount *= (100 - Decimal(terms.percent)) / 100
-                elif terms.currency == effective.currency:
-                    amount -= Decimal(terms.amount_minor)
-                else:
+                if terms.kind == "amount" and not any(
+                    amount.currency == terms.currency for amount in effective.amounts
+                ):
                     issues.append("discount_currency_mismatch")
                 if not issues:
-                    rounded = max(0, int(amount.quantize(Decimal(1), ROUND_HALF_UP)))
+                    amounts = []
+                    for quoted in effective.amounts:
+                        amount = Decimal(quoted.amount_minor)
+                        if terms.kind == "percent":
+                            amount *= (100 - Decimal(terms.percent)) / 100
+                        elif quoted.currency == terms.currency:
+                            amount -= Decimal(terms.amount_minor)
+                        rounded = max(0, int(amount.quantize(Decimal(1), ROUND_HALF_UP)))
+                        amounts.append(quoted.model_copy(update={"amount_minor": str(rounded)}))
                     effective = effective.model_copy(update={
-                        "amount_minor": str(rounded),
+                        "amount_minor": amounts[0].amount_minor, "alternatives": tuple(amounts[1:]),
                     })
                     discount = discount.model_copy(update={"applied": True})
         return PostPricing(
