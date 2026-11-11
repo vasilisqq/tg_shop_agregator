@@ -125,9 +125,11 @@ class PostService:
         """Применить событие и обновить либо создать публикацию одной транзакцией."""
         async with self.database.transaction() as session:
             await ChannelRepository(session).get(item.channel_id, for_update=True)
+            # результат обработки поста
             result = await self.messages.ingest_in_session(session, item)
             await session.flush()
             posts = PostRepository(session)
+            # получаем пост
             row = await posts.get_for_message(item.channel_id, item.message_id, for_update=True)
             if row is None:
                 # Используем принятую версию источника: поздняя правка не должна вернуть

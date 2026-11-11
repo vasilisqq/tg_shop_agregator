@@ -19,12 +19,13 @@ from tg_market.telegram.references import resolve_channel
 
 logger = logging.getLogger(__name__)
 
-
+# класс для работы с командами rabbitMQ
 class CommandWorker:
     """FastStream получает команды и возвращает результат выполнения через RabbitMQ."""
 
     def __init__(self, client, *, photo_storage: S3Storage | None = None):
         self.client = client
+        # класс для управления телеграм функциями
         self.observer = Observer(
             self.client, channel_service=ChannelService(db), post_service=PostService(db),
             photo_storage=photo_storage,
@@ -34,9 +35,12 @@ class CommandWorker:
             COMMAND_QUEUE, ack_policy=AckPolicy.REJECT_ON_ERROR,
         )(self.process)
 
+    # старт воркера
     async def run(self) -> None:
         try:
+            # подключаюсь к брокеру
             await self.broker.connect()
+            # создание очередей
             await declare_command_queues(self.broker)
             await self.broker.start()
             logger.info("Смотритель ожидает команды RabbitMQ: %s", COMMAND_QUEUE.name)

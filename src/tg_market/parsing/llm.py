@@ -77,7 +77,9 @@ class ProductExtractor:
     def __init__(self, client: httpx.AsyncClient, settings: Settings):
         self.client = client
         self.settings = settings
+        # модель по которой я должен получить результат от нейросети
         self.schema = ProductDraft.model_json_schema()
+        # для валидации запросов, если поменяется промпт или модель
         self.parser_key = hashlib.sha256(json.dumps({
             "endpoint": settings.llm_base_url, "model": settings.llm_model,
             "prompt_version": PROMPT_VERSION, "prompt": SYSTEM_PROMPT, "schema": self.schema,

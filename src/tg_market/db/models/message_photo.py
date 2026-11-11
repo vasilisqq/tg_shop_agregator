@@ -20,6 +20,8 @@ class MessagePhoto(Base):
     channel_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     message_id: Mapped[int] = mapped_column(Integer, primary_key=True)
     id: Mapped[int] = mapped_column("photo_id", BigInteger, primary_key=True)
+    # по всей видимости позиция фотографии в альбоме
     position: Mapped[int] = mapped_column(Integer)
     # URL заполняется только после успешного PUT/HEAD именно этой фотографии в S3.
+    # ссылка на s3 фото
     url: Mapped[str | None] = mapped_column(Text)

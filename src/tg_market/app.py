@@ -20,6 +20,9 @@ from tg_market.telegram.client import open_client
 async def run() -> None:
     """Открыть смотритель с начальной сверкой, live-обновлениями и командами RabbitMQ."""
     try:
+        # открываю s3 соединение,
+        # класс соединение с llm,
+        # telegram клиента
         async with (
             open_storage(settings) as storage,
             open_extractor(settings) as extractor,
@@ -60,10 +63,13 @@ async def _run_until_stopped() -> None:
 
 def main() -> None:
     try:
+        # настройка логера
         logging.basicConfig(
             level=settings.log_level, format="%(asctime)s %(levelname)s %(message)s"
         )
+        # логер для телетона ограничиваю, чтобы не спамил
         logging.getLogger("telethon").setLevel(logging.WARNING)
+        # запуск смотрителя
         asyncio.run(_run_until_stopped())
     except (KeyboardInterrupt, asyncio.CancelledError):
         print("\nПриложение остановлено.")

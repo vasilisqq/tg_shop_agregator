@@ -90,6 +90,7 @@ class Observer:
         await self.channel_service.register(channel_id, channel.title, channel.username)
         return channel_id
 
+    # обработка сообщения
     async def capture(self, item: Message, *, create_post: bool = False):
         result, post_id = await self.post_service.capture(item, create_post=create_post)
         if result.applied and result.reason != "refreshed":
@@ -110,10 +111,12 @@ class Observer:
             )
         return result
 
+    # функция обработки колбеков
     async def _dispatch_update(self, update) -> None:
         # Поздний callback после остановки уже не должен обращаться к БД или S3.
         if self.failure is None or self.failure.done():
             return
+        # создается фоновая задача для обработки
         task = asyncio.create_task(self.on_update(update), name="telegram-update")
         self._update_tasks.add(task)
         try:
@@ -133,11 +136,16 @@ class Observer:
                 raise
 
     async def _on_update(self, update) -> None:
+        # если сообщение удалено
         if isinstance(update, types.UpdateDeleteChannelMessages):
+            # получаем id канала с -
             channel_id = utils.get_peer_id(types.PeerChannel(update.channel_id))
+            # получаю сущность канала
             if await self.channel_service.get(channel_id) is None:
                 return
+            # цикл по удаленным сообщениям
             for message_id in update.messages:
+                # получаю сущность удаляемого сообщения (зачем?)
                 await self.capture(deletion(channel_id, message_id, origin="live_delete",
                                             pts=update.pts))
         elif isinstance(update, (types.UpdateNewChannelMessage, types.UpdateEditChannelMessage)):
@@ -455,6 +463,7 @@ class Observer:
         if self.failure is not None:
             raise RuntimeError("Наблюдатель уже запущен")
         self.failure = asyncio.get_running_loop().create_future()
+        # подписка на колбеки
         builder = events.Raw(types=(
             types.UpdateNewChannelMessage, types.UpdateEditChannelMessage,
             types.UpdateDeleteChannelMessages,

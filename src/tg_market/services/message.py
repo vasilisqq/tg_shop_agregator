@@ -44,6 +44,7 @@ class MessageService:
             return IngestResult(False, "tombstone")
         source_at = as_utc(item.source_at) if item.source_at else None
         previous_source_at = as_utc(row.source_at) if row.source_at else None
+        # пост точно такой же 
         same_content = cls._same_content(row, item)
         if (
             not item.deleted and same_content and source_at == previous_source_at
@@ -85,26 +86,32 @@ class MessageService:
     async def ingest_in_session(self, session: AsyncSession, item: MessageData) -> IngestResult:
         """Применить снимок в транзакции вызывающего сервиса, в том числе целого альбома."""
         messages = MessageRepository(session)
+        # получаю сущность сообщения
         row = await messages.get(item.channel_id, item.message_id, for_update=True)
         decision = self._decision(row, item)
+        # получаю фото из поста, который хранится в базе данных
         existing = {photo.id: photo for photo in row.photos} if row is not None else {}
         if row is not None and not row.deleted:
             # Загрузка независима от версии текста и позиции фото. Даже запоздалый
             # снимок может заполнить URL оставшегося в текущей версии photo_id.
             for photo in item.photos:
                 if photo.id in existing and photo.url is not None:
-                    existing[photo.id].url = photo.url
+                    existing[photo.id].url = photo.url 
+        # если решение не принято
         if not decision.applied:
             return decision
         if row is None:
+            # создаем новый объект сообщения
             row = Message(
                 channel_id=item.channel_id, message_id=item.message_id,
                 deleted=False, text="", photos=[],
                 last_origin=item.origin, observed_at=item.observed_at,
             )
             session.add(row)
+        # сохраняем время получения поста
         row.observed_at = max(as_utc(row.observed_at), item.observed_at)
         row.last_pts = max(row.last_pts or 0, item.pts or 0) or None
+        # если не равно обновить или чота
         if decision.reason != "refreshed" or item.read_started_at:
             # Даже одинаковый RPC-снимок закрывает возможность применить запоздалую
             # live-правку из той же секунды без новой сверки.

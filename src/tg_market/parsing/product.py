@@ -66,11 +66,14 @@ class ProductDraft(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
+    # поле классификатор для определения какого рода пост я получил
     classification: Classification
     title: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(max_length=4)
     description: list[Quote] = Field(max_length=8)
     size: Annotated[str, Field(min_length=1, max_length=200)] | None
+    # тип цены
     price: PriceMention
+    # какие то неточности из изходного сообщения
     ambiguities: list[Annotated[str, Field(pattern=r"^[a-z_]{1,64}$")]] = Field(max_length=16)
 
 
