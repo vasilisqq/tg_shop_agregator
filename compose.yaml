@@ -1,6 +1,6 @@
-service:
+services:
   rabbitmq:
-    image: rabbitmq:4.3-managment-alpine
+    image: rabbitmq:4.3-management-alpine
     hostname: rabbitmq
     environment:
       RABBITMQ_DEFAULT_USER: tg_market
@@ -12,9 +12,9 @@ service:
       - rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
-      interval: 5s
-      timeout: 5s
-      retries: 12
+      interval: 10s
+      timeout: 10s
+      retries: 3
       start_period: 10s
     restart: unless-stopped
 

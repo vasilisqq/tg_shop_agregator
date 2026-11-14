@@ -19,13 +19,15 @@ class Settings(BaseSettings):
 
     RABBITMQ_DEFAULT_USER: str
     RABBITMQ_DEFAULT_PASS: str
-    RABBITMQ_HOST: str
-    RABBITMQ_PORT: int
+    RABBITMQ_HOST: str = "127.0.0.1"
+    RABBITMQ_PORT: int = 5672
 
     @property
     def rabbitmq_url(self):
-        return f"amqp://{self.RABBITMQ_DEFAULT_USER}:\
-            {self.RABBITMQ_DEFAULT_PASS}@\
-                {self.RABBITMQ_HOST}:{self.RABBITMQ_PORT}/"
+        return (
+            f"amqp://{self.RABBITMQ_DEFAULT_USER}:"
+            f"{self.RABBITMQ_DEFAULT_PASS}@"
+            f"{self.RABBITMQ_HOST}:{self.RABBITMQ_PORT}/"
+        )
 
 settings = Settings()    

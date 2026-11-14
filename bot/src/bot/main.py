@@ -5,6 +5,56 @@ import logging
 from aiogram.filters import CommandStart
 from aiogram.types import Message
 from aiogram.filters import Command, CommandObject
+from broker import send_command, broker
+import asyncio
+import logging
+
+from typing import Callable, Awaitable, TypeVar
+from aiogram.exceptions import TelegramNetworkError
+
+logger = logging.getLogger(__name__)
+
+
+
+T = TypeVar("T")
+
+
+async def telegram_retry(
+    operation: Callable[[], Awaitable[T]],
+    max_delay: int = 60,
+) -> T:
+    """
+    Повторяет Telegram API запрос при сетевых ошибках.
+
+    Задержка увеличивается:
+    2 → 4 → 8 → 16 → 32 → 60 секунд.
+
+    Повторяет попытки бесконечно, пока запрос не выполнится
+    или пока процесс не будет остановлен.
+    """
+
+    delay = 2
+
+    while True:
+        try:
+            # Выполняем переданную операцию
+            return await operation()
+
+        except (TelegramNetworkError, asyncio.TimeoutError, OSError) as e:
+            logger.warning(
+                "Telegram API недоступен: %s. "
+                "Повторная попытка через %s сек.",
+                e,
+                delay,
+            )
+
+            # Ждём перед повторной попыткой
+            await asyncio.sleep(delay)
+
+            # Увеличиваем задержку, но не больше max_delay
+            delay = min(delay * 2, max_delay)
+
+
 
 bot = Bot(settings.TG_BOT_TOKEN)
 dp = Dispatcher()
@@ -12,7 +62,8 @@ dp = Dispatcher()
 @dp.message(Command("ping"))
 async def check_observer(message: Message):
     await message.answer("проверка парсера")
-    #TODO проверка парсера
+    answer = await send_command("ping")
+    await message.answer(answer)
 
 
 @dp.message(Command("join"))
@@ -80,7 +131,8 @@ async def command_start_handler(message: Message) -> None:
 
 async def main():
     logging.basicConfig(level=logging.INFO)
-    await bot.delete_webhook()
+    await broker.connect()
+    await telegram_retry(bot.delete_webhook)
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
