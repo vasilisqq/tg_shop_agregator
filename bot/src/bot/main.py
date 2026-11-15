@@ -1,6 +1,7 @@
 import asyncio
 import logging
-from bot.src.bot.bot import start_bot
+
+from bot import start_bot
 from broker import broker
 
 

@@ -19,17 +19,3 @@ class TelegramClientService:
         except:
             return "Ошибка доступа к сессии telegram (сам сервис в порядке)"
         
-
-    async def join_channel(self, channel_username:str):
-        try:
-            channel = await self.client.get_entity(channel_username)
-            await self.client(
-                GetParticipantRequest(
-                    channel=channel,
-                    participant=InputPeerSelf()))
-            return "воркер уже подписан на этот канал"
-        except ValueError:
-            return "такого канала не существует"
-        except errors.UserNotParticipantError:
-            await self.client(JoinChannelRequest(channel))
-            return "воркер успешно подписался"

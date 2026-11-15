@@ -41,7 +41,7 @@ registry = CommandRegistry()
 broker = RabbitBroker(
     settings.rabbitmq_url,
     default_channel=Channel(prefetch_count=1, on_return_raises=True),
-    timeout=10,
+    timeout=30,
 )
 
 async def send_command(command: QueueRequest) -> str:

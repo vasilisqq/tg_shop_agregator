@@ -82,7 +82,7 @@ async def join_channel(message: Message, command: CommandObject):
         return
     # Сохранение истории может занять много времени; сразу подтверждаем получение команды.
     await message.answer("Проверяю подключение к каналу…")
-    await send_command(QueueRequest(command="join", entity=args[0]))
+    answer = await send_command(QueueRequest(command="join", entity=args[0]))
     # try:
     #     # response = await request_command(
     #     #     bot_settings, "join_channel", payload={"channel": args[0]},
@@ -123,7 +123,7 @@ async def join_channel(message: Message, command: CommandObject):
     #             response.command_id,
     #         )
     #         text = "Смотритель вернул некорректный результат подписки."
-    await message.answer("работает")
+    await message.answer(answer)
 
 
 @dp.message(CommandStart())
