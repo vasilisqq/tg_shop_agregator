@@ -43,3 +43,6 @@ class Broker:
         elif data.command == "leave":
             return await self.channel_service.leave_channel(data.entity)
         return "Неизвестная команда"
+    
+    async def stop(self):
+        await self.broker.stop()
