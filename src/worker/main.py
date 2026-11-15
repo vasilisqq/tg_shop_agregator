@@ -12,7 +12,7 @@ async def main():
         try:
             await asyncio.Event().wait()
         except CancelledError:
-            print("\nОстанавливаем брокер...")
+            print("\nОстанавливаем воркер...")
             await broker.stop()
             
 

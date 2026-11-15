@@ -13,6 +13,8 @@ from worker.db import get_db
 from worker.exceptions import *
 from worker.repositories.channel_repo import ChannelRepository
 
+import asyncio
+from worker.observer import synchronize_channel
 
 def with_channel_repo(func):
     @wraps(func)
@@ -41,16 +43,17 @@ class ChannelService:
             raise ChannelNotFoundError("Канал не найден")
 
         if not isinstance(channel, Channel):
-            raise NotAChannelError("Указана не канал или супергруппа")
+            raise NotAChannelError("Указан не канал")
 
         try:
             await self.client(
                 GetParticipantRequest(channel=channel, participant=InputPeerSelf())
             )
-            raise AlreadySubscribedError("Воркер уже подписан")
+            raise AlreadySubscribedError("Воркер уже подписан на этот канал")
         except errors.UserNotParticipantError:
             try:
                 await self.client(JoinChannelRequest(channel))
+
             except errors.RPCError as e:
                 raise TelegramOperationError(f"Не удалось вступить в канал: {e}") from e
 
@@ -59,7 +62,7 @@ class ChannelService:
             channel.title,
             channel.username,
         )
-
+        asyncio.create_task(synchronize_channel(self.client, channel))
         return "Воркер успешно подписался"
 
     @with_channel_repo

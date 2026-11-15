@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import SecretStr
 
 
 class Settings(BaseSettings):
@@ -28,6 +29,10 @@ class Settings(BaseSettings):
     POSTGRES_USER: str
     POSTRES_PASSWORD: str
     POSTGRES_DATABASE: str
+
+    LLM_API_KEY: SecretStr
+    LLM_BASE_URL: str
+    LLM_MODEL: str
 
     @property
     def rabbitmq_url(self):
