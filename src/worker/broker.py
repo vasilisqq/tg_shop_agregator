@@ -1,9 +1,12 @@
-from faststream.rabbit import RabbitBroker, Channel
-from worker.config import settings
-from worker.schemas.queue_schemas import QueueRequest
-from worker.services.telegram_client_service import TelegramClientService
-from worker.services.channel_service import ChannelService
+from faststream.rabbit import Channel, RabbitBroker
 from telethon import TelegramClient
+
+from worker.config import settings
+from worker.exceptions import *
+from worker.schemas.queue_schemas import QueueRequest
+from worker.services.channel_service import ChannelService
+from worker.services.telegram_client_service import TelegramClientService
+
 
 class Broker:
     def __init__(self, client: TelegramClient):
@@ -21,12 +24,22 @@ class Broker:
     async def start(self):
         await self.broker.start()
 
-
-    async def _handle_command(self, data:QueueRequest):
+    async def _handle_command(self, data: QueueRequest):
         if data.command == "ping":
-            return await self.client_service.check_connection()
+            await self.client_service.check_connection()
         elif data.command == "join":
-            return await self.channel_service.join_channel(data.entity)
-        return "Неизвестная команда"
-    
+            try:
+                return await self.channel_service.join_channel(data.entity)
+            except (
+                ChannelNotFoundError,
+                NotAChannelError,
+                AlreadySubscribedError,
+                TelegramOperationError,
+            ) as e:
+                return str(e)
+            except:
+                return "Неизвестная ошибка"
 
+        elif data.command == "leave":
+            return await self.channel_service.leave_channel(data.entity)
+        return "Неизвестная команда"

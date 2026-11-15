@@ -1,3 +1,5 @@
 .venv/
 /data
 .env
+/.ruff_cache
+/__pycache__

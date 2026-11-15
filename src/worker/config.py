@@ -1,15 +1,15 @@
-from pydantic_settings import BaseSettings, SettingsConfigDict
 from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
         env_ignore_empty=True,
         extra="ignore",
-        hide_input_in_errors=True
+        hide_input_in_errors=True,
     )
 
     TG_API_ID: str
@@ -36,7 +36,7 @@ class Settings(BaseSettings):
             f"{self.RABBITMQ_DEFAULT_PASS}@"
             f"{self.RABBITMQ_HOST}:{self.RABBITMQ_PORT}/"
         )
-    
+
     @property
     def database_url(self):
         return (
@@ -46,4 +46,5 @@ class Settings(BaseSettings):
             f"{self.POSTGRES_DATABASE}"
         )
 
-settings = Settings()    
+
+settings = Settings()

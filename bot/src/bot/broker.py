@@ -1,8 +1,10 @@
-from faststream.rabbit import RabbitBroker, Channel
+import hashlib
+import json
+
+from faststream.rabbit import Channel, RabbitBroker
+
 from worker.config import settings
 from worker.schemas.queue_schemas import QueueRequest
-import json
-import hashlib
 
 
 class CommandRegistry:
@@ -43,6 +45,7 @@ broker = RabbitBroker(
     default_channel=Channel(prefetch_count=1, on_return_raises=True),
     timeout=30,
 )
+
 
 async def send_command(command: QueueRequest) -> str:
 

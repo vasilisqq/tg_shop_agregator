@@ -1,7 +1,7 @@
-from telethon import TelegramClient
-from filelock import FileLock, Timeout
-
 from contextlib import asynccontextmanager
+
+from filelock import FileLock, Timeout
+from telethon import TelegramClient
 
 from worker.config import settings
 
@@ -18,11 +18,15 @@ async def open_client():
     try:
         lock.acquire(timeout=0)
     except Timeout:
-        raise ValueError("Эта MTProto-сессия уже используется другим процессом") from None
+        raise ValueError(
+            "Эта MTProto-сессия уже используется другим процессом"
+        ) from None
     client = None
     try:
         client = TelegramClient(
-            str(path), settings.TG_API_ID, settings.TG_API_HASH,
+            str(path),
+            settings.TG_API_ID,
+            settings.TG_API_HASH,
             # Live-приём включает Observer.run после регистрации обработчиков.
             # receive_updates=False,
             # sequential_updates=True,
@@ -32,7 +36,7 @@ async def open_client():
             # request_retries=5,
             # raise_last_call_error=True,
             connection_retries=5,
-            flood_sleep_threshold=60
+            flood_sleep_threshold=60,
         )
         path.chmod(0o600)
         await client.start()

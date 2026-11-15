@@ -1,9 +1,8 @@
+import asyncio
 
-import asyncio 
-
-from worker.session import open_client
 from worker.broker import Broker
-from faststream import FastStream
+from worker.session import open_client
+
 
 async def main():
     async with open_client() as client:
@@ -12,6 +11,6 @@ async def main():
         await broker.start()
         await asyncio.Event().wait()
 
+
 if __name__ == "__main__":
     asyncio.run(main())
-

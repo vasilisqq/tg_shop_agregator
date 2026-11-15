@@ -1,8 +1,9 @@
 import asyncio
 import logging
 
-from bot import start_bot
 from broker import broker
+
+from bot import start_bot
 
 
 async def main():
