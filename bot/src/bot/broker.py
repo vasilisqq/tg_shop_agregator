@@ -1,6 +1,41 @@
-from faststream import FastStream
 from faststream.rabbit import RabbitBroker, Channel
 from worker.config import settings
+from worker.schemas.queue_schemas import QueueRequest
+import json
+import hashlib
+
+
+class CommandRegistry:
+    def __init__(self):
+        # Команды, которые уже отправлены в RabbitMQ
+        # и ещё не завершили обработку.
+        self.processing: set[str] = set()
+
+    def _get_hash(self, command: QueueRequest) -> str:
+        data = command.model_dump(mode="json")
+        payload = json.dumps(
+            data,
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def register(self, command: QueueRequest) -> bool:
+        hash = self._get_hash(command)
+        # Если команда уже выполняется — отклоняем повтор.
+        if hash in self.processing:
+            return False
+
+        self.processing.add(hash)
+        return True
+
+    def unregister(self, command: str) -> None:
+        hash = self._get_hash(command)
+        self.processing.discard(hash)
+
+
+registry = CommandRegistry()
 
 
 broker = RabbitBroker(
@@ -9,21 +44,21 @@ broker = RabbitBroker(
     timeout=10,
 )
 
-async def send_command(command:str) -> str:
-  async with broker:
+async def send_command(command: QueueRequest) -> str:
+
+    # Проверяем, выполняется ли уже такая команда.
+    if not registry.register(command):
+        return None
     try:
-        answer = await broker.request(
-            command, queue='queue', timeout=10
+        response = await broker.request(
+            command,
+            queue="queue",
+            timeout=10,
         )
-        if answer.body:
-            return "Воркер подключен"
-        else:
-           return "Воркер не залогинен или не работает"
+        return response.body
     except TimeoutError:
-       return "Воркер не отвечает"
-
-
-# @broker.subscriber("send_to_bot")
-# async def _handle_command(data:str):
-#     if data == "pong":
-#         print("pong")
+        return "Воркер не отвечает"
+    finally:
+        # Освобождаем команду после получения ответа
+        # или ошибки запроса.
+        registry.unregister(command)

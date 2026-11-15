@@ -1,6 +1,7 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pathlib import Path
 
+
 class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(
@@ -22,12 +23,27 @@ class Settings(BaseSettings):
     RABBITMQ_HOST: str = "127.0.0.1"
     RABBITMQ_PORT: int = 5672
 
+    POSTGRES_HOST: str
+    POSTGRES_PORT: int
+    POSTGRES_USER: str
+    POSTRES_PASSWORD: str
+    POSTGRES_DATABASE: str
+
     @property
     def rabbitmq_url(self):
         return (
             f"amqp://{self.RABBITMQ_DEFAULT_USER}:"
             f"{self.RABBITMQ_DEFAULT_PASS}@"
             f"{self.RABBITMQ_HOST}:{self.RABBITMQ_PORT}/"
+        )
+    
+    @property
+    def database_url(self):
+        return (
+            f"postgresql+asyncpg://{self.POSTGRES_USER}:"
+            f"{self.POSTRES_PASSWORD}@"
+            f"{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/"
+            f"{self.POSTGRES_DATABASE}"
         )
 
 settings = Settings()    

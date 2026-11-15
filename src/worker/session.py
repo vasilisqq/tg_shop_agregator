@@ -32,6 +32,7 @@ async def open_client():
             # request_retries=5,
             # raise_last_call_error=True,
             connection_retries=5,
+            flood_sleep_threshold=60
         )
         path.chmod(0o600)
         await client.start()

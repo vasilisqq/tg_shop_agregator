@@ -1,10 +1,13 @@
 from faststream.rabbit import RabbitBroker, Channel
 from worker.config import settings
-
+from worker.schemas.queue_schemas import QueueRequest
+from worker.services.telegram_client_service import TelegramClientService
+from telethon import TelegramClient
 
 class Broker:
-    def __init__(self, client):
+    def __init__(self, client: TelegramClient):
         self.client = client
+        self.client_service = TelegramClientService(client)
         self.broker = RabbitBroker(
             settings.rabbitmq_url,
             default_channel=Channel(prefetch_count=1, on_return_raises=True),
@@ -13,16 +16,15 @@ class Broker:
 
         self.broker.subscriber("queue")(self._handle_command)
 
-    async def _handle_command(self, data:str):
-        if data == "ping":
-            return await self._check_connection()
-    
-
-    async def _check_connection(self):
-        await self.client.get_me()
-        return True
-
     async def start(self):
         await self.broker.start()
-        await self.broker.connect()
+
+
+    async def _handle_command(self, data:QueueRequest):
+        if data.command == "ping":
+            return await self.client_service.check_connection()
+        elif data.command == "join":
+            return await self.client_service.join_channel(data.entity)
+        return "Неизвестная команда"
+    
 
