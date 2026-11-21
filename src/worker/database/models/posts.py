@@ -1,0 +1,21 @@
+import uuid
+
+from sqlalchemy import UUID, ForeignKey, Text
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from .base import Base
+
+
+class Post(Base):
+    __tablename__ = "posts"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
+    # grouped_id: Mapped[int] = mapped_column(BigInteger)
+    channel_id: Mapped[int] = mapped_column(ForeignKey("channels.id"))
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    price: Mapped[str] = mapped_column(Text, nullable=False)
+    size: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    seller: Mapped[str] = mapped_column(Text, nullable=False)
+    messages: Mapped[list["Message"]] = relationship(back_populates="post")

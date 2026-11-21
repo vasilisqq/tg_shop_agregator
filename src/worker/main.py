@@ -14,7 +14,6 @@ async def main():
         except CancelledError:
             print("\nОстанавливаем воркер...")
             await broker.stop()
-            
 
 
 if __name__ == "__main__":

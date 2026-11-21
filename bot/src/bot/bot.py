@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
 from aiogram import Bot, Dispatcher
-from aiogram.exceptions import TelegramNetworkError
+from aiogram.exceptions import TelegramNetworkError, TelegramServerError
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import Message
 from broker import send_command
@@ -39,7 +39,7 @@ async def telegram_retry(
             # Выполняем переданную операцию
             return await operation()
 
-        except (TimeoutError, TelegramNetworkError, OSError) as e:
+        except (TimeoutError, TelegramNetworkError, OSError, TelegramServerError) as e:
             logger.warning(
                 "Telegram API недоступен: %s. Повторная попытка через %s сек.",
                 e,

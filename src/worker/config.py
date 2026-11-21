@@ -1,7 +1,7 @@
 from pathlib import Path
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -33,6 +33,14 @@ class Settings(BaseSettings):
     LLM_API_KEY: SecretStr
     LLM_BASE_URL: str
     LLM_MODEL: str
+    VISION_MODEL: str
+
+    S3_ACCESS_KEY_ID: str
+    S3_SECRET_ACCESS_KEY: str
+    S3_ENDPOINT_URL: str
+    S3_REGION: str
+    S3_BUCKET: str
+    S3_PUBLIC_BASE_URL: str
 
     @property
     def rabbitmq_url(self):
