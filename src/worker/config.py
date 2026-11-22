@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     LLM_API_KEY: SecretStr
     LLM_BASE_URL: str
     LLM_MODEL: str
+
+    VISION_API_KEY: SecretStr
+    VISION_BASE_URL: str
     VISION_MODEL: str
 
     S3_ACCESS_KEY_ID: str

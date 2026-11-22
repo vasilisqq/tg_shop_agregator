@@ -7,7 +7,7 @@ from worker.llm import analyze_images, analyze_text
 from worker.s3 import s3_put_image
 from worker.schemas.messages import MessageSnap
 from worker.services.post_service import PostService
-from worker.services.post_service import MessageService as Ms
+from worker.services.message_service import MessageService as Ms
 from worker.services.telegram_client_service import TelegramClientService
 from worker.db import get_db
 
@@ -60,7 +60,7 @@ class Observer:
                     if msg.image
                 )
             )
-            analyzed_images = await analyze_images(None)
+            analyzed_images = await analyze_images(medias)
 
             for i in range(len(analyzed_images.image_numbers)):
                 current_number_photo = analyzed_images.image_numbers[i] - 1

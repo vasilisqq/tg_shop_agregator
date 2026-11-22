@@ -18,15 +18,10 @@ async def request_llm(
     user_content: list | str,
     response_model: type[BaseModel],
     max_attempts: int = 3,
+    **kwargs
 ) -> BaseModel:
 
-    async with httpx.AsyncClient(
-        base_url=settings.LLM_BASE_URL,
-        headers={
-            "Authorization": (f"Bearer {settings.LLM_API_KEY.get_secret_value()}")
-        },
-        timeout=60,
-    ) as client:
+    async with httpx.AsyncClient(**kwargs) as client:
         schema = response_model.model_json_schema()
 
         for attempt in range(1, max_attempts + 1):
@@ -34,7 +29,7 @@ async def request_llm(
                 response = await client.post(
                     "chat/completions",
                     json={
-                        "model": settings.LLM_MODEL,
+                        "model": model,
                         "messages": [
                             {
                                 "role": "system",
@@ -147,16 +142,16 @@ async def request_llm(
 
 # ЭТАП 1. Анализируем только текст
 async def analyze_text(text: str) -> TextAnalysis:
-    return TextAnalysis(
-        text_type="cloth_description",
-        brand="AllSaints",
-        name="Allsaints зипка",
-        description="описание Allsaints зипка",
-        price="1234 R",
-        size="XL",
-        measures="",
-        sailer="@serenity",
-    )
+    # return TextAnalysis(
+    #     text_type="cloth_description",
+    #     brand="AllSaints",
+    #     name="Allsaints зипка",
+    #     description="описание Allsaints зипка",
+    #     price="1234 R",
+    #     size="XL",
+    #     measures="",
+    #     sailer="@serenity",
+    # )
 
     instructions = text_instruction()
 
@@ -165,6 +160,11 @@ async def analyze_text(text: str) -> TextAnalysis:
         instructions=instructions,
         user_content=text,
         response_model=TextAnalysis,
+        base_url=settings.LLM_BASE_URL,
+        headers={
+            "Authorization": (f"Bearer {settings.LLM_API_KEY.get_secret_value()}")
+        },
+        timeout=60,
     )
 
     return result
@@ -235,6 +235,11 @@ async def analyze_images(images: list[str]) -> ImageAnalysis:
             instructions=current_instructions,
             user_content=user_content,
             response_model=ImageAnalysis,
+            base_url=settings.VISION_BASE_URL,
+            headers={
+                "Authorization": (f"Bearer {settings.VISION_API_KEY.get_secret_value()}")
+            },
+            timeout=60,
         )
 
         invalid_numbers = [
