@@ -17,5 +17,6 @@ class Post(Base):
     price: Mapped[str] = mapped_column(Text, nullable=False)
     size: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
-    seller: Mapped[str] = mapped_column(Text, nullable=False)
+    seller: Mapped[str] = mapped_column(Text, nullable=False) 
+    brand: Mapped[str] = mapped_column(Text, nullable=True, default=None)
     messages: Mapped[list["Message"]] = relationship(back_populates="post")
