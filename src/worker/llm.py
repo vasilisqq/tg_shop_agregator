@@ -7,6 +7,8 @@ from pydantic import BaseModel, ValidationError
 from worker.config import settings
 from worker.schemas.analysis import *
 from worker.utils.ai.imstructions import *
+from worker.db import get_db
+from worker.services.category_service import Category_service
 
 logger = logging.getLogger(__name__)
 
@@ -179,8 +181,19 @@ async def analyze_images(images: list[str]) -> ImageAnalysis:
             image_numbers=[1, 2],
         )
 
+    async with get_db() as session:
+        service = Category_service(session)
+        categories = await service.get_leaf_categories()
+
+    # category_ids = tuple(category.id for category in categories)
+    # CategoryLiteral = Literal.__getitem__(category_ids)
+    #     ClothingAnalysisDynamic = create_model(
+    #     "ClothingAnalysisDynamic",
+    #     __base__=ImageAnalysis,
+    #     category_id=(CategoryLiteral, ...),
+    # )
     total_images = len(images)
-    instructions = image_instruction(total_images)
+    instructions = image_instruction(total_images, categories)
 
     # Формируем multimodal content.
     user_content = [

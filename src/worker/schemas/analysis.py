@@ -36,22 +36,10 @@ class TextAnalysis(BaseModel):
 class ImageAnalysis(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    clothes_type: Literal[
-        "",
-        "зипка",
-        "куртка",
-        "футболка",
-        "лонгслив",
-        "худи",
-        "джинсы",
-        "сумка",
-        "аксессуар",
-        "свитер",
-        "шапка",
-    ] = Field(
+    clothes_type: int = Field(
         description=(
             "Тип одежды, определённый исключительно по фотографиям. "
-            "Если невозможно определить — пустая строка."
+            "Если невозможно определить — 0"
         )
     )
 
