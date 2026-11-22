@@ -32,3 +32,6 @@ class ChannelService:
         )
 
         return "воркер отписался от канала"
+    
+    async def change_watermark(self, channel_id: int, message_id: int):
+        await self.channel_repository.change_watermark(channel_id, message_id)

@@ -28,3 +28,9 @@ class ChannelRepository:
     async def disactivate_channel(self, channel_id):
         stmt = update(Channel).where(Channel.id == channel_id).values(is_active=False)
         await self.db.execute(stmt)
+
+    async def change_watermark(self, channel_id: int, watermark: int):
+        stmt = update(Channel).where(Channel.id == channel_id).values(
+            high_watermark = watermark
+        )
+        await self.db.execute(stmt)
