@@ -14,21 +14,21 @@ class TextAnalysis(BaseModel):
         "sold",
     ]
 
-    brand: str = Field(description="Бренд из текста. Если не указан — пустая строка.")
-    name: str = Field(
+    brand: str | None = Field(description="Бренд из текста. Если не указан — пустая строка.")
+    name: str | None = Field(
         description="Название товара из текста. Если не указано — пустая строка. Обычно это первая строка до '/n'"
     )
-    description: str = Field(
+    description: str | None = Field(
         description="Описание товара из текста. Если отсутствует — пустая строка."
     )
-    price: str = Field(
+    price: str | None = Field(
         description="Цена из текста с исходной валютой. Если не указана — пустая строка."
     )
-    size: str = Field(description="Размер из текста. Если не указан — пустая строка.")
-    measures: str = Field(
+    size: str | None = Field(description="Размер из текста. Если не указан — пустая строка.")
+    measures: str | None = Field(
         description="Замеры из текста. Если отсутствуют — пустая строка."
     )
-    sailer: str = Field(
+    sailer: str | None = Field(
         description="Контакт продавца: ссылка или @username. Если отсутствует — пустая строка."
     )
 
@@ -49,3 +49,16 @@ class ImageAnalysis(BaseModel):
             "Нумерация начинается с 1. Если подходящих фотографий нет — []."
         )
     )
+
+
+class TextTypeClassification(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    text_type: Literal[
+        "sold",
+        "sale",
+        "price",
+        "cloth_description",
+        "other",
+        "multiple_clothes"
+    ] = Field(description="Тип Telegram-публикации.")

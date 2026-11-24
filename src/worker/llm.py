@@ -14,6 +14,9 @@ logger = logging.getLogger(__name__)
 
 
 # Общая функция для отправки запроса к Groq
+import time  # <--- добавить в импорты вверху файла
+
+
 async def request_llm(
     model: str,
     instructions: str,
@@ -28,10 +31,12 @@ async def request_llm(
 
         for attempt in range(1, max_attempts + 1):
             try:
+                t0 = time.perf_counter()  # <--- засекаем время ДО запроса
                 response = await client.post(
                     "chat/completions",
                     json={
                         "model": model,
+                        "temperature": 0.1,  # <--- вставляем сюда
                         "messages": [
                             {
                                 "role": "system",
@@ -52,10 +57,11 @@ async def request_llm(
                         },
                     },
                 )
+                elapsed = time.perf_counter() - t0  # <--- считаем сколько занял запрос
 
                 if response.is_error:
                     logger.error(
-                        "Groq API error: %s, %s",
+                        "LLM API error: %s, %s",
                         response.status_code,
                         response.text[:2000],
                     )
@@ -63,6 +69,13 @@ async def request_llm(
                 response.raise_for_status()
 
                 result = response.json()
+                usage = result.get("usage", {})
+                logger.info(  # <--- выводим реальное время
+                    "LLM timing (%s): %.2fs, tokens=%s",
+                    model,
+                    elapsed,
+                    usage.get("completion_tokens", 0),
+                )
                 message = result["choices"][0]["message"]
                 content = message.get("content")
 
@@ -78,7 +91,7 @@ async def request_llm(
                 delay = min(2**attempt, 30)
 
                 logger.warning(
-                    "Ошибка соединения с Groq: %s. Попытка %s/%s. Повтор через %s сек.",
+                    "Ошибка соединения с API: %s. Попытка %s/%s. Повтор через %s сек.",
                     e,
                     attempt,
                     max_attempts,
@@ -90,16 +103,19 @@ async def request_llm(
             except httpx.HTTPStatusError as e:
                 status = e.response.status_code
 
-                error_data = e.response.json().get("error", {})
+                try:
+                    error_data = e.response.json().get("error", {})
+                except ValueError:
+                    error_data = {}
                 error_code = error_data.get("code")
 
-                # Groq не смог сформировать JSON.
+                # API не смог сформировать JSON.
                 if status == 400 and error_code == "json_validate_failed":
                     if attempt == max_attempts:
                         raise
 
                     logger.warning(
-                        "Groq не смог сформировать JSON. "
+                        "API не смог сформировать JSON. "
                         "Попытка %s/%s. failed_generation=%s",
                         attempt,
                         max_attempts,
@@ -119,7 +135,7 @@ async def request_llm(
                 delay = min(2**attempt, 30)
 
                 logger.warning(
-                    "Временная ошибка Groq HTTP %s. Повтор через %s сек.",
+                    "Временная ошибка API HTTP %s. Повтор через %s сек.",
                     status,
                     delay,
                 )
@@ -140,6 +156,22 @@ async def request_llm(
                 await asyncio.sleep(1)
 
     raise RuntimeError("Не удалось получить ответ от LLM")
+
+async def analyze_type(text: str):
+    instructions = type_instructions()
+    result = await request_llm(
+        settings.CATEGORY_MODEL,
+        instructions=instructions,
+        user_content=text,
+        response_model=TextTypeClassification,
+        base_url=settings.CATEGORY_BASE_URL,
+        headers={
+            "Authorization": (f"Bearer {settings.CATEGORY_API_KEY.get_secret_value()}")
+        },
+        timeout=60,
+    )
+
+    return result
 
 
 # ЭТАП 1. Анализируем только текст

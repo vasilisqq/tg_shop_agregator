@@ -38,12 +38,18 @@ class Settings(BaseSettings):
     VISION_BASE_URL: str
     VISION_MODEL: str
 
+    CATEGORY_API_KEY: SecretStr
+    CATEGORY_BASE_URL: str
+    CATEGORY_MODEL: str
+
     S3_ACCESS_KEY_ID: str
     S3_SECRET_ACCESS_KEY: str
     S3_ENDPOINT_URL: str
     S3_REGION: str
     S3_BUCKET: str
     S3_PUBLIC_BASE_URL: str
+
+    TEST_CHANNEL_USERNAME: str
 
     @property
     def rabbitmq_url(self):

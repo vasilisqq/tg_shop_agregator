@@ -8,5 +8,7 @@
 *.pyc
 *.pyo
 
+*.json
+
 src/worker/utils/ai
 src/worker/utils/categories.py
