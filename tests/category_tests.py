@@ -1,6 +1,6 @@
 import pytest
 
-from worker.llm import analyze_images, analyze_text, analyze_type
+from worker.llm import analyze_type
 import json
 import os
 

@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Literal, List
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -62,3 +62,28 @@ class TextTypeClassification(BaseModel):
         "other",
         "multiple_clothes"
     ] = Field(description="Тип Telegram-публикации.")
+
+
+class ClothDescription(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    brand: str | None = Field(description="Бренд из текста. Если не указан — None.")
+    name: str | None = Field(
+        description="Название товара из текста. Если не указано — None. Обычно это первая строка до '/n'"
+    )
+    description: str | None = Field(
+        description="Описание товара из текста. Если отсутствует — None."
+    )
+    price: str = Field(
+        description="Цена из текста с исходной валютой. Если не указана — None."
+    )
+    size: List[str] = Field(
+        default_factory=list,
+        description="Размеры товара. Если размер не указан — пустой список."
+    )
+    measures: str | None = Field(
+        description="Замеры из текста. Если отсутствуют — None."
+    )
+    sailer: str = Field(
+        description="Контакт продавца: ссылка или @username."
+    )

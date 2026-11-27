@@ -175,7 +175,7 @@ async def analyze_type(text: str):
 
 
 # ЭТАП 1. Анализируем только текст
-async def analyze_text(text: str) -> TextAnalysis:
+async def analyze_text(text: str, type_text: str) -> TextAnalysis:
     # return TextAnalysis(
     #     text_type="cloth_description",
     #     brand="AllSaints",
@@ -186,14 +186,17 @@ async def analyze_text(text: str) -> TextAnalysis:
     #     measures="",
     #     sailer="@serenity",
     # )
-
-    instructions = text_instruction()
-
+    if type_text == "cloth_description":
+        instructions = cloth_description_instruction()
+        target_scheme = ClothDescription
+    else:
+        instructions = cloth_description_instruction()
+        target_scheme = TextAnalysis
     result = await request_llm(
         settings.LLM_MODEL,
         instructions=instructions,
         user_content=text,
-        response_model=TextAnalysis,
+        response_model=target_scheme,
         base_url=settings.LLM_BASE_URL,
         headers={
             "Authorization": (f"Bearer {settings.LLM_API_KEY.get_secret_value()}")
