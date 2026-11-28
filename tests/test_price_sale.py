@@ -3,6 +3,7 @@ import sys
 from datetime import date, datetime
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -99,11 +100,37 @@ def test_unknown_fields_can_be_explicitly_null(model):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("category", "response_model", "answer"),
-    [("price", Price, PRICE), ("sale", Sale, SALE)],
+    ("category", "response_model", "text", "answer", "published_on"),
+    [
+        pytest.param(
+            "price",
+            Price,
+            "3000",
+            {"value": "3000", "kind": "absolute"},
+            None,
+            id="plain-price",
+        ),
+        pytest.param(
+            "sale",
+            Sale,
+            "Скидка 20% на всё с 01.12.2026.",
+            SALE,
+            None,
+            id="explicit-date",
+        ),
+        pytest.param(
+            "sale",
+            Sale,
+            "Акция: до 10 декабря включительно скидка 15%. Стартуем завтра.",
+            SALE
+            | {"value": "-15%", "date_start": "2026-11-29", "date_end": "2026-12-10"},
+            date(2026, 11, 28),
+            id="publication-date-context",
+        ),
+    ],
 )
 async def test_price_and_sale_use_distinct_prompts_and_strict_http_schemas(
-    monkeypatch, category, response_model, answer
+    monkeypatch, category, response_model, text, answer, published_on
 ):
     settings = SimpleNamespace(
         LLM_MODEL="configured-extractor",
@@ -111,14 +138,11 @@ async def test_price_and_sale_use_distinct_prompts_and_strict_http_schemas(
         LLM_API_KEY=SecretStr("test-key"),
     )
     monkeypatch.setattr(llm, "_get_settings", lambda: settings)
-    monkeypatch.setitem(
-        sys.modules,
-        "worker.utils.ai.imstructions",
-        SimpleNamespace(
-            price_instruction=lambda: "local price prompt",
-            sale_instruction=lambda: "local sale prompt",
-        ),
+    prompts = SimpleNamespace(
+        price_instruction=Mock(return_value="local price prompt"),
+        sale_instruction=Mock(return_value="local sale prompt"),
     )
+    monkeypatch.setitem(sys.modules, "worker.utils.ai.imstructions", prompts)
     requests = []
 
     def reply(request):
@@ -129,11 +153,12 @@ async def test_price_and_sale_use_distinct_prompts_and_strict_http_schemas(
 
     client = partial(httpx.AsyncClient, transport=httpx.MockTransport(reply))
     monkeypatch.setattr(llm.httpx, "AsyncClient", client)
-    text = "Исходный текст поста"
-    result = await llm.analyze_text(text, category)
+    result = await llm.analyze_text(text, category, published_on=published_on)
 
     assert type(result) is response_model
     assert result.model_dump(mode="json") == answer
+    prompt_kwargs = {"published_on": published_on} if published_on is not None else {}
+    getattr(prompts, f"{category}_instruction").assert_called_once_with(**prompt_kwargs)
     (request,) = requests
     assert str(request.url) == f"{settings.LLM_BASE_URL}/chat/completions"
     assert request.headers["Authorization"] == "Bearer test-key"

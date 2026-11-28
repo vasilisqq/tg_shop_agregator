@@ -1,28 +1,24 @@
-import asyncio
+from sqlalchemy.ext.asyncio import AsyncSession
+from telethon.tl.types import Channel
 
-from worker.exceptions import *
-from worker.observer import Observer
 from worker.repositories.channel_repo import ChannelRepository
 from worker.services.telegram_client_service import TelegramClientService
 
 
 class ChannelService:
-    def __init__(self, db, client_service: TelegramClientService = None):
+    def __init__(self, db: AsyncSession, client_service: TelegramClientService):
         self.db = db
         self.channel_repository = ChannelRepository(db)
         self.client_service = client_service
 
-    async def join_channel(self, channel_username: str):
+    async def join_channel(self, channel_username: str) -> Channel:
         channel = await self.client_service.join_channel(channel_username)
         await self.channel_repository.upsert(
             self.client_service.get_peer_id(channel),
             channel.title,
-            channel.username,
+            channel.username or channel_username,
         )
-        observer = Observer(self.client_service)
-        asyncio.create_task(observer.synchronize_channel(channel))
-
-        return "Воркер успешно подписался"
+        return channel
 
     async def leave_channel(self, channel_username: str):
         channel = await self.client_service.leave_channel(channel_username)

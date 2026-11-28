@@ -12,3 +12,7 @@ class AlreadySubscribedError(Exception):
 
 class TelegramOperationError(Exception):
     pass
+
+
+class SyncStartError(ValueError):
+    pass

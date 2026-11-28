@@ -1,0 +1,80 @@
+import sys
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from aiogram.filters import CommandObject
+from pydantic import ValidationError
+
+from worker.schemas.queue_schemas import QueueRequest
+
+
+@pytest.fixture
+def handler(monkeypatch):
+    send = AsyncMock(return_value="Синхронизация запущена.")
+    monkeypatch.setitem(sys.modules, "broker", SimpleNamespace(send_command=send))
+    monkeypatch.setitem(
+        sys.modules,
+        "worker.config",
+        SimpleNamespace(settings=SimpleNamespace(TG_BOT_TOKEN="123:offline-test")),
+    )
+    path = Path(__file__).resolve().parents[1] / "bot/src/bot/bot.py"
+    spec = spec_from_file_location("bot_sync_test", path)
+    assert spec is not None and spec.loader is not None
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.sync_channel, send
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("args", "start_id"),
+    [
+        ("@shop", None),
+        ("@shop 1500", 1500),
+        ("@shop https://t.me/SHOP/1500?single", 1500),
+        ("@shop t.me/s/shop/1500", 1500),
+    ],
+)
+async def test_sync_command_sends_numeric_id_or_resume(handler, args, start_id):
+    sync_channel, send = handler
+    message = SimpleNamespace(answer=AsyncMock())
+
+    await sync_channel(message, CommandObject(command="sync", args=args))
+
+    send.assert_awaited_once_with(
+        QueueRequest(command="sync", entity="@shop", from_message_id=start_id)
+    )
+    message.answer.assert_awaited_once_with("Синхронизация запущена.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("args", "hint"),
+    [
+        (None, "Укажи канал"),
+        ("@shop 1500 1600", "Укажи канал"),
+        ("@shop https://t.me/other/1500", "в указанном канале"),
+        ("@shop https://t.me.example/shop/1500", "Укажи ID поста"),
+        ("@shop 0", "Некорректный ID"),
+        ("@shop 2147483648", "Некорректный ID"),
+    ],
+)
+async def test_invalid_sync_command_does_not_contact_worker(handler, args, hint):
+    sync_channel, send = handler
+    message = SimpleNamespace(answer=AsyncMock())
+
+    await sync_channel(message, CommandObject(command="sync", args=args))
+
+    send.assert_not_awaited()
+    assert hint in message.answer.await_args.args[0]
+
+
+@pytest.mark.parametrize("value", [True, "1500", 0, -1, 2**31])
+def test_queue_does_not_accept_invalid_start_ids(value):
+    with pytest.raises(ValidationError):
+        QueueRequest.model_validate(
+            {"command": "sync", "entity": "@shop", "from_message_id": value}
+        )

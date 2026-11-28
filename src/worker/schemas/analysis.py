@@ -79,7 +79,7 @@ class Price(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     value: str | None = Field(
-        description="Новая цена или изменение со знаком; валюта как в тексте."
+        description="Новая цена без обязательного знака или разница со знаком."
     )
     kind: Literal["absolute", "delta"] | None = Field(
         description="Новая цена — absolute, разница — delta, неизвестно — null."
@@ -108,7 +108,7 @@ class Sale(BaseModel):
         description="Фиксированная скидка со знаком минус, в процентах или валюте."
     )
     is_all: bool | None = Field(
-        description="Весь ассортимент — true, часть — false, охват неизвестен — null."
+        description="Общая акция без ограничений — true, часть — false, охват неясен — null."
     )
     date_start: SaleDate | None = Field(
         description="Начало акции: дата или дата со временем в ISO 8601 либо null."

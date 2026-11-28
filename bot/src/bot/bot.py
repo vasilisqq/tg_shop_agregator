@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
@@ -8,6 +9,7 @@ from aiogram.exceptions import TelegramNetworkError, TelegramServerError
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import Message
 from broker import send_command
+from pydantic import ValidationError
 
 from worker.config import settings
 from worker.schemas.queue_schemas import QueueRequest
@@ -65,12 +67,48 @@ async def check_observer(message: Message):
         await message.answer(answer)
 
 
+def _sync_post_id(channel: str, post: str) -> int:
+    if not (post.isascii() and post.isdecimal()):
+        match = re.fullmatch(
+            r"(?:https?://)?t\.me/(?:s/)?([a-z0-9_]+)/([0-9]+)(?:[?#].*)?",
+            post,
+            flags=re.IGNORECASE | re.ASCII,
+        )
+        if match is None:
+            raise ValueError(
+                "Укажи ID поста или ссылку вида https://t.me/username/1500."
+            )
+        username, post = match.groups()
+        if username.lower() != channel.removeprefix("@").lower():
+            raise ValueError("Ссылка должна вести на пост в указанном канале.")
+    if len(post) > 10:
+        raise ValueError("Некорректный ID начального поста.")
+    return int(post)
+
+
 @dp.message(Command("sync"))
-async def check_observer(message: Message, command: CommandObject):
+async def sync_channel(message: Message, command: CommandObject):
     args = (command.args or "").split()
-    if not args or len(args) < 2:
-        await message.answer("Укажи правильно аргументы: /sync @username link_first_post")
+    if not 1 <= len(args) <= 2:
+        await message.answer("Укажи канал: /sync @username [ID или ссылка на пост]")
         return
+
+    channel = args[0]
+    try:
+        request = QueueRequest(
+            command="sync",
+            entity=channel,
+            from_message_id=_sync_post_id(channel, args[1]) if len(args) == 2 else None,
+        )
+    except ValidationError:
+        await message.answer("Некорректный ID начального поста.")
+        return
+    except ValueError as error:
+        await message.answer(str(error))
+        return
+
+    answer = await send_command(request)
+    await message.answer(answer or "Команда синхронизации уже отправлена.")
 
 
 @dp.message(Command("join"))
@@ -90,7 +128,7 @@ async def join_channel(message: Message, command: CommandObject):
 
 
 @dp.message(Command("leave"))
-async def join_channel(message: Message, command: CommandObject):
+async def leave_channel(message: Message, command: CommandObject):
     args = (command.args or "").split()
     if not args:
         await message.answer("Укажи канал: /leave @username")

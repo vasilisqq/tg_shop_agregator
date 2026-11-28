@@ -1,10 +1,13 @@
 import asyncio
 import os
+from datetime import date
 
 import pytest
 
 from worker import llm
 from worker.schemas.analysis import Price, Sale
+
+SALE_TEXT = "Акция: до 10 декабря включительно скидка 15%. Стартуем завтра."
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -29,21 +32,30 @@ def limit_paid_requests(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("text", "category", "expected"),
+    ("text", "category", "expected", "published_on"),
     [
+        pytest.param(
+            "3000",
+            "price",
+            {"value": "3000", "kind": "absolute"},
+            None,
+            id="plain-price-without-currency-or-sign",
+        ),
         pytest.param(
             "Было 5.500₽, снизил на 1.000₽. Новая цена: 4.500₽ / 150 BYN. Доставка 500₽.",
             "price",
             {"value": "4.500₽ / 150 BYN", "kind": "absolute"},
+            None,
             id="final-price-not-delta",
         ),
         pytest.param(
-            "-1500", "price", {"value": "-1500", "kind": "delta"}, id="bare-delta"
+            "-1500", "price", {"value": "-1500", "kind": "delta"}, None, id="bare-delta"
         ),
         pytest.param(
             "На это худи до воскресенья скину 500 ₽.",
             "price",
             {"value": "-500 ₽", "kind": "delta"},
+            None,
             id="discount-for-one-item",
         ),
         pytest.param(
@@ -56,6 +68,7 @@ def limit_paid_requests(monkeypatch):
                 "date_start": "2026-12-01T09:30:00",
                 "date_end": "2026-12-07",
             },
+            None,
             id="whole-assortment-both-dates",
         ),
         pytest.param(
@@ -67,22 +80,57 @@ def limit_paid_requests(monkeypatch):
                 "date_start": None,
                 "date_end": "2026-12-07T18:30:00+03:00",
             },
+            None,
             id="currency-discount-on-category-end-only",
         ),
         pytest.param(
-            "Акция: до 10 декабря включительно скидка 15%. Стартуем завтра.",
+            SALE_TEXT,
             "sale",
-            {"value": "-15%", "is_all": None, "date_start": None, "date_end": None},
-            id="unknown-scope-partial-and-relative-dates",
+            {
+                "value": "-15%",
+                "is_all": True,
+                "date_start": "2026-11-29",
+                "date_end": "2026-12-10",
+            },
+            date(2026, 11, 28),
+            id="general-sale-with-publication-date",
         ),
     ],
 )
-async def test_classify_and_extract_price_or_sale(text, category, expected):
+async def test_classify_and_extract_price_or_sale(
+    text, category, expected, published_on
+):
     classification = await llm.analyze_type(text)
     assert classification.text_type == category
-    result = await llm.analyze_text(text, classification.text_type)
+    result = await llm.analyze_text(
+        text, classification.text_type, published_on=published_on
+    )
     assert type(result) is (Price if category == "price" else Sale)
     assert result.model_dump(mode="json") == expected
+
+
+async def test_general_sale_without_publication_day_does_not_guess_calendar_dates():
+    result = await llm.analyze_text(SALE_TEXT, "sale")
+    assert result.model_dump(mode="json") == {
+        "value": "-15%",
+        "is_all": True,
+        "date_start": None,
+        "date_end": None,
+    }
+
+
+async def test_sale_can_start_and_end_in_the_year_after_publication():
+    result = await llm.analyze_text(
+        "С завтрашнего дня скидка 10% на все куртки до 10 января.",
+        "sale",
+        published_on=date(2026, 12, 31),
+    )
+    assert result.model_dump(mode="json") == {
+        "value": "-10%",
+        "is_all": False,
+        "date_start": "2027-01-01",
+        "date_end": "2027-01-10",
+    }
 
 
 async def test_do_not_invent_a_missing_amount_for_a_price_update():

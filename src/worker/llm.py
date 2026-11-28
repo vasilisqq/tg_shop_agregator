@@ -2,6 +2,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from datetime import date
 from importlib import import_module
 from typing import TYPE_CHECKING, Literal, overload
 
@@ -205,14 +206,20 @@ async def analyze_text(text: str, type_text: Literal["price"]) -> Price: ...
 
 
 @overload
-async def analyze_text(text: str, type_text: Literal["sale"]) -> Sale: ...
+async def analyze_text(
+    text: str, type_text: Literal["sale"], *, published_on: date | None = None
+) -> Sale: ...
 
 
 @overload
-async def analyze_text(text: str, type_text: str) -> _TextResult: ...
+async def analyze_text(
+    text: str, type_text: str, *, published_on: date | None = None
+) -> _TextResult: ...
 
 
-async def analyze_text(text: str, type_text: str) -> _TextResult:
+async def analyze_text(
+    text: str, type_text: str, *, published_on: date | None = None
+) -> _TextResult:
     route = _TEXT_ROUTES.get(type_text)
     if route is None:
         raise ValueError(
@@ -221,11 +228,17 @@ async def analyze_text(text: str, type_text: str) -> _TextResult:
 
     response_model, prompt_name, max_completion_tokens = route
     prompts = import_module("worker.utils.ai.imstructions")
+    make_prompt = getattr(prompts, prompt_name)
+    instructions = (
+        make_prompt(published_on=published_on)
+        if type_text == "sale" and published_on is not None
+        else make_prompt()
+    )
 
     settings = _get_settings()
     result = await request_llm(
         settings.LLM_MODEL,
-        instructions=getattr(prompts, prompt_name)(),
+        instructions=instructions,
         user_content=text,
         response_model=response_model,
         max_completion_tokens=max_completion_tokens,
