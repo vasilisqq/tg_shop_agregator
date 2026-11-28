@@ -8,6 +8,7 @@ import json
 
 import os
 
+
 async def main():
     file_name = "data.json"
     if os.path.exists(file_name):
@@ -20,7 +21,7 @@ async def main():
             "sale": [],
             "price": [],
             "other": [],
-            "multiple_clothes": []
+            "multiple_clothes": [],
         }
     async with open_client() as client:
         client: TelegramClient

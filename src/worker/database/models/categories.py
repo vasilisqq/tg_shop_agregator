@@ -9,8 +9,8 @@ class Category(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(Text, nullable=False)
-    parent_id: Mapped[int] = mapped_column(Integer, ForeignKey("categories.id"), nullable=True)
-
-    __table_args__ = (
-        UniqueConstraint("name", "parent_id", name="uq_name_parent_id"),
+    parent_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("categories.id"), nullable=True
     )
+
+    __table_args__ = (UniqueConstraint("name", "parent_id", name="uq_name_parent_id"),)

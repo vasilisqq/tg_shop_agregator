@@ -1,63 +1,66 @@
 import asyncio
 import logging
+import time
+from typing import TYPE_CHECKING, Literal, overload
 
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from worker.config import settings
-from worker.schemas.analysis import *
-from worker.utils.ai.imstructions import *
-from worker.db import get_db
-from worker.services.category_service import Category_service
+from worker.schemas.analysis import (
+    ClothDescription,
+    ImageAnalysis,
+    MultipleClothesDescription,
+    TextAnalysis,
+    TextTypeClassification,
+)
+
+if TYPE_CHECKING:
+    from worker.config import Settings
 
 logger = logging.getLogger(__name__)
 
 
-# Общая функция для отправки запроса к Groq
-import time  # <--- добавить в импорты вверху файла
+def _get_settings() -> "Settings":
+    from worker.config import settings
+
+    return settings
 
 
-async def request_llm(
+async def request_llm[ResponseT: BaseModel](
     model: str,
     instructions: str,
     user_content: list | str,
-    response_model: type[BaseModel],
+    response_model: type[ResponseT],
     max_attempts: int = 3,
-    **kwargs
-) -> BaseModel:
+    *,
+    max_completion_tokens: int | None = None,
+    **kwargs,
+) -> ResponseT:
+    payload = {
+        "model": model,
+        "temperature": 0.1,
+        "messages": [
+            {"role": "system", "content": instructions},
+            {"role": "user", "content": user_content},
+        ],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": response_model.__name__,
+                "strict": True,
+                "schema": response_model.model_json_schema(),
+            },
+        },
+    }
+    if max_completion_tokens is not None:
+        payload["max_completion_tokens"] = max_completion_tokens
 
     async with httpx.AsyncClient(**kwargs) as client:
-        schema = response_model.model_json_schema()
-
         for attempt in range(1, max_attempts + 1):
             try:
-                t0 = time.perf_counter()  # <--- засекаем время ДО запроса
-                response = await client.post(
-                    "chat/completions",
-                    json={
-                        "model": model,
-                        "temperature": 0.1,  # <--- вставляем сюда
-                        "messages": [
-                            {
-                                "role": "system",
-                                "content": instructions,
-                            },
-                            {
-                                "role": "user",
-                                "content": user_content,
-                            },
-                        ],
-                        "response_format": {
-                            "type": "json_schema",
-                            "json_schema": {
-                                "name": response_model.__name__,
-                                "strict": True,
-                                "schema": schema,
-                            },
-                        },
-                    },
-                )
-                elapsed = time.perf_counter() - t0  # <--- считаем сколько занял запрос
+                t0 = time.perf_counter()
+                response = await client.post("chat/completions", json=payload)
+                elapsed = time.perf_counter() - t0
 
                 if response.is_error:
                     logger.error(
@@ -70,13 +73,19 @@ async def request_llm(
 
                 result = response.json()
                 usage = result.get("usage", {})
-                logger.info(  # <--- выводим реальное время
+                logger.info(
                     "LLM timing (%s): %.2fs, tokens=%s",
                     model,
                     elapsed,
                     usage.get("completion_tokens", 0),
                 )
-                message = result["choices"][0]["message"]
+                choice = result["choices"][0]
+                if (
+                    max_completion_tokens is not None
+                    and choice.get("finish_reason") == "length"
+                ):
+                    raise ValueError("Ответ LLM оборван по лимиту токенов")
+                message = choice["message"]
                 content = message.get("content")
 
                 if not content:
@@ -157,54 +166,82 @@ async def request_llm(
 
     raise RuntimeError("Не удалось получить ответ от LLM")
 
-async def analyze_type(text: str):
-    instructions = type_instructions()
+
+async def analyze_type(text: str) -> TextTypeClassification:
+    from worker.utils.ai.imstructions import type_instructions
+
+    settings = _get_settings()
     result = await request_llm(
         settings.CATEGORY_MODEL,
-        instructions=instructions,
+        instructions=type_instructions(),
         user_content=text,
         response_model=TextTypeClassification,
         base_url=settings.CATEGORY_BASE_URL,
         headers={
             "Authorization": (f"Bearer {settings.CATEGORY_API_KEY.get_secret_value()}")
         },
-        timeout=60,
+        timeout=10,
     )
 
     return result
 
 
-# ЭТАП 1. Анализируем только текст
-async def analyze_text(text: str, type_text: str) -> TextAnalysis:
-    # return TextAnalysis(
-    #     text_type="cloth_description",
-    #     brand="AllSaints",
-    #     name="Allsaints зипка",
-    #     description="описание Allsaints зипка",
-    #     price="1234 R",
-    #     size="XL",
-    #     measures="",
-    #     sailer="@serenity",
-    # )
-    if type_text == "cloth_description":
-        instructions = cloth_description_instruction()
-        target_scheme = ClothDescription
-    else:
-        instructions = cloth_description_instruction()
-        target_scheme = TextAnalysis
-    result = await request_llm(
-        settings.LLM_MODEL,
-        instructions=instructions,
-        user_content=text,
-        response_model=target_scheme,
-        base_url=settings.LLM_BASE_URL,
-        headers={
-            "Authorization": (f"Bearer {settings.LLM_API_KEY.get_secret_value()}")
+@overload
+async def analyze_text(
+    text: str, type_text: Literal["multiple_clothes"]
+) -> list[ClothDescription]: ...
+
+
+@overload
+async def analyze_text(
+    text: str, type_text: Literal["cloth_description"]
+) -> ClothDescription: ...
+
+
+@overload
+async def analyze_text(
+    text: str, type_text: str
+) -> ClothDescription | list[ClothDescription] | TextAnalysis: ...
+
+
+async def analyze_text(
+    text: str, type_text: str
+) -> ClothDescription | list[ClothDescription] | TextAnalysis:
+    settings = _get_settings()
+    client_args = {
+        "base_url": settings.LLM_BASE_URL,
+        "headers": {
+            "Authorization": f"Bearer {settings.LLM_API_KEY.get_secret_value()}"
         },
-        timeout=60,
-    )
+        "timeout": 60,
+    }
+    if type_text == "multiple_clothes":
+        from worker.utils.ai.imstructions import multiple_clothes_instruction
 
-    return result
+        result = await request_llm(
+            settings.LLM_MODEL,
+            instructions=multiple_clothes_instruction(),
+            user_content=text,
+            response_model=MultipleClothesDescription,
+            max_completion_tokens=4096,
+            **client_args,
+        )
+        return [
+            ClothDescription.model_validate(item.model_dump()) for item in result.items
+        ]
+
+    from worker.utils.ai.imstructions import cloth_description_instruction
+
+    response_model: type[ClothDescription | TextAnalysis] = (
+        ClothDescription if type_text == "cloth_description" else TextAnalysis
+    )
+    return await request_llm(
+        settings.LLM_MODEL,
+        instructions=cloth_description_instruction(),
+        user_content=text,
+        response_model=response_model,
+        **client_args,
+    )
 
 
 # ЭТАП 2. Анализируем только фотографии
@@ -216,6 +253,11 @@ async def analyze_images(images: list[str]) -> ImageAnalysis:
             image_numbers=[1, 2],
         )
 
+    from worker.db import get_db
+    from worker.services.category_service import Category_service
+    from worker.utils.ai.imstructions import image_instruction
+
+    settings = _get_settings()
     async with get_db() as session:
         service = Category_service(session)
         categories = await service.get_leaf_categories()
@@ -285,9 +327,11 @@ async def analyze_images(images: list[str]) -> ImageAnalysis:
             response_model=ImageAnalysis,
             base_url=settings.VISION_BASE_URL,
             headers={
-                "Authorization": (f"Bearer {settings.VISION_API_KEY.get_secret_value()}")
+                "Authorization": (
+                    f"Bearer {settings.VISION_API_KEY.get_secret_value()}"
+                )
             },
-            timeout=60,
+            timeout=10,
         )
 
         invalid_numbers = [

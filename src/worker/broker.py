@@ -9,6 +9,7 @@ from worker.services.channel_service import ChannelService
 from worker.services.telegram_client_service import TelegramClientService
 import traceback
 
+
 class Broker:
     def __init__(self, client: TelegramClient):
         self.client = client
@@ -33,7 +34,6 @@ class Broker:
                 await self.telegram_client.check_connection()
 
             elif data.command == "join":
-
                 try:
                     return await channel_service.join_channel(data.entity)
 
@@ -50,7 +50,6 @@ class Broker:
                     return "Неизвестная ошибка"
 
             elif data.command == "leave":
-
                 try:
                     return await channel_service.leave_channel(data.entity)
 

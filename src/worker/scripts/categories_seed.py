@@ -35,6 +35,7 @@ async def create_category_tree(session, categories: dict, parent_id: int | None 
                 parent_id=category.id,
             )
 
+
 async def main():
     async with get_db() as session:
         try:

@@ -11,13 +11,9 @@ class CategoryRepository:
         self.db = db
 
     async def get_leaf_categories(self):
-        subquery = select(Category.parent_id).where(
-            Category.parent_id.is_not(None)
-        )
+        subquery = select(Category.parent_id).where(Category.parent_id.is_not(None))
 
-        stmt = select(Category).where(
-            Category.id.not_in(subquery)
-        )
+        stmt = select(Category).where(Category.id.not_in(subquery))
 
         result = await self.db.scalars(stmt)
         return result.all()

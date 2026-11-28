@@ -20,7 +20,7 @@ class PostService:
                 size=analyzed_text.size,
                 kind=clothes_type,
                 seller=analyzed_text.sailer,
-                brand=analyzed_text.brand
+                brand=analyzed_text.brand,
             )
         )
         return post_id
