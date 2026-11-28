@@ -1,4 +1,5 @@
 import pytest
+from pydantic import ValidationError
 
 from experiments.cloth_description.benchmark import (
     ROOT,
@@ -52,8 +53,10 @@ def test_range_does_not_match_two_sizes():
 def test_empty_price_and_implicit_size_are_not_treated_as_valid_replies():
     case = next(case for case in CASES if case.id == "nickname_without_name")
     assert not has_required_values(make_output(case, price=""))
-    answer = make_output(case).model_dump(exclude={"size"})
-    assert not has_required_values(ClothDescription.model_validate(answer))
+    output = make_output(case, size=None)
+    assert has_required_values(output)
+    with pytest.raises(ValidationError, match="size"):
+        ClothDescription.model_validate(output.model_dump(exclude={"size"}))
 
 
 def test_candidate_prompt_examples_use_the_application_schema():

@@ -1,6 +1,5 @@
 import asyncio
 
-from worker.db import get_db
 from worker.exceptions import *
 from worker.observer import Observer
 from worker.repositories.channel_repo import ChannelRepository

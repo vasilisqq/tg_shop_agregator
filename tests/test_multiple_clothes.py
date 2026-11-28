@@ -78,10 +78,13 @@ def test_schema_is_a_strict_object_with_a_required_array_of_lots():
     assert schema["additionalProperties"] is False
     items = schema["properties"]["items"]
     assert items["type"] == "array"
-    item_schema = schema["$defs"][items["items"]["$ref"].split("/")[-1]]
+    assert items["items"]["$ref"] == "#/$defs/ClothDescription"
+    item_schema = schema["$defs"]["ClothDescription"]
     assert item_schema["additionalProperties"] is False
     assert set(item_schema["required"]) == set(LOT)
     assert set(item_schema["properties"]) == set(LOT)
+    size_options = item_schema["properties"]["size"]["anyOf"]
+    assert {option["type"] for option in size_options} == {"array", "null"}
 
 
 @pytest.mark.parametrize(
@@ -123,7 +126,7 @@ def test_lot_price_and_sailer_must_be_nonblank_strings(key, value):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "lots",
-    [[LOT, LOT | {"name": "Кеды", "sailer": "@demo_contact_2"}], []],
+    [[LOT, LOT | {"name": "Кеды", "sailer": "@demo_contact_2", "size": None}], []],
     ids=["ordered-lots", "no-active-lots"],
 )
 async def test_multiple_clothes_uses_configured_model_and_unwraps_lots(
@@ -158,16 +161,15 @@ async def test_multiple_clothes_uses_configured_model_and_unwraps_lots(
 
 
 @pytest.mark.asyncio
-async def test_single_lot_keeps_its_original_prompt_and_schema(
+async def test_single_lot_accepts_null_size_in_the_shared_schema(
     monkeypatch, config, local_prompts
 ):
-    requests = mock_completion(
-        monkeypatch, {k: v for k, v in LOT.items() if k != "size"}
-    )
+    lot = LOT | {"size": None}
+    requests = mock_completion(monkeypatch, lot)
     card = await llm.analyze_text("Один лот", "cloth_description")
 
     assert type(card) is ClothDescription
-    assert card.model_dump() == LOT | {"size": []}
+    assert card.model_dump() == lot
     (request,) = requests
     payload = json.loads(request.content)
     assert payload["model"] == config.LLM_MODEL
@@ -179,6 +181,14 @@ async def test_single_lot_keeps_its_original_prompt_and_schema(
     assert payload["response_format"]["json_schema"]["schema"] == (
         ClothDescription.model_json_schema()
     )
+
+
+@pytest.mark.asyncio
+async def test_non_listing_category_is_rejected_without_a_request(monkeypatch, config):
+    requests = mock_completion(monkeypatch, LOT)
+    with pytest.raises(ValueError, match="other"):
+        await llm.analyze_text("Не объявление", "other")
+    assert not requests
 
 
 @pytest.mark.asyncio

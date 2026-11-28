@@ -1,40 +1,14 @@
-from typing import Literal
+from datetime import date, datetime
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-
-
-class TextAnalysis(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    text_type: Literal[
-        "price",
-        "cloth_description",
-        "other",
-        "sale",
-        "sold",
-    ]
-
-    brand: str | None = Field(
-        description="Бренд из текста. Если не указан — пустая строка."
-    )
-    name: str | None = Field(
-        description="Название товара из текста. Если не указано — пустая строка. Обычно это первая строка до '/n'"
-    )
-    description: str | None = Field(
-        description="Описание товара из текста. Если отсутствует — пустая строка."
-    )
-    price: str | None = Field(
-        description="Цена из текста с исходной валютой. Если не указана — пустая строка."
-    )
-    size: str | None = Field(
-        description="Размер из текста. Если не указан — пустая строка."
-    )
-    measures: str | None = Field(
-        description="Замеры из текста. Если отсутствуют — пустая строка."
-    )
-    sailer: str | None = Field(
-        description="Контакт продавца: ссылка или @username. Если отсутствует — пустая строка."
-    )
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    WithJsonSchema,
+    field_validator,
+    model_validator,
+)
 
 
 class ImageAnalysis(BaseModel):
@@ -68,17 +42,14 @@ class ClothDescription(BaseModel):
 
     brand: str | None = Field(description="Бренд из текста. Если не указан — None.")
     name: str | None = Field(
-        description="Название товара из текста. Если не указано — None. Обычно это первая строка до '/n'"
+        description="Короткое название модели или вид товара. Если не указан — null."
     )
     description: str | None = Field(
         description="Описание товара из текста. Если отсутствует — None."
     )
-    price: str = Field(
-        description="Цена из текста с исходной валютой. Если не указана — None."
-    )
-    size: list[str] = Field(
-        default_factory=list,
-        description="Размеры товара. Если размер не указан — пустой список.",
+    price: str = Field(description="Актуальная цена товара в исходном написании.")
+    size: list[str] | None = Field(
+        description="Размеры товара. Если размер не указан — null."
     )
     measures: str | None = Field(
         description="Замеры из текста. Если отсутствуют — None."
@@ -86,27 +57,69 @@ class ClothDescription(BaseModel):
     sailer: str = Field(description="Контакт продавца: ссылка или @username.")
 
 
-class ClothDescriptionItem(ClothDescription):
-    """All fields are required in the structured response for an individual lot."""
-
-    name: str | None = Field(
-        description="Короткая модель или вид этого лота либо null."
-    )
-    price: str = Field(description="Непустая актуальная цена этого лота как в посте.")
-    size: list[str] = Field(description="Размеры этого лота; [] при отсутствии.")
-    sailer: str = Field(description="Непустой контакт покупки этого лота как в посте.")
-
-    @field_validator("price", "sailer")
-    @classmethod
-    def nonblank(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("Значение не должно быть пустым")
-        return value
-
-
 class MultipleClothesDescription(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    items: list[ClothDescriptionItem] = Field(
+    items: list[ClothDescription] = Field(
         description="Карточки доступных лотов в порядке публикации."
     )
+
+    @field_validator("items")
+    @classmethod
+    def require_price_and_sailer(
+        cls, items: list[ClothDescription]
+    ) -> list[ClothDescription]:
+        for index, item in enumerate(items, 1):
+            if not item.price.strip() or not item.sailer.strip():
+                raise ValueError(f"Лот {index}: цена и контакт не должны быть пустыми")
+        return items
+
+
+class Price(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    value: str | None = Field(
+        description="Новая цена или изменение со знаком; валюта как в тексте."
+    )
+    kind: Literal["absolute", "delta"] | None = Field(
+        description="Новая цена — absolute, разница — delta, неизвестно — null."
+    )
+
+    @model_validator(mode="after")
+    def validate_change(self) -> Self:
+        if self.value is None and self.kind is None:
+            return self
+        if self.value is None or not self.value.strip() or self.kind is None:
+            raise ValueError("Укажи непустое значение и тип цены либо два null")
+        if self.kind == "delta" and not self.value.lstrip().startswith(("+", "-", "−")):
+            raise ValueError("Изменение цены должно содержать знак")
+        return self
+
+
+# JSON Schema's date-time format requires an offset; a sale may give local time only.
+# Pydantic still validates both ISO dates and datetimes when parsing the reply.
+SaleDate = Annotated[date | datetime, WithJsonSchema({"type": "string"})]
+
+
+class Sale(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    value: str | None = Field(
+        description="Фиксированная скидка со знаком минус, в процентах или валюте."
+    )
+    is_all: bool | None = Field(
+        description="Весь ассортимент — true, часть — false, охват неизвестен — null."
+    )
+    date_start: SaleDate | None = Field(
+        description="Начало акции: дата или дата со временем в ISO 8601 либо null."
+    )
+    date_end: SaleDate | None = Field(
+        description="Конец акции: дата или дата со временем в ISO 8601 либо null."
+    )
+
+    @field_validator("value")
+    @classmethod
+    def require_discount_sign(cls, value: str | None) -> str | None:
+        if value is not None and not value.lstrip().startswith(("-", "−")):
+            raise ValueError("Скидка должна содержать знак минус")
+        return value

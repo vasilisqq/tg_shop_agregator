@@ -1,23 +1,46 @@
 import asyncio
 import logging
 import time
+from collections.abc import Callable
+from importlib import import_module
 from typing import TYPE_CHECKING, Literal, overload
 
 import httpx
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, SecretStr, ValidationError
 
 from worker.schemas.analysis import (
     ClothDescription,
     ImageAnalysis,
     MultipleClothesDescription,
-    TextAnalysis,
+    Price,
+    Sale,
     TextTypeClassification,
 )
+from worker.schemas.image import ImageSnap
 
 if TYPE_CHECKING:
     from worker.config import Settings
 
 logger = logging.getLogger(__name__)
+
+type _ImageContent = list[dict[str, str | dict[str, str]]]
+type _TextSchema = ClothDescription | MultipleClothesDescription | Price | Sale
+type _TextResult = ClothDescription | list[ClothDescription] | Price | Sale
+
+_TEXT_ROUTES: dict[str, tuple[type[_TextSchema], str, int | None]] = {
+    "cloth_description": (ClothDescription, "cloth_description_instruction", None),
+    "multiple_clothes": (
+        MultipleClothesDescription,
+        "multiple_clothes_instruction",
+        4096,
+    ),
+    "price": (Price, "price_instruction", 1536),
+    "sale": (Sale, "sale_instruction", 1536),
+}
+
+
+class _InvalidResponse(ValueError):
+    """An invalid provider response that can be retried."""
 
 
 def _get_settings() -> "Settings":
@@ -26,16 +49,69 @@ def _get_settings() -> "Settings":
     return settings
 
 
+def _auth_headers(api_key: SecretStr) -> dict[str, str]:
+    return {"Authorization": f"Bearer {api_key.get_secret_value()}"}
+
+
+def _completion(response: httpx.Response) -> tuple[str, int | None]:
+    try:
+        body = response.json()
+        choice = body["choices"][0]
+        message = choice["message"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise _InvalidResponse("Некорректный формат ответа API LLM") from None
+
+    if choice.get("finish_reason") == "length":
+        raise ValueError("Ответ LLM оборван по лимиту токенов")
+    if not isinstance(message, dict):
+        raise _InvalidResponse("Некорректный формат сообщения LLM")
+    if choice.get("finish_reason") == "content_filter" or message.get("refusal"):
+        raise ValueError("LLM отказалась обрабатывать запрос")
+
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise _InvalidResponse("В ответе LLM нет текста")
+
+    usage = body.get("usage")
+    tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+    return content, tokens if type(tokens) is int else None
+
+
+def _retry_delay(error: Exception, attempt: int) -> int | None:
+    if isinstance(error, (ValidationError, _InvalidResponse)):
+        return 1
+    if isinstance(
+        error, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
+    ):
+        return min(2**attempt, 30)
+    if isinstance(error, httpx.HTTPStatusError):
+        response = error.response
+        if response.status_code == 429 or response.status_code >= 500:
+            return min(2**attempt, 30)
+        if response.status_code == 400:
+            try:
+                code = response.json()["error"]["code"]
+            except (ValueError, KeyError, TypeError):
+                return None
+            if code == "json_validate_failed":
+                return 2
+    return None
+
+
 async def request_llm[ResponseT: BaseModel](
     model: str,
     instructions: str,
-    user_content: list | str,
+    user_content: str | _ImageContent,
     response_model: type[ResponseT],
     max_attempts: int = 3,
     *,
     max_completion_tokens: int | None = None,
-    **kwargs,
+    validate_result: Callable[[ResponseT], None] | None = None,
+    **client_kwargs,
 ) -> ResponseT:
+    if max_attempts < 1:
+        raise ValueError("max_attempts должен быть не меньше 1")
+
     payload = {
         "model": model,
         "temperature": 0.1,
@@ -55,135 +131,61 @@ async def request_llm[ResponseT: BaseModel](
     if max_completion_tokens is not None:
         payload["max_completion_tokens"] = max_completion_tokens
 
-    async with httpx.AsyncClient(**kwargs) as client:
-        for attempt in range(1, max_attempts + 1):
+    async with httpx.AsyncClient(**client_kwargs) as client:
+        attempt = 1
+        while True:
+            started = time.perf_counter()
             try:
-                t0 = time.perf_counter()
                 response = await client.post("chat/completions", json=payload)
-                elapsed = time.perf_counter() - t0
-
-                if response.is_error:
-                    logger.error(
-                        "LLM API error: %s, %s",
-                        response.status_code,
-                        response.text[:2000],
-                    )
-
                 response.raise_for_status()
-
-                result = response.json()
-                usage = result.get("usage", {})
+                content, tokens = _completion(response)
+                result = response_model.model_validate_json(content)
+                if validate_result is not None:
+                    validate_result(result)
+            except (httpx.HTTPError, ValidationError, _InvalidResponse) as error:
+                if attempt == max_attempts:
+                    raise
+                delay = _retry_delay(error, attempt)
+                if delay is None:
+                    raise
+                reason = (
+                    f"HTTP {error.response.status_code}"
+                    if isinstance(error, httpx.HTTPStatusError)
+                    else type(error).__name__
+                )
+                logger.warning(
+                    "LLM (%s): %s, попытка %s/%s, повтор через %s с",
+                    model,
+                    reason,
+                    attempt,
+                    max_attempts,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                attempt += 1
+            else:
                 logger.info(
                     "LLM timing (%s): %.2fs, tokens=%s",
                     model,
-                    elapsed,
-                    usage.get("completion_tokens", 0),
+                    time.perf_counter() - started,
+                    tokens,
                 )
-                choice = result["choices"][0]
-                if (
-                    max_completion_tokens is not None
-                    and choice.get("finish_reason") == "length"
-                ):
-                    raise ValueError("Ответ LLM оборван по лимиту токенов")
-                message = choice["message"]
-                content = message.get("content")
-
-                if not content:
-                    raise ValueError(f"LLM вернула пустой ответ: {message}")
-
-                return response_model.model_validate_json(content)
-
-            except (httpx.TimeoutException, httpx.NetworkError) as e:
-                if attempt == max_attempts:
-                    raise
-
-                delay = min(2**attempt, 30)
-
-                logger.warning(
-                    "Ошибка соединения с API: %s. Попытка %s/%s. Повтор через %s сек.",
-                    e,
-                    attempt,
-                    max_attempts,
-                    delay,
-                )
-
-                await asyncio.sleep(delay)
-
-            except httpx.HTTPStatusError as e:
-                status = e.response.status_code
-
-                try:
-                    error_data = e.response.json().get("error", {})
-                except ValueError:
-                    error_data = {}
-                error_code = error_data.get("code")
-
-                # API не смог сформировать JSON.
-                if status == 400 and error_code == "json_validate_failed":
-                    if attempt == max_attempts:
-                        raise
-
-                    logger.warning(
-                        "API не смог сформировать JSON. "
-                        "Попытка %s/%s. failed_generation=%s",
-                        attempt,
-                        max_attempts,
-                        error_data.get("failed_generation"),
-                    )
-
-                    await asyncio.sleep(2)
-                    continue
-
-                # Остальные 4xx не повторяем.
-                if status < 500 and status != 429:
-                    raise
-
-                if attempt == max_attempts:
-                    raise
-
-                delay = min(2**attempt, 30)
-
-                logger.warning(
-                    "Временная ошибка API HTTP %s. Повтор через %s сек.",
-                    status,
-                    delay,
-                )
-
-                await asyncio.sleep(delay)
-
-            except (ValidationError, ValueError) as e:
-                if attempt == max_attempts:
-                    raise
-
-                logger.warning(
-                    "Некорректный ответ LLM: %s. Попытка %s/%s",
-                    e,
-                    attempt,
-                    max_attempts,
-                )
-
-                await asyncio.sleep(1)
-
-    raise RuntimeError("Не удалось получить ответ от LLM")
+                return result
 
 
 async def analyze_type(text: str) -> TextTypeClassification:
     from worker.utils.ai.imstructions import type_instructions
 
     settings = _get_settings()
-    result = await request_llm(
+    return await request_llm(
         settings.CATEGORY_MODEL,
         instructions=type_instructions(),
         user_content=text,
         response_model=TextTypeClassification,
         base_url=settings.CATEGORY_BASE_URL,
-        headers={
-            "Authorization": (f"Bearer {settings.CATEGORY_API_KEY.get_secret_value()}")
-        },
+        headers=_auth_headers(settings.CATEGORY_API_KEY),
         timeout=10,
     )
-
-    return result
 
 
 @overload
@@ -199,81 +201,62 @@ async def analyze_text(
 
 
 @overload
-async def analyze_text(
-    text: str, type_text: str
-) -> ClothDescription | list[ClothDescription] | TextAnalysis: ...
+async def analyze_text(text: str, type_text: Literal["price"]) -> Price: ...
 
 
-async def analyze_text(
-    text: str, type_text: str
-) -> ClothDescription | list[ClothDescription] | TextAnalysis:
-    settings = _get_settings()
-    client_args = {
-        "base_url": settings.LLM_BASE_URL,
-        "headers": {
-            "Authorization": f"Bearer {settings.LLM_API_KEY.get_secret_value()}"
-        },
-        "timeout": 60,
-    }
-    if type_text == "multiple_clothes":
-        from worker.utils.ai.imstructions import multiple_clothes_instruction
+@overload
+async def analyze_text(text: str, type_text: Literal["sale"]) -> Sale: ...
 
-        result = await request_llm(
-            settings.LLM_MODEL,
-            instructions=multiple_clothes_instruction(),
-            user_content=text,
-            response_model=MultipleClothesDescription,
-            max_completion_tokens=4096,
-            **client_args,
+
+@overload
+async def analyze_text(text: str, type_text: str) -> _TextResult: ...
+
+
+async def analyze_text(text: str, type_text: str) -> _TextResult:
+    route = _TEXT_ROUTES.get(type_text)
+    if route is None:
+        raise ValueError(
+            f"Извлечение данных из текста не поддерживает тип {type_text!r}"
         )
-        return [
-            ClothDescription.model_validate(item.model_dump()) for item in result.items
-        ]
 
-    from worker.utils.ai.imstructions import cloth_description_instruction
+    response_model, prompt_name, max_completion_tokens = route
+    prompts = import_module("worker.utils.ai.imstructions")
 
-    response_model: type[ClothDescription | TextAnalysis] = (
-        ClothDescription if type_text == "cloth_description" else TextAnalysis
-    )
-    return await request_llm(
+    settings = _get_settings()
+    result = await request_llm(
         settings.LLM_MODEL,
-        instructions=cloth_description_instruction(),
+        instructions=getattr(prompts, prompt_name)(),
         user_content=text,
         response_model=response_model,
-        **client_args,
+        max_completion_tokens=max_completion_tokens,
+        base_url=settings.LLM_BASE_URL,
+        headers=_auth_headers(settings.LLM_API_KEY),
+        timeout=60,
     )
+    return result.items if isinstance(result, MultipleClothesDescription) else result
 
 
-# ЭТАП 2. Анализируем только фотографии
-async def analyze_images(images: list[str]) -> ImageAnalysis:
-    # Если фотографий нет, запрос к модели не нужен.
+async def analyze_images(images: list[ImageSnap]) -> ImageAnalysis:
     if not images:
-        return ImageAnalysis(
-            clothes_type="зипка",
-            image_numbers=[1, 2],
-        )
+        return ImageAnalysis(clothes_type=0, image_numbers=[])
 
     from worker.db import get_db
     from worker.services.category_service import Category_service
     from worker.utils.ai.imstructions import image_instruction
 
-    settings = _get_settings()
     async with get_db() as session:
-        service = Category_service(session)
-        categories = await service.get_leaf_categories()
+        categories = await Category_service(session).get_leaf_categories()
 
-    # category_ids = tuple(category.id for category in categories)
-    # CategoryLiteral = Literal.__getitem__(category_ids)
-    #     ClothingAnalysisDynamic = create_model(
-    #     "ClothingAnalysisDynamic",
-    #     __base__=ImageAnalysis,
-    #     category_id=(CategoryLiteral, ...),
-    # )
     total_images = len(images)
-    instructions = image_instruction(total_images, categories)
+    category_ids = {category.id for category in categories}
 
-    # Формируем multimodal content.
-    user_content = [
+    def validate_result(result: ImageAnalysis) -> None:
+        if result.clothes_type != 0 and result.clothes_type not in category_ids:
+            raise _InvalidResponse("LLM вернула неизвестный ID категории")
+        if any(not 1 <= number <= total_images for number in result.image_numbers):
+            raise _InvalidResponse("LLM вернула номер отсутствующей фотографии")
+
+    user_content: _ImageContent = [
         {
             "type": "text",
             "text": (
@@ -283,70 +266,22 @@ async def analyze_images(images: list[str]) -> ImageAnalysis:
         }
     ]
 
-    for idx, photo in enumerate(images, start=1):
-        user_content.append(
-            {
-                "type": "text",
-                "text": f"Фотография #{idx}:",
-            }
+    for number, photo in enumerate(images, start=1):
+        user_content.extend(
+            [
+                {"type": "text", "text": f"Фотография #{number}:"},
+                {"type": "image_url", "image_url": {"url": photo.base64}},
+            ]
         )
 
-        user_content.append(
-            {
-                "type": "image_url",
-                "image_url": {
-                    "url": photo.base64,
-                },
-            }
-        )
-
-    max_attempts = 3
-    last_invalid_numbers = []
-
-    for _ in range(1, max_attempts + 1):
-        current_instructions = instructions
-
-        if last_invalid_numbers:
-            current_instructions += f"""
-
-            ВАЖНО! В предыдущем ответе ты допустила ошибку.
-
-            Ты вернула несуществующие номера фотографий:
-            {last_invalid_numbers}
-
-            Всего фотографий передано: {total_images}.
-
-            Верни ТОЛЬКО номера от 1 до {total_images}.
-            Если подходящих фотографий нет — верни [].
-            """
-
-        result = await request_llm(
-            settings.VISION_MODEL,
-            instructions=current_instructions,
-            user_content=user_content,
-            response_model=ImageAnalysis,
-            base_url=settings.VISION_BASE_URL,
-            headers={
-                "Authorization": (
-                    f"Bearer {settings.VISION_API_KEY.get_secret_value()}"
-                )
-            },
-            timeout=10,
-        )
-
-        invalid_numbers = [
-            number
-            for number in result.image_numbers
-            if number < 1 or number > total_images
-        ]
-
-        if not invalid_numbers:
-            return result
-
-        last_invalid_numbers = invalid_numbers
-
-    raise ValueError(
-        f"LLM не смогла вернуть корректные номера фотографий "
-        f"за {max_attempts} попытки. Последние ошибки: "
-        f"{last_invalid_numbers}"
+    settings = _get_settings()
+    return await request_llm(
+        settings.VISION_MODEL,
+        instructions=image_instruction(total_images, categories),
+        user_content=user_content,
+        response_model=ImageAnalysis,
+        validate_result=validate_result,
+        base_url=settings.VISION_BASE_URL,
+        headers=_auth_headers(settings.VISION_API_KEY),
+        timeout=10,
     )

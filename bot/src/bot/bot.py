@@ -65,6 +65,14 @@ async def check_observer(message: Message):
         await message.answer(answer)
 
 
+@dp.message(Command("sync"))
+async def check_observer(message: Message, command: CommandObject):
+    args = (command.args or "").split()
+    if not args or len(args) < 2:
+        await message.answer("Укажи правильно аргументы: /sync @username link_first_post")
+        return
+
+
 @dp.message(Command("join"))
 async def join_channel(message: Message, command: CommandObject):
     args = (command.args or "").split()

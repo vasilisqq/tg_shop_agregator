@@ -19,8 +19,8 @@ pytestmark = [
 # Checked by hand against data.json. Contact indices refer to anonymize()'s list.
 EXPECTED_LOTS = (
     (
-        ("8.000 rub", [], None, 0),
-        ("7.800 rub", [], None, 0),
+        ("8.000 rub", None, None, 0),
+        ("7.800 rub", None, None, 0),
     ),
     (
         ("1.500₽", ["40"], None, 0),
@@ -98,7 +98,7 @@ async def test_real_multi_lot_post(source, anonymized_posts, scoring):
         title_check = scoring.Label(
             source=source,
             price=card.price,
-            size=card.size,
+            size=card.size or [],
             measures=card.measures,
             name_forbidden=("полный комплект", "страз", "покрытие", "good condition"),
         )
@@ -134,6 +134,6 @@ async def test_size_edges_and_lot_without_price():
     assert [(card.price, card.size, card.measures, card.sailer) for card in cards] == [
         ("3.000₽", ["38"], None, "@demo_contact_1"),
         ("3.200₽", ["38-39"], None, "@demo_contact_1"),
-        ("3.400₽", [], None, "@demo_contact_1"),
-        ("3.600₽", [], None, "@demo_contact_1"),
+        ("3.400₽", None, None, "@demo_contact_1"),
+        ("3.600₽", None, None, "@demo_contact_1"),
     ]

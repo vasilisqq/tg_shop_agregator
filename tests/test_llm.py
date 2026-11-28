@@ -1,0 +1,238 @@
+import json
+import sys
+from contextlib import asynccontextmanager
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, call
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from worker import llm
+from worker.schemas.analysis import ImageAnalysis, TextTypeClassification
+from worker.schemas.image import ImageSnap
+
+pytestmark = pytest.mark.asyncio
+
+
+def completion(answer, *, finish_reason="stop", refusal=None):
+    return httpx.Response(
+        200,
+        json={
+            "choices": [
+                {
+                    "finish_reason": finish_reason,
+                    "message": {"content": json.dumps(answer), "refusal": refusal},
+                }
+            ],
+            "usage": None,
+        },
+    )
+
+
+@pytest.fixture
+def mock_api(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr(llm, "asyncio", SimpleNamespace(sleep=sleep))
+
+    def setup(*replies):
+        requests = []
+        pending = iter(replies)
+
+        def send(request):
+            requests.append(request)
+            reply = next(pending, None)
+            if reply is None:
+                pytest.fail("Unexpected API request")
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        client = partial(httpx.AsyncClient, transport=httpx.MockTransport(send))
+        monkeypatch.setattr(llm.httpx, "AsyncClient", client)
+        return requests, sleep
+
+    return setup
+
+
+async def classify(**kwargs):
+    return await llm.request_llm(
+        "test-classifier",
+        instructions="test instructions",
+        user_content="test post",
+        response_model=TextTypeClassification,
+        base_url="https://classifier.invalid/v1",
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    ("failure", "delay"),
+    [
+        pytest.param(httpx.ReadTimeout("Timed out"), 2, id="timeout"),
+        pytest.param(httpx.Response(429), 2, id="rate-limit"),
+        pytest.param(httpx.Response(503, text="provider body"), 2, id="server-error"),
+        pytest.param(
+            httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "json_validate_failed",
+                        "failed_generation": "provider body",
+                    }
+                },
+            ),
+            2,
+            id="provider-could-not-generate-json",
+        ),
+        pytest.param(httpx.Response(200, text="provider body"), 1, id="not-json"),
+        pytest.param(httpx.Response(200, json={"choices": []}), 1, id="no-choice"),
+        pytest.param(
+            completion({"text_type": "provider body"}), 1, id="invalid-schema"
+        ),
+    ],
+)
+async def test_retries_transient_failures_without_logging_response_text(
+    mock_api, caplog, failure, delay
+):
+    requests, sleep = mock_api(failure, completion({"text_type": "price"}))
+
+    assert (await classify()).text_type == "price"
+    assert len(requests) == 2
+    sleep.assert_awaited_once_with(delay)
+    assert "provider body" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [httpx.Response(401), httpx.Response(400, json={"error": "invalid request"})],
+)
+async def test_permanent_http_error_is_not_retried_or_masked(mock_api, reply):
+    requests, sleep = mock_api(reply)
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        await classify()
+    assert error.value.response.status_code == reply.status_code
+    assert len(requests) == 1
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("reply", "reason"),
+    [
+        (completion({"text_type": "price"}, finish_reason="length"), "лимиту токенов"),
+        (completion(None, finish_reason="content_filter"), "отказалась"),
+        (completion(None, refusal="provider refusal"), "отказалась"),
+    ],
+)
+async def test_terminal_completion_is_not_retried(mock_api, reply, reason):
+    requests, sleep = mock_api(reply)
+    with pytest.raises(ValueError, match=reason):
+        await classify()
+    assert len(requests) == 1
+    sleep.assert_not_awaited()
+
+
+async def test_no_photos_returns_unknown_without_external_calls(monkeypatch):
+    unexpected = Mock(side_effect=AssertionError("Unexpected external call"))
+    monkeypatch.setitem(sys.modules, "worker.db", SimpleNamespace(get_db=unexpected))
+    monkeypatch.setattr(llm, "_get_settings", unexpected)
+    monkeypatch.setattr(llm, "request_llm", unexpected)
+
+    assert await llm.analyze_images([]) == ImageAnalysis(
+        clothes_type=0, image_numbers=[]
+    )
+    unexpected.assert_not_called()
+
+
+@pytest.fixture
+def vision(monkeypatch):
+    @asynccontextmanager
+    async def get_db():
+        yield object()
+
+    categories = [SimpleNamespace(id=17, name="Худи")]
+    prompt = Mock(return_value="local vision prompt")
+    service = SimpleNamespace(get_leaf_categories=AsyncMock(return_value=categories))
+    monkeypatch.setitem(sys.modules, "worker.db", SimpleNamespace(get_db=get_db))
+    monkeypatch.setitem(
+        sys.modules,
+        "worker.services.category_service",
+        SimpleNamespace(Category_service=lambda session: service),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "worker.utils.ai.imstructions",
+        SimpleNamespace(image_instruction=prompt),
+    )
+    monkeypatch.setattr(
+        llm,
+        "_get_settings",
+        lambda: SimpleNamespace(
+            VISION_MODEL="test-vision",
+            VISION_BASE_URL="https://vision.invalid/v1",
+            VISION_API_KEY=SecretStr("test-vision-key"),
+        ),
+    )
+    photos = [
+        ImageSnap(bytes=b"a", base64="data:image/jpeg;base64,YQ==", image_id=101),
+        ImageSnap(bytes=b"b", base64="data:image/jpeg;base64,Yg==", image_id=102),
+    ]
+    return photos, categories, prompt
+
+
+@pytest.mark.parametrize("category_id", [17, 0], ids=["known", "unknown"])
+async def test_vision_retries_invalid_numbers_and_ids_and_preserves_photo_order(
+    mock_api, vision, category_id
+):
+    photos, categories, prompt = vision
+    requests, sleep = mock_api(
+        completion({"clothes_type": 17, "image_numbers": [0, 3]}),
+        completion({"clothes_type": 99, "image_numbers": [1]}),
+        completion({"clothes_type": category_id, "image_numbers": [2]}),
+    )
+
+    assert await llm.analyze_images(photos) == ImageAnalysis(
+        clothes_type=category_id, image_numbers=[2]
+    )
+    assert len(requests) == 3
+    assert sleep.await_args_list == [call(1), call(1)]
+    prompt.assert_called_once_with(2, categories)
+    request = requests[0]
+    assert str(request.url) == "https://vision.invalid/v1/chat/completions"
+    assert request.headers["Authorization"] == "Bearer test-vision-key"
+    payload = json.loads(request.content)
+    assert payload["model"] == "test-vision"
+    assert payload["response_format"]["json_schema"] == {
+        "name": "ImageAnalysis",
+        "strict": True,
+        "schema": ImageAnalysis.model_json_schema(),
+    }
+    assert payload["messages"][0]["content"] == "local vision prompt"
+    content = payload["messages"][1]["content"]
+    for number, photo in enumerate(photos, 1):
+        assert content[2 * number - 1] == {
+            "type": "text",
+            "text": f"Фотография #{number}:",
+        }
+        assert content[2 * number] == {
+            "type": "image_url",
+            "image_url": {"url": photo.base64},
+        }
+
+
+async def test_vision_validation_and_http_errors_share_one_attempt_limit(
+    mock_api, vision
+):
+    photos, _, _ = vision
+    requests, sleep = mock_api(
+        completion({"clothes_type": 17, "image_numbers": [3]}),
+        httpx.Response(503),
+        httpx.Response(503),
+    )
+
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        await llm.analyze_images(photos)
+    assert error.value.response.status_code == 503
+    assert len(requests) == 3
+    assert sleep.await_args_list == [call(1), call(4)]

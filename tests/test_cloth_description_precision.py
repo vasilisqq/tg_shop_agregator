@@ -12,7 +12,7 @@ from experiments.cloth_description.precision_schema import PrecisionClothDescrip
 from worker.schemas.analysis import ClothDescription
 
 
-def test_precision_keeps_the_seven_field_types_and_requires_every_key():
+def test_precision_requires_every_key_and_keeps_the_benchmark_size_format():
     schema = PrecisionClothDescription.model_json_schema()
     original = ClothDescription.model_json_schema()
 
@@ -26,7 +26,11 @@ def test_precision_keeps_the_seven_field_types_and_requires_every_key():
             for key, property_schema in model_schema["properties"].items()
         }
 
-    assert types(schema) == types(original)
+    precision_types, original_types = types(schema), types(original)
+    precision_size = precision_types.pop("size")
+    assert precision_size["type"] == "array"
+    assert precision_size in original_types.pop("size")["anyOf"]
+    assert precision_types == original_types
     assert set(schema["required"]) == set(original["properties"])
     assert schema["additionalProperties"] is False
 
