@@ -80,9 +80,51 @@ def test_only_unambiguous_own_channel_references_can_be_bound(
     assert (event.target_message_id, event.channel_wide) == (target, wide)
 
 
-def test_sale_upper_limit_is_not_recorded_as_a_fixed_discount():
+@pytest.mark.parametrize(
+    ("text", "value", "expected"),
+    [
+        ("Скидка 1 процент", "-1%", "-1%"),
+        ("Скидка − 2,5 ПРОЦЕНТА", "-2,5%", "− 2,5%"),
+        ("Скидка 10 процентов", "-10 процентов", "-10%"),
+        ("Скидка 10\u202f%", "-10%", "-10\u202f%"),
+        ("Скидка 11 процентов", "-10%", None),
+    ],
+)
+def test_sale_percent_matches_the_source_number(text, value, expected):
+    result = Sale(value=value, is_all=True, date_start=None, date_end=None)
+    event = pricing.make_event(result, text, CHANNEL, 50)
+    assert (event.value if event is not None else None) == expected
+
+
+@pytest.mark.parametrize("text", ["Скидки до 20%", "Скидки до 20 процентов"])
+def test_sale_upper_limit_is_not_recorded_as_a_fixed_discount(text):
     result = Sale(value="-20%", is_all=True, date_start=None, date_end=None)
-    assert pricing.make_event(result, "Скидки до 20%", CHANNEL, 50) is None
+    assert pricing.make_event(result, text, CHANNEL, 50) is None
+
+
+@pytest.mark.asyncio
+async def test_standalone_sale_with_a_spelled_out_percent_and_cutoff(monkeypatch):
+    text = "Скидка 10 процентов до 22 часов"
+    extract = AsyncMock(
+        return_value=Sale(
+            value="-10%",
+            is_all=True,
+            date_start=None,
+            date_end=datetime(2026, 11, 28, 22),
+        )
+    )
+    monkeypatch.setattr(pricing, "analyze_text", extract)
+
+    stored = await pricing.analyze_pricing(
+        text, "sale", CHANNEL, 20, datetime(2026, 11, 27, 22, tzinfo=UTC)
+    )
+
+    extract.assert_awaited_once_with(text, "sale", published_on=date(2026, 11, 28))
+    event = stored.event
+    assert event is not None and event.value == "-10%"
+    assert event.channel_wide and event.target_message_id is None
+    assert event.starts_at is None
+    assert event.ends_at == datetime(2026, 11, 28, 19, tzinfo=UTC)
 
 
 @pytest.mark.asyncio

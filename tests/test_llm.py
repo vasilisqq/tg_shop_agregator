@@ -11,8 +11,12 @@ from pydantic import SecretStr
 
 from worker import llm
 from worker.observability import log_context
-from worker.schemas.analysis import ImageAnalysis, TextTypeClassification
-from worker.schemas.image import ImageSnap
+from worker.schemas.analysis import (
+    AlbumPhotoAssignments,
+    ImageAnalysis,
+    TextTypeClassification,
+)
+from worker.schemas.image import ImageSnap, PhotoLotHint
 
 pytestmark = pytest.mark.asyncio
 
@@ -171,7 +175,10 @@ def vision(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "worker.utils.ai.imstructions",
-        SimpleNamespace(image_instruction=prompt),
+        SimpleNamespace(
+            image_instruction=prompt,
+            album_photos_instruction=lambda: "local album prompt",
+        ),
     )
     monkeypatch.setattr(
         llm,
@@ -244,3 +251,64 @@ async def test_vision_validation_and_http_errors_share_one_attempt_limit(
     assert error.value.response.status_code == 503
     assert len(requests) == 3
     assert sleep.await_args_list == [call(1), call(4)]
+
+
+async def test_album_vision_uses_fixed_anchor_and_only_visual_hints(mock_api, vision):
+    photos, _, category_prompt = vision
+    photos += [
+        ImageSnap(bytes=b"c", base64="data:image/jpeg;base64,Yw==", image_id=103)
+    ]
+    lots = [PhotoLotHint(i, name, None, None) for i, name in enumerate("ABCD", 1)]
+    requests, sleep = mock_api(
+        completion({"matches": [{"photo_number": 2, "lot_position": 4}]})
+    )
+
+    assert await llm.match_album_photos(photos, lots, {1: 1}, [2, 3]) == {2: 4}
+    sleep.assert_not_awaited()
+    category_prompt.assert_not_called()
+    (request,) = requests
+    payload = json.loads(request.content)
+    assert payload["model"] == "test-vision"
+    assert payload["response_format"]["json_schema"] == {
+        "name": "AlbumPhotoAssignments",
+        "strict": True,
+        "schema": AlbumPhotoAssignments.model_json_schema(),
+    }
+    content = payload["messages"][1]["content"]
+    assert json.loads(content[0]["text"]) == {
+        "lots": [
+            {"position": i, "name": name, "brand": None, "description": None}
+            for i, name in enumerate("ABCD", 1)
+        ],
+        "fixed_photo_to_lot": {"1": 1},
+        "unassigned_photo_numbers": [2, 3],
+    }
+    assert [
+        part["image_url"]["url"] for part in content if part["type"] == "image_url"
+    ] == [p.base64 for p in photos]
+
+
+@pytest.mark.parametrize(
+    "invalid_links",
+    [
+        [{"photo_number": 1, "lot_position": 2}],
+        [{"photo_number": 3, "lot_position": 2}],
+        [{"photo_number": 2, "lot_position": 5}],
+        [
+            {"photo_number": 2, "lot_position": 1},
+            {"photo_number": 2, "lot_position": 2},
+        ],
+    ],
+    ids=["fixed-cover", "unknown-photo", "unknown-lot", "duplicate"],
+)
+async def test_album_vision_rejects_invalid_assignments_without_retry(
+    mock_api, vision, invalid_links
+):
+    photos, _, _ = vision
+    lots = [PhotoLotHint(1, "A", None, None), PhotoLotHint(2, "B", None, None)]
+    requests, sleep = mock_api(completion({"matches": invalid_links}))
+
+    with pytest.raises(ValueError, match="Недопустимая привязка"):
+        await llm.match_album_photos(photos, lots, {1: 1}, [2])
+    assert len(requests) == 1
+    sleep.assert_not_awaited()

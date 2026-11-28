@@ -70,5 +70,9 @@ class PublicationPhoto(Base):
     message_id: Mapped[int] = mapped_column(BigInteger)
     telegram_photo_id: Mapped[int | None] = mapped_column(BigInteger)
     s3_key: Mapped[str] = mapped_column(Text)
+    # For multi-lot publications, null means the photo belongs only to the source album.
+    post_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("posts.id", name="fk_publication_photos_post", ondelete="SET NULL")
+    )
 
     publication: Mapped[Publication] = relationship(back_populates="photos")

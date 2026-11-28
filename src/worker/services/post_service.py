@@ -19,8 +19,8 @@ class PostService:
         publication_id: UUID,
         clothes_type: int | None,
         cards: list[ClothDescription],
-    ) -> None:
-        self.add_positioned(
+    ) -> list[Post]:
+        return self.add_positioned(
             publication_id, clothes_type, list(enumerate(cards, start=1))
         )
 
@@ -29,9 +29,9 @@ class PostService:
         publication_id: UUID,
         clothes_type: int | None,
         cards: list[tuple[int, ClothDescription]],
-    ) -> None:
+    ) -> list[Post]:
         if not cards:
-            return
+            return []
         posts = [
             Post(
                 id=uuid4(),
@@ -59,3 +59,4 @@ class PostService:
                 position=post.position,
                 category_id=post.kind,
             )
+        return posts

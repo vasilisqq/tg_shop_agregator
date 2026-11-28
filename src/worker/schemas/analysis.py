@@ -29,6 +29,21 @@ class ImageAnalysis(BaseModel):
     )
 
 
+class AlbumPhotoMatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    photo_number: int = Field(description="Номер только ещё не распределённого фото.")
+    lot_position: int = Field(description="Номер одного однозначно опознанного лота.")
+
+
+class AlbumPhotoAssignments(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    matches: list[AlbumPhotoMatch] = Field(
+        description="Только однозначные совпадения. Не включай смешанные коллажи."
+    )
+
+
 class TextTypeClassification(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -105,7 +120,10 @@ class Sale(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     value: str | None = Field(
-        description="Фиксированная скидка со знаком минус, в процентах или валюте."
+        description=(
+            "Фиксированная скидка со знаком минус, в процентах или валюте. "
+            "Слово «процент», «процента» или «процентов» замени знаком %: «10 процентов» → «-10%»."
+        )
     )
     is_all: bool | None = Field(
         description="Общая акция без ограничений — true, часть — false, охват неясен — null."
@@ -114,7 +132,10 @@ class Sale(BaseModel):
         description="Начало акции: дата или дата со временем в ISO 8601 либо null."
     )
     date_end: SaleDate | None = Field(
-        description="Конец акции: дата или дата со временем в ISO 8601 либо null."
+        description=(
+            "Конец акции: дата или дата со временем в ISO 8601 либо null. "
+            "Если указано только время окончания, используй дату публикации, когда она известна."
+        )
     )
 
     @field_validator("value")

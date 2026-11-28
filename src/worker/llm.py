@@ -1,6 +1,8 @@
 import asyncio
+import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import asdict
 from datetime import date
 from importlib import import_module
 from typing import TYPE_CHECKING, Literal, overload
@@ -10,6 +12,7 @@ from pydantic import BaseModel, SecretStr, ValidationError
 
 from worker.observability import EventLogger, elapsed_ms, log_context
 from worker.schemas.analysis import (
+    AlbumPhotoAssignments,
     ClothDescription,
     ImageAnalysis,
     MultipleClothesDescription,
@@ -17,7 +20,7 @@ from worker.schemas.analysis import (
     Sale,
     TextTypeClassification,
 )
-from worker.schemas.image import ImageSnap
+from worker.schemas.image import ImageSnap, PhotoLotHint
 
 if TYPE_CHECKING:
     from worker.config import Settings
@@ -292,13 +295,7 @@ async def analyze_images(images: list[ImageSnap]) -> ImageAnalysis:
         }
     ]
 
-    for number, photo in enumerate(images, start=1):
-        user_content.extend(
-            [
-                {"type": "text", "text": f"Фотография #{number}:"},
-                {"type": "image_url", "image_url": {"url": photo.base64}},
-            ]
-        )
+    user_content.extend(_numbered_images(images))
 
     settings = _get_settings()
     return await request_llm(
@@ -311,3 +308,72 @@ async def analyze_images(images: list[ImageSnap]) -> ImageAnalysis:
         headers=_auth_headers(settings.VISION_API_KEY),
         timeout=10,
     )
+
+
+def _numbered_images(images: Sequence[ImageSnap]) -> _ImageContent:
+    content: _ImageContent = []
+    for number, photo in enumerate(images, start=1):
+        content.extend(
+            [
+                {"type": "text", "text": f"Фотография #{number}:"},
+                {"type": "image_url", "image_url": {"url": photo.base64}},
+            ]
+        )
+    return content
+
+
+async def match_album_photos(
+    images: Sequence[ImageSnap],
+    lots: Sequence[PhotoLotHint],
+    fixed: dict[int, int],
+    candidates: list[int],
+) -> dict[int, int]:
+    if not candidates or not lots:
+        return {}
+
+    from worker.utils.ai.imstructions import album_photos_instruction
+
+    lot_positions = {lot.position for lot in lots}
+    allowed = set(candidates) - fixed.keys()
+
+    def validate_result(result: AlbumPhotoAssignments) -> None:
+        seen: set[int] = set()
+        for match in result.matches:
+            if (
+                match.photo_number not in allowed
+                or not 1 <= match.photo_number <= len(images)
+                or match.photo_number in seen
+                or match.lot_position not in lot_positions
+            ):
+                raise _InvalidResponse("Недопустимая привязка фото к лоту")
+            seen.add(match.photo_number)
+
+    # Only visual cues from parsed cards, not the original caption, prices or seller fields.
+    user_content: _ImageContent = [
+        {
+            "type": "text",
+            "text": json.dumps(
+                {
+                    "lots": [asdict(lot) for lot in lots],
+                    "fixed_photo_to_lot": fixed,
+                    "unassigned_photo_numbers": candidates,
+                },
+                ensure_ascii=False,
+            ),
+        }
+    ]
+    user_content.extend(_numbered_images(images))
+    settings = _get_settings()
+    output = await request_llm(
+        settings.VISION_MODEL,
+        instructions=album_photos_instruction(),
+        user_content=user_content,
+        response_model=AlbumPhotoAssignments,
+        max_attempts=1,
+        max_completion_tokens=1536,
+        validate_result=validate_result,
+        base_url=settings.VISION_BASE_URL,
+        headers=_auth_headers(settings.VISION_API_KEY),
+        timeout=10,
+    )
+    return {p.photo_number: p.lot_position for p in output.matches}

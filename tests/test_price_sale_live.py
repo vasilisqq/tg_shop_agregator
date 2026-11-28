@@ -95,6 +95,18 @@ def limit_paid_requests(monkeypatch):
             date(2026, 11, 28),
             id="general-sale-with-publication-date",
         ),
+        pytest.param(
+            "Скидка 10 процентов до 22 часов",
+            "sale",
+            {
+                "value": "-10%",
+                "is_all": True,
+                "date_start": None,
+                "date_end": "2026-11-28T22:00:00",
+            },
+            date(2026, 11, 28),
+            id="spelled-out-percent-with-hour-cutoff",
+        ),
     ],
 )
 async def test_classify_and_extract_price_or_sale(

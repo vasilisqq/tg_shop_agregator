@@ -1,8 +1,9 @@
+from collections.abc import Collection
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from worker.database.models import Publication, PublicationPhoto
+from worker.database.models import Post, Publication, PublicationPhoto
 from worker.observability import EventLogger
 from worker.repositories.post_repo import PostRepository
 from worker.repositories.price_event_repo import PriceEventRepository
@@ -16,6 +17,17 @@ from worker.services.post_service import PostService
 from worker.services.pricing import PricingAnalysis
 
 log = EventLogger(__name__)
+
+
+def should_anchor_cover(
+    saved: Publication | None, message_id: int, deleted_ids: Collection[int]
+) -> bool:
+    # Only seed a cover for a new set of lot/photo links, never re-pin a surviving
+    # photo to the first lot just because an earlier message was deleted.
+    return saved is None or (
+        (saved.text_type != "multiple_clothes" or not saved.posts or not saved.photos)
+        and not any(id_ <= message_id for id_ in deleted_ids)
+    )
 
 
 class PublicationService:
@@ -50,10 +62,11 @@ class PublicationService:
             return None
 
         self.messages.add_messages(publication_id, messages)
-        self.posts.add_posts(publication_id, clothes_type, cards)
+        posts = self.posts.add_posts(publication_id, clothes_type, cards)
         if photos:
             # A photo references both the publication and a message within it.
             await self.db.flush()
+            lot_ids = {post.position: post.id for post in posts}
             self.publications.add_photos(
                 [
                     PublicationPhoto(
@@ -62,6 +75,11 @@ class PublicationService:
                         message_id=photo.message_id,
                         telegram_photo_id=photo.telegram_photo_id,
                         s3_key=photo.s3_key,
+                        post_id=lot_ids.get(
+                            1 if position == 1 else photo.lot_position or 0
+                        )
+                        if text_type == "multiple_clothes"
+                        else None,
                     )
                     for position, photo in enumerate(photos, start=1)
                 ]
@@ -170,6 +188,18 @@ class PublicationService:
         if added:
             self.messages.add_messages(publication.id, added)
 
+        anchor_cover = bool(
+            photos
+            and should_anchor_cover(
+                publication,
+                photos[0].message_id,
+                deleted_ids | {i for i, m in known.items() if m.deleted},
+            )
+        )
+        # Vision results refer to the pre-edit lot numbers. Keep those UUIDs even
+        # if a text edit reorders the lots in this transaction.
+        prior_lots = {post.position: post.id for post in publication.posts}
+        new_posts: list[Post] = []
         if cards is not None:
             multiple = "multiple_clothes" in (publication.text_type, text_type)
             after = _source_text(messages)
@@ -193,7 +223,9 @@ class PublicationService:
                             action="supersede_older_events",
                             post_id=post.id,
                         )
-            self.posts.add_positioned(publication.id, clothes_type, additions)
+            new_posts = self.posts.add_positioned(
+                publication.id, clothes_type, additions
+            )
             # A generic future reply must not disable all cards from a multi-lot source.
             revised_type = "multiple_clothes" if multiple else text_type
             publication.text_type = revised_type
@@ -217,7 +249,28 @@ class PublicationService:
             if added:
                 await self.db.flush()
             old_photos = {photo.position: photo for photo in publication.photos}
+            # Slots can be reused after a deletion. Carry links by media identity, not slot.
+            existing_links = {
+                (photo.message_id, photo.telegram_photo_id): photo.post_id
+                for photo in publication.photos
+            }
+            lot_ids = prior_lots or {post.position: post.id for post in new_posts}
+            first_lot = min(
+                [*publication.posts, *new_posts],
+                key=lambda post: post.position,
+                default=None,
+            )
             for position, photo in enumerate(photos, start=1):
+                post_id = None
+                if publication.text_type == "multiple_clothes":
+                    if position == 1 and anchor_cover and first_lot is not None:
+                        post_id = first_lot.id
+                    else:
+                        post_id = existing_links.get(
+                            (photo.message_id, photo.telegram_photo_id)
+                        )
+                        if post_id is None and photo.lot_position is not None:
+                            post_id = lot_ids.get(photo.lot_position)
                 if (saved_photo := old_photos.pop(position, None)) is None:
                     self.db.add(
                         PublicationPhoto(
@@ -226,12 +279,14 @@ class PublicationService:
                             message_id=photo.message_id,
                             telegram_photo_id=photo.telegram_photo_id,
                             s3_key=photo.s3_key,
+                            post_id=post_id,
                         )
                     )
                 else:
                     saved_photo.message_id = photo.message_id
                     saved_photo.telegram_photo_id = photo.telegram_photo_id
                     saved_photo.s3_key = photo.s3_key
+                    saved_photo.post_id = post_id
             for old_photo in old_photos.values():
                 await self.db.delete(old_photo)
         log.debug(

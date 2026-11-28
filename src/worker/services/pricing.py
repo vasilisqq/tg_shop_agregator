@@ -26,6 +26,7 @@ _SIGN = "+-−"
 _CURRENCY = (
     r"(?:[$€£¥₽₴₸]|\b(?:rub|eur|usd|byn|gbp|kzt|uah|руб(?:ль|ля|лей)?|р)\b|US\$)"
 )
+_SPELLED_PERCENT = re.compile(r"(?<=[0-9])[^\S\n]+процент(?:а|ов)?\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +101,11 @@ def _bound(
 def _source_amount(text: str, value: str, *, signed: bool, sale: bool) -> str | None:
     text = re.sub(r"~~[^\n]*?~~", " ", _URL.sub(" ", text))
     amount = value.strip()
+    if sale:
+        # The model extracts the discount from the original post. Compare equivalent units
+        # without changing the number or accepting a cap as a fixed discount.
+        text = _SPELLED_PERCENT.sub("%", text)
+        amount = _SPELLED_PERCENT.sub("%", amount)
     sign = amount[0] if amount and amount[0] in _SIGN else ""
     if sign:
         amount = amount[1:].lstrip()

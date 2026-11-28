@@ -30,6 +30,7 @@ from worker.database.models import (
     PriceEvent,
     Publication,
 )
+from worker.repositories.publication_repo import PublicationRepository
 from worker.schemas.analysis import (
     ClothDescription,
     Price,
@@ -366,7 +367,7 @@ async def test_catalog_visibility_search_prices_sales_pagination_and_photos(db, 
             (13, "-10%", False, None, None, 1),
             (14, "-60%", False, None, None, None),
         ]:
-            text = f"Скидка {value}"
+            text = "Скидка 20 процентов" if id_ == 10 else f"Скидка {value}"
             event = make_event(
                 Sale(value=value, is_all=scope, date_start=starts, date_end=ends),
                 text,
@@ -416,6 +417,10 @@ async def test_catalog_visibility_search_prices_sales_pagination_and_photos(db, 
         "https://photos.invalid/catalog/fake/1%20sample.jpg",
     ]
     assert {sale["value"] for sale in coat["sales"]} == {"-20%", "-10%"}
+    settings.CATALOG_CHANNEL_IDS.append(hidden.id)
+    (other_channel_item,) = await items({"channel": hidden.username})
+    assert other_channel_item["sales"] == []
+    settings.CATALOG_CHANNEL_IDS.remove(hidden.id)
     assert coat["source_url"] == "https://t.me/demo/1"
     assert (await api.get(f"/api/v1/products/{coat['id']}")).json() == coat
     assert await items({"q": "%"}) == []
@@ -446,6 +451,74 @@ async def test_catalog_visibility_search_prices_sales_pagination_and_photos(db, 
         )
     assert [row["name"] for row in await items({"on_sale": True})] == ["Куртка"]
     assert len(await items({"on_sale": False})) == 4
+
+
+async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
+    db, http
+):
+    api, settings = http
+    shop = Channel(
+        id=-1000000000062, username="photos", title="Photos", live_enabled=True
+    )
+    settings.CATALOG_CHANNEL_IDS = [shop.id]
+    items = [card(name, "1 000 ₽") for name in ("Куртка", "Рубашка", "Пальто", "Сумка")]
+    messages = [snap(shop, i, "Лоты" if i == 30 else None) for i in range(30, 36)]
+    photos = [
+        StoredPhoto(i, i + 100, f"fake/{i}.jpg", lot_position)
+        for i, lot_position in enumerate((2, 4, 2, 1, None, 4), start=30)
+    ]
+    async with db() as session:
+        session.add(shop)
+        await PublicationService(session).save(
+            messages, "multiple_clothes", cards=items, clothes_type=None, photos=photos
+        )
+
+    async def products():
+        response = await api.get("/api/v1/products")
+        assert response.status_code == 200
+        return {row["name"]: row for row in response.json()["items"]}
+
+    def album_photos(rows):
+        return {
+            name: [
+                (ph["position"], ph["url"].rsplit("/", 1)[-1]) for ph in row["photos"]
+            ]
+            for name, row in rows.items()
+        }
+
+    before = await products()
+    assert album_photos(before) == {
+        "Куртка": [(1, "30.jpg"), (4, "33.jpg")],
+        "Рубашка": [(3, "32.jpg")],
+        "Пальто": [],
+        "Сумка": [(2, "31.jpg"), (6, "35.jpg")],
+    }
+
+    async with db() as session:
+        saved = await PublicationRepository(session).find(shop.id, [30], None)
+        assert saved is not None
+        assert [photo.message_id for photo in saved.photos] == list(range(30, 36))
+        assert saved.photos[4].post_id is None
+        await PublicationService(session).revise(
+            saved,
+            messages[1:],
+            {30},
+            "multiple_clothes",
+            cards=None,
+            clothes_type=None,
+            photos=[StoredPhoto(31, 131, "fake/31.jpg", 1), *photos[2:]],
+        )
+
+    after = await products()
+    assert {name: row["id"] for name, row in after.items()} == {
+        name: row["id"] for name, row in before.items()
+    }
+    assert album_photos(after) == {
+        "Куртка": [(3, "33.jpg")],
+        "Рубашка": [(2, "32.jpg")],
+        "Пальто": [],
+        "Сумка": [(1, "31.jpg"), (5, "35.jpg")],
+    }
 
 
 async def test_price_event_on_a_multi_lot_publication_changes_only_named_lot(db, http):

@@ -301,6 +301,8 @@ class CatalogRepository:
             photo_list = [
                 CatalogPhoto(position=photo.position, url=url)
                 for photo in publication.photos
+                if publication.text_type != "multiple_clothes"
+                or photo.post_id == post.id
                 if (url := _photo_url(self.photo_base, photo.s3_key)) is not None
             ]
             products.append(

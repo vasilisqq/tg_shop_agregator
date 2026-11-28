@@ -22,7 +22,7 @@ from worker.schemas.analysis import (
     ImageAnalysis,
     TextTypeClassification,
 )
-from worker.schemas.image import ImageSnap, StoredPhoto
+from worker.schemas.image import ImageSnap, PhotoLotHint, StoredPhoto
 from worker.schemas.messages import MessageSnap
 from worker.schemas.queue_schemas import QueueRequest
 from worker.services.pricing import PricingAnalysis
@@ -357,9 +357,16 @@ async def test_ignored_album_marks_the_last_id_processed(repo, history, monkeypa
     subject.client_service.download_image.assert_not_awaited()
 
 
-@pytest.mark.parametrize("text_type", ["cloth_description", "multiple_clothes"])
+@pytest.mark.parametrize(
+    ("text_type", "vision_error"),
+    [
+        ("cloth_description", False),
+        ("multiple_clothes", False),
+        ("multiple_clothes", True),
+    ],
+)
 async def test_import_saves_cards_and_photos_before_watermark(
-    text_type, repo, history, monkeypatch
+    text_type, vision_error, repo, history, monkeypatch, caplog
 ):
     subject, _ = history()
     messages = [
@@ -394,14 +401,23 @@ async def test_import_saves_cards_and_photos_before_watermark(
         brand=None,
     )
     is_single = text_type == "cloth_description"
-    cards = [card] if is_single else [card, card.model_copy(update={"price": "€90"})]
+    cards = (
+        [card]
+        if is_single
+        else [card, card.model_copy(update={"name": "Рубашка", "price": "€90"})]
+    )
     analyze_text = AsyncMock(return_value=card if is_single else cards)
     analyze_images = AsyncMock(
         return_value=ImageAnalysis(clothes_type=7, image_numbers=[1])
     )
+    match = AsyncMock(
+        return_value={3: 2},
+        side_effect=RuntimeError("private provider response") if vision_error else None,
+    )
     monkeypatch.setattr(observer, "analyze_type", classify)
     monkeypatch.setattr(observer, "analyze_text", analyze_text)
     monkeypatch.setattr(observer, "analyze_images", analyze_images)
+    monkeypatch.setattr(observer, "match_album_photos", match)
     upload = Mock(side_effect=lambda _, channel, msg, img: f"{channel}/{msg}/{img}.jpg")
     monkeypatch.setitem(sys.modules, "worker.s3", SimpleNamespace(s3_put_image=upload))
     saved = Mock()
@@ -423,8 +439,18 @@ async def test_import_saves_cards_and_photos_before_watermark(
     ]
     if is_single:
         analyze_images.assert_awaited_once_with(images)
+        match.assert_not_awaited()
     else:
         analyze_images.assert_not_awaited()
+        match.assert_awaited_once_with(
+            images,
+            [PhotoLotHint(1, None, None, None), PhotoLotHint(2, "Рубашка", None, None)],
+            {1: 1},
+            [2, 3],
+        )
+    if vision_error:
+        assert "reason=vision_unavailable error_type=RuntimeError" in caplog.text
+        assert "private provider response" not in caplog.text
     upload.assert_has_calls(
         [call(b"test", CHANNEL_ID, 5, i) for i in (101, 102, 103)], any_order=True
     )
@@ -436,7 +462,12 @@ async def test_import_saves_cards_and_photos_before_watermark(
             cards=cards,
             clothes_type=7 if is_single else None,
             photos=[
-                StoredPhoto(msg_id, img_id, f"{CHANNEL_ID}/5/{img_id}.jpg")
+                StoredPhoto(
+                    msg_id,
+                    img_id,
+                    f"{CHANNEL_ID}/5/{img_id}.jpg",
+                    2 if img_id == 103 and not is_single and not vision_error else None,
+                )
                 for msg_id, img_id in [(5, 101), (5, 102), (7, 103)]
             ],
             pricing=None,
