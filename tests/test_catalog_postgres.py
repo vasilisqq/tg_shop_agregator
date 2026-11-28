@@ -1,0 +1,592 @@
+import asyncio
+import os
+import shutil
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+import pytest_asyncio
+from alembic.config import Config
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from telethon.tl import types as tl
+from telethon.tl.patched import Message as TelegramMessage
+from telethon.utils import get_peer_id
+
+from alembic import command
+from worker import observer
+from worker.api import app
+from worker.database.models import (
+    Category,
+    Channel,
+    Message,
+    Post,
+    PriceEvent,
+    Publication,
+)
+from worker.schemas.analysis import (
+    ClothDescription,
+    Price,
+    Sale,
+    TextTypeClassification,
+)
+from worker.schemas.image import StoredPhoto
+from worker.schemas.messages import MessageSnap
+from worker.scripts import backfill_price_events
+from worker.services import pricing
+from worker.services.pricing import PricingAnalysis, make_event
+from worker.services.publication_service import PublicationService
+from worker.services.telegram_client_service import ChannelMessages
+
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.skipif(
+        os.getenv("RUN_POSTGRES_TESTS") != "1",
+        reason="Set RUN_POSTGRES_TESTS=1 for the disposable PostgreSQL integration tests",
+    ),
+]
+
+NOW = datetime.now(UTC).replace(microsecond=0)
+FIRST = NOW - timedelta(days=3)
+
+
+@pytest.fixture(scope="module")
+def database_url():
+    if os.geteuid() == 0 or not all(
+        shutil.which(tool) for tool in ("initdb", "pg_ctl")
+    ):
+        pytest.skip("Local PostgreSQL binaries and a non-root user are required")
+
+    def run(*args):
+        subprocess.run(args, check=True, capture_output=True, text=True, timeout=30)
+
+    temp_base = Path("/tmp/opencode")
+    with TemporaryDirectory(
+        prefix="tg-catalog-", dir=temp_base if temp_base.is_dir() else None
+    ) as tmp:
+        data = f"{tmp}/data"
+        ctl = ("pg_ctl", "--pgdata", data)
+        port = 55447
+        run(
+            "initdb",
+            "--pgdata",
+            data,
+            "--username",
+            "catalog_test",
+            "--auth=trust",
+            "--encoding=UTF8",
+            "--locale=C.UTF-8",
+            "--nosync",
+        )
+        run(
+            *ctl,
+            "--log",
+            f"{tmp}/postgres.log",
+            "--options",
+            f"-k {tmp} -c listen_addresses= -p {port} -c fsync=off",
+            "--wait",
+            "start",
+        )
+        try:
+            url = f"postgresql+asyncpg://catalog_test@/postgres?host={tmp}&port={port}"
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setitem(
+                    sys.modules,
+                    "worker.config",
+                    SimpleNamespace(settings=SimpleNamespace(database_url=url)),
+                )
+                # Apply migrations without letting Alembic reconfigure pytest's loggers.
+                config = Config()
+                config.set_main_option(
+                    "script_location",
+                    str(Path(__file__).resolve().parents[1] / "alembic"),
+                )
+                command.upgrade(config, "head")
+                command.check(config)
+            yield url
+        finally:
+            run(*ctl, "--wait", "--mode=fast", "stop")
+
+
+@pytest_asyncio.fixture
+async def db(database_url, monkeypatch):
+    engine = create_async_engine(database_url)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "worker.db",
+        SimpleNamespace(get_db=sessions.begin, AsyncSessionLocal=sessions),
+    )
+    try:
+        yield sessions.begin
+    finally:
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def http(monkeypatch):
+    settings = SimpleNamespace(
+        CATALOG_CHANNEL_IDS=[], S3_PUBLIC_BASE_URL="https://photos.invalid/catalog/"
+    )
+    monkeypatch.setitem(
+        sys.modules, "worker.config", SimpleNamespace(settings=settings)
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app), base_url="http://catalog.test"
+    ) as client:
+        yield client, settings
+
+
+def card(name, price, *, brand="Test", size="M"):
+    return ClothDescription(
+        name=name,
+        brand=brand,
+        price=price,
+        size=[size],
+        measures=None,
+        description="В хорошем состоянии",
+        sailer="@demo_contact",
+    )
+
+
+async def test_deleted_post_restores_previous_price_and_base_via_real_queries(
+    db, http, monkeypatch
+):
+    api, settings = http
+    channel = tl.Channel(42, "Shop", tl.ChatPhotoEmpty(), FIRST, username="shop")
+    channel_id = get_peer_id(channel)
+    settings.CATALOG_CHANNEL_IDS = [channel_id]
+    peer = tl.InputPeerChannel(channel.id, 123)
+
+    async with db() as session:
+        session.add(Channel(id=channel_id, title="Shop", username="shop"))
+
+    def msg(id_, text, *, at=FIRST, edited=None, reply=None):
+        return TelegramMessage(
+            id=id_,
+            peer_id=tl.PeerChannel(channel.id),
+            date=at,
+            message=text,
+            edit_date=edited,
+            reply_to=tl.MessageReplyHeader(reply_to_msg_id=reply) if reply else None,
+        )
+
+    first_event_time = FIRST + timedelta(minutes=1)
+    change = msg(11, "3 500 ₽", at=first_event_time, reply=10)
+    latest = msg(12, "3 000 ₽", at=first_event_time, reply=10)
+    messages = {10: msg(10, "Куртка 4 500 ₽"), 11: change, 12: latest}
+
+    async def history(_, *, reverse, offset_id, limit=None):
+        for id_ in sorted(messages, reverse=not reverse):
+            if (id_ > offset_id) if reverse else (id_ < offset_id):
+                yield messages[id_]
+
+    async def fetch(_, ids):
+        return ChannelMessages(
+            {i: messages[i] for i in ids if i in messages}, set(ids) - messages.keys()
+        )
+
+    async def classify(text):
+        return TextTypeClassification(
+            text_type="cloth_description" if text.startswith("Куртка ") else "price"
+        )
+
+    async def parse_price(text, kind):
+        assert kind == "price"
+        return Price(value=text, kind="delta" if text.startswith("-") else "absolute")
+
+    async def parse_listing(text, kind):
+        assert kind == "cloth_description"
+        # An unrelated edit must not advance the base price even if extraction drifts.
+        return card(
+            "Куртка", "500 ₽" if text.endswith("!") else text.removeprefix("Куртка ")
+        )
+
+    monkeypatch.setattr(observer, "analyze_type", classify)
+    monkeypatch.setattr(observer, "analyze_text", parse_listing)
+    monkeypatch.setattr(pricing, "analyze_text", parse_price)
+    telegram = Mock(
+        get_input_entity=AsyncMock(return_value=peer),
+        iter_messages=history,
+        set_receive_updates=AsyncMock(),
+        catch_up=AsyncMock(),
+    )
+    service = Mock(get_client=Mock(return_value=telegram), fetch_channel_messages=fetch)
+    watcher = observer.Observer(service)
+
+    async def update_(event):
+        await watcher._on_update(event)
+        task = watcher._channels[channel_id].task
+        assert task is not None
+        await asyncio.wait_for(task, timeout=3)
+
+    async def shown():
+        response = await api.get("/api/v1/products")
+        assert response.status_code == 200
+        (product,) = response.json()["items"]
+        return product
+
+    await watcher.start()
+    try:
+        await watcher.synchronize_channel(channel, from_message_id=10)
+        product = await shown()
+        assert (product["price"], product["base_price"]) == ("3 000 ₽", "4 500 ₽")
+
+        messages[12] = msg(
+            12,
+            "2 900 ₽",
+            at=first_event_time,
+            edited=FIRST + timedelta(minutes=2),
+            reply=10,
+        )
+        await update_(tl.UpdateEditChannelMessage(messages[12], 1, 1))
+        assert (await shown())["price"] == "2 900 ₽"
+        # An unrelated source edit does not advance the listing's price timestamp.
+        messages[10] = msg(10, "Куртка 4 500 ₽!", edited=FIRST + timedelta(minutes=3))
+        await update_(tl.UpdateEditChannelMessage(messages[10], 2, 1))
+        current = await shown()
+        assert (current["price"], current["base_price"]) == ("2 900 ₽", "4 500 ₽")
+
+        del messages[12]
+        await update_(tl.UpdateDeleteChannelMessages(channel.id, [12], 3, 1))
+        assert (await shown())["price"] == "3 500 ₽"
+        async with db() as session:
+            archived = await session.get(Message, (12, channel_id))
+            assert (
+                archived is not None and archived.deleted and archived.text == "2 900 ₽"
+            )
+            assert (
+                await session.get(PriceEvent, archived.publication_id)
+            ).value == "2 900 ₽"
+
+        # A missed deletion is corrected by the existing manual reconciliation.
+        del messages[11]
+        await watcher.synchronize_channel(channel)
+        assert (await shown())["price"] == "4 500 ₽"
+
+        messages[13] = msg(13, "-500 ₽", at=FIRST + timedelta(minutes=4), reply=10)
+        await update_(tl.UpdateNewChannelMessage(messages[13], 4, 1))
+        current = await shown()
+        assert current["price"] is None and current["price_event"] == {
+            "kind": "delta",
+            "value": "-500 ₽",
+        }
+
+        messages[10] = msg(10, "Куртка 4 100 ₽", edited=FIRST + timedelta(minutes=5))
+        await update_(tl.UpdateEditChannelMessage(messages[10], 5, 1))
+        current = await shown()
+        assert (current["id"], current["price"], current["base_price"]) == (
+            product["id"],
+            "4 100 ₽",
+            "4 100 ₽",
+        )
+        assert current["price_event"] is None
+    finally:
+        await watcher.stop()
+
+
+def snap(channel, id_, text, *, date=FIRST, reply=None):
+    return MessageSnap(
+        id=id_,
+        channel_id=channel.id,
+        text=text,
+        grouped_id=None,
+        published_at=date,
+        reply_to_message_id=reply,
+    )
+
+
+async def test_catalog_visibility_search_prices_sales_pagination_and_photos(db, http):
+    api, settings = http
+    shop = Channel(
+        id=-1000000000051,
+        username="demo",
+        title="Demo",
+        live_enabled=True,
+        timezone="UTC",
+    )
+    hidden = Channel(
+        id=-1000000000052,
+        username="hidden",
+        title="Hidden",
+        live_enabled=True,
+        timezone="UTC",
+    )
+    left = Channel(
+        id=-1000000000053,
+        username="left",
+        title="Left",
+        is_active=False,
+        live_enabled=True,
+        timezone="UTC",
+    )
+    joined = Channel(
+        id=-1000000000054, username="joined", title="Joined", live_enabled=False
+    )
+
+    async with db() as session:
+        session.add_all(
+            [shop, hidden, left, joined, Category(id=511, name="Верхняя одежда")]
+        )
+        service = PublicationService(session)
+        for channel, id_, item in [
+            (shop, 1, card("Куртка", "4 500 ₽")),
+            (shop, 2, card("Пальто", "3\u202f100 ₽", size="L")),
+            (shop, 3, card("Ботинки", "€80")),
+            (shop, 4, card("Кепка", "3 000 ₽ / 100 BYN")),
+            (shop, 5, card("В архиве", "600 ₽")),
+            (shop, 6, card("Сумка", "3000")),
+            (hidden, 1, card("Не публикуем", "25 EUR")),
+            (left, 1, card("Канал отключён", "900 ₽")),
+            (joined, 1, card("Канал без синхронизации", "800 ₽")),
+        ]:
+            await service.save(
+                [snap(channel, id_, item.name, date=FIRST + timedelta(minutes=id_))],
+                "cloth_description",
+                cards=[item],
+                clothes_type=511,
+                photos=[StoredPhoto(1, n, f"fake/{n} sample.jpg") for n in (2, 1)]
+                if channel is shop and id_ == 1
+                else [],
+            )
+        await session.execute(
+            update(Post).where(Post.name == "В архиве").values(active=False)
+        )
+
+        for id_, value, scope, starts, ends, reply in [
+            (10, "-20%", True, NOW.date() - timedelta(days=1), NOW.date(), None),
+            (11, "-40%", True, None, NOW.date() - timedelta(days=2), None),
+            (12, "-30%", True, NOW.date() + timedelta(days=1), None, None),
+            (13, "-10%", False, None, None, 1),
+            (14, "-60%", False, None, None, None),
+        ]:
+            text = f"Скидка {value}"
+            event = make_event(
+                Sale(value=value, is_all=scope, date_start=starts, date_end=ends),
+                text,
+                shop,
+                id_,
+                reply_ids=(reply,) if reply else (),
+            )
+            assert event is not None
+            await service.save(
+                [snap(shop, id_, text, reply=reply)],
+                "sale",
+                cards=[],
+                clothes_type=None,
+                photos=[],
+                pricing=PricingAnalysis(event),
+            )
+
+    assert (await api.get("/api/v1/products")).json()["items"] == []
+    settings.CATALOG_CHANNEL_IDS = [shop.id, left.id, joined.id]
+
+    async def items(params=None):
+        response = await api.get("/api/v1/products", params=params)
+        assert response.status_code == 200
+        return response.json()["items"]
+
+    products = await items()
+    assert [row["name"] for row in products] == [
+        "Сумка",
+        "Кепка",
+        "Ботинки",
+        "Пальто",
+        "Куртка",
+    ]
+    products = await items(
+        {
+            "q": "КУРТКА test",
+            "brand": "TEST",
+            "channel": "@DEMO",
+            "size": "m",
+            "category_id": 511,
+        }
+    )
+    (coat,) = products
+    assert coat["price"] == "4 500 ₽" and coat["base_price"] == "4 500 ₽"
+    assert [photo["url"] for photo in coat["photos"]] == [
+        "https://photos.invalid/catalog/fake/2%20sample.jpg",
+        "https://photos.invalid/catalog/fake/1%20sample.jpg",
+    ]
+    assert {sale["value"] for sale in coat["sales"]} == {"-20%", "-10%"}
+    assert coat["source_url"] == "https://t.me/demo/1"
+    assert (await api.get(f"/api/v1/products/{coat['id']}")).json() == coat
+    assert await items({"q": "%"}) == []
+    assert [
+        row["name"]
+        for row in await items(
+            {"currency": "RUB", "sort": "price_asc", "max_price": 5000}
+        )
+    ] == ["Пальто", "Куртка"]
+    assert [
+        row["name"] for row in await items({"currency": "EUR", "sort": "price_desc"})
+    ] == ["Ботинки"]
+    assert (
+        len(await items({"on_sale": True})) == 5
+        and await items({"on_sale": False}) == []
+    )
+    page = (await api.get("/api/v1/products?limit=1&offset=1&sort=oldest")).json()
+    assert page["has_more"] and page["items"][0]["name"] == "Пальто"
+    assert (await api.get("/api/v1/categories")).json() == [
+        {"id": 511, "name": "Верхняя одежда", "parent_id": None}
+    ]
+
+    async with db() as session:
+        await session.execute(
+            update(Message)
+            .where(Message.channel_id == shop.id, Message.id == 10)
+            .values(deleted=True)
+        )
+    assert [row["name"] for row in await items({"on_sale": True})] == ["Куртка"]
+    assert len(await items({"on_sale": False})) == 4
+
+
+async def test_price_event_on_a_multi_lot_publication_changes_only_named_lot(db, http):
+    api, settings = http
+    shop = Channel(
+        id=-1000000000055, username="multi", title="Multi", live_enabled=True
+    )
+    settings.CATALOG_CHANNEL_IDS = [shop.id]
+    async with db() as session:
+        session.add(shop)
+        service = PublicationService(session)
+        await service.save(
+            [snap(shop, 10, "Худи размер S — 4 000 ₽\nХуди размер L — 4 500 ₽")],
+            "multiple_clothes",
+            cards=[
+                card("Худи", "4 000 ₽", size="S"),
+                card("Худи", "4 500 ₽", size="L"),
+            ],
+            clothes_type=None,
+            photos=[],
+        )
+        for id_, text, value, reply in [
+            (
+                11,
+                "Худи размер S: 3 000 ₽ [лот](https://t.me/multi/10)",
+                "3 000 ₽",
+                None,
+            ),
+            (12, "Худи: 2 000 ₽", "2 000 ₽", 10),
+        ]:
+            event = make_event(
+                Price(value=value, kind="absolute"),
+                text,
+                shop,
+                id_,
+                reply_ids=(reply,) if reply else (),
+            )
+            assert event is not None and event.target_message_id == 10
+            await service.save(
+                [snap(shop, id_, text, reply=reply)],
+                "price",
+                cards=[],
+                clothes_type=None,
+                photos=[],
+                pricing=PricingAnalysis(event),
+            )
+
+    async def by_size():
+        response = await api.get("/api/v1/products")
+        assert response.status_code == 200
+        return {
+            row["size"][0]: (row["id"], row["price"])
+            for row in response.json()["items"]
+        }
+
+    current = await by_size()
+    assert {size: price for size, (_, price) in current.items()} == {
+        "S": "3 000 ₽",
+        "L": "4 500 ₽",
+    }
+    async with db() as session:
+        await session.execute(
+            update(Message)
+            .where(Message.channel_id == shop.id, Message.id == 11)
+            .values(deleted=True)
+        )
+    assert await by_size() == {"S": (current["S"][0], "4 000 ₽"), "L": current["L"]}
+
+
+async def test_late_listing_and_bounded_backfill_without_telegram(
+    db, http, monkeypatch
+):
+    api, settings = http
+    shop = Channel(
+        id=-1000000000061,
+        username="late",
+        title="Late",
+        live_enabled=True,
+        timezone="UTC",
+    )
+    settings.CATALOG_CHANNEL_IDS = [shop.id]
+    async with db() as session:
+        session.add(shop)
+        service = PublicationService(session)
+        event = make_event(
+            Price(value="3000", kind="absolute"), "3000", shop, 11, reply_ids=(10,)
+        )
+        await service.save(
+            [snap(shop, 11, "3000", reply=10)],
+            "price",
+            cards=[],
+            clothes_type=None,
+            photos=[],
+            pricing=PricingAnalysis(event),
+        )
+        await service.save(
+            [snap(shop, 10, "Куртка")],
+            "cloth_description",
+            cards=[card("Куртка", "4000")],
+            clothes_type=None,
+            photos=[],
+        )
+        await service.save(
+            [snap(shop, 12, "2500", date=FIRST + timedelta(minutes=1), reply=10)],
+            "price",
+            cards=[],
+            clothes_type=None,
+            photos=[],
+        )
+        await service.save(
+            [snap(shop, 13, "Цена завтра", reply=10)],
+            "price",
+            cards=[],
+            clothes_type=None,
+            photos=[],
+        )
+
+    async def price():
+        (row,) = (await api.get("/api/v1/products")).json()["items"]
+        return row["price"]
+
+    assert await price() == "3000"
+    analyze = AsyncMock(
+        side_effect=lambda text, _: Price(
+            value=text if text.isdecimal() else None,
+            kind="absolute" if text.isdecimal() else None,
+        )
+    )
+    monkeypatch.setattr(pricing, "analyze_text", analyze)
+    assert await backfill_price_events.backfill(shop.id, 1) == 1
+    assert await price() == "2500"
+    assert await backfill_price_events.backfill(shop.id, 5) == 1
+    assert await backfill_price_events.backfill(shop.id, 5) == 0
+    assert analyze.await_count == 2
+    async with db() as session:
+        assert (
+            await session.scalar(
+                select(Publication.pricing_checked).where(
+                    Publication.channel_id == shop.id,
+                    Publication.first_message_id == 13,
+                )
+            )
+            is True
+        )

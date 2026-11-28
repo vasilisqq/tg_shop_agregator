@@ -1,0 +1,330 @@
+import re
+from collections import defaultdict
+from collections.abc import Collection, Sequence
+from urllib.parse import quote, urlsplit
+from uuid import UUID
+
+from sqlalchemy import (
+    Nullable,
+    Numeric,
+    Row,
+    Text,
+    and_,
+    case,
+    cast,
+    func,
+    or_,
+    select,
+    true,
+)
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased, selectinload
+from sqlalchemy.sql import ColumnElement
+
+from worker.database.models import (
+    Category,
+    Channel,
+    Message,
+    Post,
+    PriceEvent,
+    Publication,
+)
+from worker.schemas.catalog import (
+    CatalogCategory,
+    CatalogChannel,
+    CatalogPhoto,
+    CatalogPriceEvent,
+    CatalogSale,
+    Currency,
+    Product,
+    ProductPage,
+    ProductQuery,
+)
+
+_CURRENCIES: dict[Currency, str] = {
+    "RUB": r"(?:RUB|₽|руб\.?)",
+    "EUR": r"(?:EUR|€)",
+    "USD": r"(?:USD|US\$)",
+    "BYN": r"BYN",
+    "GBP": r"GBP",
+    "KZT": r"(?:KZT|₸)",
+    "UAH": r"(?:UAH|₴)",
+}
+_NUMBER = (
+    r"((?:[0-9]{1,3}(?:[ \u00a0\u202f][0-9]{3}){1,4}|[0-9]{1,15})"
+    r"(?:[.,][0-9]{1,2})?)"
+)
+type _CatalogRow = Row[
+    Post, Publication, Channel, Category | None, str | None, str | None, str | None
+]
+
+
+def _amount(price: ColumnElement[str | None], currency: Currency) -> ColumnElement:
+    # Match the entire price in one currency. A range, multiple amounts or a delta isn't sortable.
+    token, ws = _CURRENCIES[currency], r"[[:space:]]*"
+    suffix = func.regexp_match(
+        price, f"^{ws}{_NUMBER}{ws}{token}{ws}$", "i", type_=ARRAY(Text)
+    )[1]
+    prefix = func.regexp_match(
+        price, f"^{ws}{token}{ws}{_NUMBER}{ws}$", "i", type_=ARRAY(Text)
+    )[1]
+    text = func.coalesce(suffix, prefix)
+    return cast(
+        func.replace(func.translate(text, " \u00a0\u202f", ""), ",", "."),
+        Numeric(17, 2),
+    )
+
+
+def _sale_conditions(source: type[Publication]) -> tuple:
+    now = func.now()
+    return (
+        PriceEvent.kind == "sale",
+        source.published_at <= now,
+        source.messages.any(Message.deleted.is_(False)),
+        or_(PriceEvent.starts_at.is_(None), PriceEvent.starts_at <= now),
+        or_(PriceEvent.ends_at.is_(None), PriceEvent.ends_at >= now),
+    )
+
+
+def _photo_url(base: str, key: str) -> str | None:
+    base = base.rstrip("/")
+    if urlsplit(base).scheme not in ("http", "https"):
+        return None
+    if key.startswith(base + "/"):
+        key = key[len(base) + 1 :]
+    if "://" in key or any(part in ("", ".", "..") for part in key.split("/")):
+        return None
+    return f"{base}/{quote(key, safe='/')}"
+
+
+class CatalogRepository:
+    def __init__(self, db: AsyncSession, channel_ids: Collection[int], photo_base: str):
+        self.db = db
+        self.channel_ids = tuple(channel_ids)
+        self.photo_base = photo_base
+
+    def _visible(self):
+        # Joining or syncing a channel is not consent to publish its catalog.
+        return and_(
+            Channel.id.in_(self.channel_ids),
+            Channel.is_active,
+            Channel.live_enabled,
+            Post.active,
+        )
+
+    def _product_query(self):
+        source = aliased(Publication)
+        # A lateral join picks one surviving event for this lot, without replacing the base price.
+        latest = (
+            select(PriceEvent.kind, PriceEvent.value)
+            .join(source, source.id == PriceEvent.source_publication_id)
+            .where(
+                PriceEvent.post_id == Post.id,
+                PriceEvent.kind.in_(("absolute", "delta")),
+                source.channel_id == Publication.channel_id,
+                source.published_at.is_not(None),
+                source.messages.any(Message.deleted.is_(False)),
+                or_(
+                    Post.price_changed_at.is_(None),
+                    # A direct base price edit wins even if an event has exactly the same timestamp.
+                    source.published_at > Post.price_changed_at,
+                ),
+            )
+            .order_by(
+                source.published_at.desc(), source.first_message_id.desc().nulls_last()
+            )
+            .limit(1)
+            .correlate(Post, Publication)
+            .lateral("latest_price_event")
+        )
+        price = case(
+            (latest.c.kind == "delta", None),
+            (latest.c.kind == "absolute", latest.c.value),
+            else_=Post.price,
+        ).label("price")
+        statement = (
+            select(
+                Post,
+                Publication,
+                Channel,
+                Nullable(Category),
+                latest.c.kind,
+                latest.c.value,
+                price,
+            )
+            .select_from(Post)
+            .join(Publication, Post.publication_id == Publication.id)
+            .join(Channel, Channel.id == Publication.channel_id)
+            .outerjoin(Category, Category.id == Post.kind)
+            .outerjoin(latest, true())
+            .where(self._visible())
+            .options(selectinload(Publication.photos))
+        )
+        return statement, price
+
+    async def list_products(self, query: ProductQuery) -> ProductPage:
+        statement, price = self._product_query()
+        for term in (query.q or "").split():
+            statement = statement.where(
+                or_(
+                    Post.name.icontains(term, autoescape=True),
+                    Post.brand.icontains(term, autoescape=True),
+                    Post.description.icontains(term, autoescape=True),
+                    Category.name.icontains(term, autoescape=True),
+                )
+            )
+        if query.category_id is not None:
+            statement = statement.where(Post.kind == query.category_id)
+        if query.brand is not None:
+            statement = statement.where(
+                func.lower(Post.brand) == func.lower(query.brand)
+            )
+        if query.channel is not None:
+            statement = statement.where(
+                func.lower(Channel.username) == query.channel.removeprefix("@").lower()
+            )
+        if query.size is not None:
+            size = func.unnest(Post.size).column_valued("listed_size")
+            matched = (
+                select(1)
+                .where(func.lower(size) == func.lower(query.size))
+                .correlate(Post)
+                .exists()
+            )
+            statement = statement.where(matched)
+        if query.on_sale is not None:
+            # Sales are separate from the effective price and use their own time bounds.
+            source = aliased(Publication)
+            on_sale = (
+                select(1)
+                .select_from(PriceEvent)
+                .join(source, source.id == PriceEvent.source_publication_id)
+                .where(
+                    source.channel_id == Channel.id,
+                    or_(PriceEvent.channel_wide, PriceEvent.post_id == Post.id),
+                    *_sale_conditions(source),
+                )
+                .correlate(Post, Channel)
+                .exists()
+            )
+            statement = statement.where(on_sale if query.on_sale else ~on_sale)
+        if query.currency is not None:
+            amount = _amount(price, query.currency)
+            statement = statement.where(amount.is_not(None))
+            if query.min_price is not None:
+                statement = statement.where(amount >= query.min_price)
+            if query.max_price is not None:
+                statement = statement.where(amount <= query.max_price)
+            if query.sort == "price_asc":
+                statement = statement.order_by(amount.asc())
+            elif query.sort == "price_desc":
+                statement = statement.order_by(amount.desc())
+        date_order = (
+            Publication.published_at.asc()
+            if query.sort == "oldest"
+            else Publication.published_at.desc()
+        )
+        statement = statement.order_by(
+            date_order.nulls_last(), Publication.id, Post.position, Post.id
+        )
+        # Fetch one extra row to detect a next page without a separate COUNT statement.
+        result = await self.db.execute(
+            statement.offset(query.offset).limit(query.limit + 1)
+        )
+        rows = result.all()
+        return ProductPage(
+            items=await self._products(rows[: query.limit]),
+            limit=query.limit,
+            offset=query.offset,
+            has_more=len(rows) > query.limit,
+        )
+
+    async def get_product(self, post_id: UUID) -> Product | None:
+        statement, _ = self._product_query()
+        rows = (await self.db.execute(statement.where(Post.id == post_id))).all()
+        products = await self._products(rows)
+        return products[0] if products else None
+
+    async def list_categories(self) -> list[CatalogCategory]:
+        used = (
+            select(Post.kind)
+            .join(Publication, Publication.id == Post.publication_id)
+            .join(Channel, Channel.id == Publication.channel_id)
+            .where(self._visible(), Post.kind.is_not(None))
+        )
+        categories = await self.db.scalars(
+            select(Category)
+            .where(Category.id.in_(used))
+            .order_by(Category.name, Category.id)
+        )
+        return [CatalogCategory.model_validate(category) for category in categories]
+
+    async def _products(self, rows: Sequence[_CatalogRow]) -> list[Product]:
+        if not rows:
+            return []
+        ids = {row[0].id for row in rows}
+        channels = {row[2].id for row in rows}
+        sale_rows = await self.db.execute(
+            select(PriceEvent, Publication.channel_id)
+            .join(Publication, Publication.id == PriceEvent.source_publication_id)
+            .where(
+                Publication.channel_id.in_(channels),
+                or_(PriceEvent.channel_wide, PriceEvent.post_id.in_(ids)),
+                *_sale_conditions(Publication),
+            )
+            .order_by(
+                Publication.published_at.desc(),
+                Publication.first_message_id.desc().nulls_last(),
+            )
+        )
+        sales: dict[tuple[int, UUID | None], list[CatalogSale]] = defaultdict(list)
+        # The None key represents a channel-wide sale, not an unresolved per-lot sale.
+        for sale, channel_id in sale_rows:
+            sales[channel_id, sale.post_id].append(
+                CatalogSale(
+                    value=sale.value,
+                    is_all=sale.is_all,
+                    date_start=sale.date_start,
+                    date_end=sale.date_end,
+                )
+            )
+        products = []
+        for post, publication, channel, category, kind, value, price in rows:
+            username = channel.username.removeprefix("@")
+            source_url = (
+                f"https://t.me/{username}/{publication.first_message_id}"
+                if re.fullmatch(r"[a-zA-Z0-9_]+", username)
+                and publication.first_message_id is not None
+                else None
+            )
+            photo_list = [
+                CatalogPhoto(position=photo.position, url=url)
+                for photo in publication.photos
+                if (url := _photo_url(self.photo_base, photo.s3_key)) is not None
+            ]
+            products.append(
+                Product(
+                    id=post.id,
+                    name=post.name,
+                    brand=post.brand,
+                    description=post.description,
+                    size=post.size,
+                    measures=post.measures,
+                    seller=post.seller,
+                    category=CatalogCategory.model_validate(category)
+                    if category is not None
+                    else None,
+                    base_price=post.price,
+                    price=price,
+                    price_event=CatalogPriceEvent(kind=kind, value=value)
+                    if kind in ("absolute", "delta") and value is not None
+                    else None,
+                    sales=[*sales[channel.id, post.id], *sales[channel.id, None]],
+                    channel=CatalogChannel(username=username, title=channel.title),
+                    published_at=publication.published_at,
+                    source_url=source_url,
+                    photos=photo_list,
+                )
+            )
+        return products

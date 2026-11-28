@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     S3_REGION: str
     S3_BUCKET: str
     S3_PUBLIC_BASE_URL: str
+    # Publication in the buyer-facing API is opt-in, independent of subscribing.
+    CATALOG_CHANNEL_IDS: list[int] = Field(default_factory=list)
 
     TEST_CHANNEL_USERNAME: str
 

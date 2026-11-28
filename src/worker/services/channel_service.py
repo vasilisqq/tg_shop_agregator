@@ -20,13 +20,13 @@ class ChannelService:
         )
         return channel
 
-    async def leave_channel(self, channel_username: str):
+    async def leave_channel(self, channel_username: str) -> Channel:
         channel = await self.client_service.leave_channel(channel_username)
         await self.channel_repository.disactivate_channel(
             self.client_service.get_peer_id(channel)
         )
 
-        return "воркер отписался от канала"
+        return channel
 
     async def change_watermark(self, channel_id: int, message_id: int):
         await self.channel_repository.change_watermark(channel_id, message_id)

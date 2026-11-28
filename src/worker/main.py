@@ -1,20 +1,18 @@
-import asyncio
-from asyncio.exceptions import CancelledError
-
-from worker.broker import Broker
-from worker.session import open_client
+from worker.observability import run_cli
 
 
-async def main():
+async def main() -> None:
+    from worker.broker import Broker
+    from worker.session import open_client
+
     async with open_client() as client:
         broker = Broker(client)
         await broker.start()
         try:
-            await asyncio.Event().wait()
-        except CancelledError:
-            print("\nОстанавливаем воркер...")
+            await client.disconnected
+        finally:
             await broker.stop()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    run_cli("worker", main)

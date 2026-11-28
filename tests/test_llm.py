@@ -10,6 +10,7 @@ import pytest
 from pydantic import SecretStr
 
 from worker import llm
+from worker.observability import log_context
 from worker.schemas.analysis import ImageAnalysis, TextTypeClassification
 from worker.schemas.image import ImageSnap
 
@@ -98,9 +99,12 @@ async def test_retries_transient_failures_without_logging_response_text(
 ):
     requests, sleep = mock_api(failure, completion({"text_type": "price"}))
 
-    assert (await classify()).text_type == "price"
+    with log_context(channel_id=-1000000000042, message_id=1500):
+        assert (await classify()).text_type == "price"
     assert len(requests) == 2
     sleep.assert_awaited_once_with(delay)
+    assert "message_id=1500 schema=TextTypeClassification outcome=retry" in caplog.text
+    assert f"attempt=1 max_attempts=3 retry_in_s={delay}" in caplog.text
     assert "provider body" not in caplog.text
 
 
@@ -108,13 +112,17 @@ async def test_retries_transient_failures_without_logging_response_text(
     "reply",
     [httpx.Response(401), httpx.Response(400, json={"error": "invalid request"})],
 )
-async def test_permanent_http_error_is_not_retried_or_masked(mock_api, reply):
+async def test_permanent_http_error_is_not_retried_or_masked(mock_api, reply, caplog):
     requests, sleep = mock_api(reply)
     with pytest.raises(httpx.HTTPStatusError) as error:
         await classify()
     assert error.value.response.status_code == reply.status_code
     assert len(requests) == 1
     sleep.assert_not_awaited()
+    assert (
+        f"outcome=failed error_type=HTTPStatusError status={reply.status_code}"
+        in caplog.text
+    )
 
 
 @pytest.mark.parametrize(

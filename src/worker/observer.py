@@ -1,89 +1,709 @@
 import asyncio
-from typing import Literal
+from collections.abc import Callable, Collection, Iterable
+from itertools import batched
+from time import perf_counter
 
+from telethon import events
+from telethon.extensions import markdown
 from telethon.tl import types as tl
 from telethon.tl.functions.messages import GetRichMessageRequest
 from telethon.tl.patched import Message as TelegramMessage
 from telethon.utils import get_peer_id
 
+from worker.database.models import Publication
 from worker.exceptions import SyncStartError
+from worker.live_updates import ChannelUpdates
 from worker.llm import analyze_images, analyze_text, analyze_type
+from worker.observability import EventLogger, elapsed_ms, log_context
 from worker.repositories.channel_repo import ChannelRepository
+from worker.repositories.publication_repo import PublicationRepository
+from worker.schemas.analysis import ClothDescription
+from worker.schemas.image import StoredPhoto
 from worker.schemas.messages import MessageSnap
-from worker.services.message_service import MessageService
-from worker.services.post_service import PostService
-from worker.services.telegram_client_service import TelegramClientService
+from worker.services.pricing import PricingAnalysis, analyze_pricing
+from worker.services.publication_service import PublicationService
+from worker.services.telegram_client_service import (
+    ChannelMessages,
+    TelegramClientService,
+)
+
+CHANNEL_MESSAGES_BATCH = 100
+log = EventLogger(__name__)
+
+type TelegramUpdate = (
+    tl.UpdateNewChannelMessage
+    | tl.UpdateEditChannelMessage
+    | tl.UpdateDeleteChannelMessages
+)
+
+
+class _ChangedWhileProcessing(Exception):
+    pass
 
 
 class Observer:
     def __init__(self, client_service: TelegramClientService):
         self.client_service = client_service
         self.client = client_service.get_client()
-        self.posts_semaphore = asyncio.Semaphore(5)
+        self._channels: dict[int, ChannelUpdates] = {}
+        self._listening = False
+
+    async def start(self) -> None:
+        from worker.db import get_db
+
+        started = perf_counter()
+        with log_context(db_operation="channel.list_live"):
+            async with get_db() as session:
+                channels = await ChannelRepository(session).list_live()
+        for saved in channels:
+            self._channels[saved.id] = ChannelUpdates(
+                saved.id,
+                saved.username,
+                saved.sync_start_id or (saved.high_watermark or 0) + 1,
+            )
+            log.info(
+                "telegram.tracking",
+                outcome="restored",
+                channel_id=saved.id,
+                start_id=self._channels[saved.id].start_id,
+                high_watermark=saved.high_watermark,
+            )
+        # Recover subscriptions and install the callback before asking for missed events.
+        self.client.add_event_handler(
+            self._on_update,
+            events.Raw(
+                (
+                    tl.UpdateNewChannelMessage,
+                    tl.UpdateEditChannelMessage,
+                    tl.UpdateDeleteChannelMessages,
+                )
+            ),
+        )
+        self._listening = True
+        await self.client.set_receive_updates(True)
+        await self.client.catch_up()
+        log.info(
+            "telegram.listener",
+            outcome="ready",
+            tracked_channels=len(channels),
+            catch_up_requested=True,
+            elapsed_ms=elapsed_ms(started),
+        )
+
+    async def stop(self) -> None:
+        if self._listening:
+            self.client.remove_event_handler(self._on_update)
+            self._listening = False
+        await asyncio.gather(*(self.stop_channel(id_) for id_ in list(self._channels)))
+        log.info("telegram.listener", outcome="stopped")
+
+    async def stop_channel(self, channel_id: int) -> None:
+        state = self._channels.pop(channel_id, None)
+        if state is not None:
+            if state.task is not None:
+                state.task.cancel()
+                await asyncio.gather(state.task, return_exceptions=True)
+            log.info(
+                "telegram.tracking",
+                outcome="stopped",
+                channel_id=channel_id,
+                pending=len(state.pending),
+            )
+
+    async def _on_update(self, update: TelegramUpdate) -> None:
+        if isinstance(update, tl.UpdateDeleteChannelMessages):
+            channel_id = get_peer_id(tl.PeerChannel(update.channel_id))
+            ids, grouped_id, deleted = update.messages, None, True
+            edit_date = None
+            kind = "delete"
+        elif isinstance(
+            update, (tl.UpdateNewChannelMessage, tl.UpdateEditChannelMessage)
+        ):
+            message = update.message
+            if not isinstance(message.peer_id, tl.PeerChannel):
+                return
+            channel_id = get_peer_id(message.peer_id)
+            if not isinstance(message, TelegramMessage):
+                log.debug(
+                    "telegram.message",
+                    source="live",
+                    channel_id=channel_id,
+                    message_id=message.id,
+                    outcome="skipped",
+                    reason="service_or_empty_message",
+                )
+                return
+            ids, grouped_id, deleted = [message.id], message.grouped_id, False
+            edit_date = message.edit_date
+            kind = "edit" if isinstance(update, tl.UpdateEditChannelMessage) else "new"
+        else:
+            return
+
+        if not ids:
+            return
+        state = self._channels.get(channel_id)
+        for id_ in ids:
+            if state is None:
+                log.debug(
+                    "telegram.message",
+                    source="live",
+                    channel_id=channel_id,
+                    message_id=id_,
+                    outcome="skipped",
+                    reason="channel_not_tracked",
+                    update=kind,
+                )
+                continue
+            log.debug(
+                "telegram.update",
+                channel_id=channel_id,
+                message_id=id_,
+                outcome="received",
+                update=kind,
+            )
+            state.enqueue(id_, grouped_id, deleted=deleted, edit_date=edit_date)
+        if state is not None and (state.task is None or state.task.done()):
+            state.task = asyncio.create_task(
+                self._drain_updates(state), name=f"live-channel-{channel_id}"
+            )
+
+    async def _drain_updates(self, state: ChannelUpdates) -> None:
+        retry_delay = 1
+        while state.pending:
+            # History and live writes share only this channel's lock.
+            async with state.lock:
+                if not state.pending:
+                    return
+                id_ = next(iter(state.pending))
+                failed = not await self._try_update(state, id_)
+            if failed:
+                log.warning(
+                    "telegram.retry",
+                    channel_id=state.channel_id,
+                    message_id=id_,
+                    outcome="scheduled",
+                    retry_in_s=retry_delay,
+                    pending=len(state.pending),
+                )
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(retry_delay * 2, 60)
+            else:
+                retry_delay = 1
+
+    async def _try_update(self, state: ChannelUpdates, id_: int) -> bool:
+        event = state.pending[id_]
+        try:
+            with log_context(source="live", queued_revision=event.revision):
+                await self._process_publication(
+                    state, ids=(id_,), grouped_id=event.grouped_id
+                )
+        except Exception:  # noqa: BLE001 - _process_publication logged the failure; keep this lane running
+            # Keep failed work and any newer event. Other IDs get a turn before the retry.
+            if id_ in state.pending:
+                state.pending[id_] = state.pending.pop(id_)
+            return False
+        return True
+
+    async def _resolve_peer(self, state: ChannelUpdates) -> tl.TypeInputPeer:
+        if state.peer is None:
+            try:
+                peer = await self.client.get_input_entity(state.channel_id)
+            except ValueError:
+                log.debug(
+                    "telegram.peer",
+                    outcome="fallback",
+                    reason="peer_id_not_in_session_cache",
+                )
+                peer = await self.client.get_input_entity(state.username)
+            if get_peer_id(peer) != state.channel_id:
+                log.warning(
+                    "telegram.peer", outcome="failed", reason="peer_id_mismatch"
+                )
+                raise ValueError("Не удалось найти исходный Telegram-канал")
+            state.peer = peer
+        return state.peer
 
     async def get_sync_offset(
         self, channel_id: int, from_message_id: int | None
     ) -> int:
         from worker.db import get_db
 
-        async with get_db() as session:
-            saved = await ChannelRepository(session).get_channel_by_id(channel_id)
+        with log_context(channel_id=channel_id, start_id=from_message_id):
+            with log_context(db_operation="channel.sync_offset"):
+                async with get_db() as session:
+                    saved = await ChannelRepository(session).get_channel_by_id(
+                        channel_id
+                    )
             if saved is None or not saved.is_active:
-                raise SyncStartError("Сначала подключи канал: /join @username.")
-            watermark = saved.high_watermark
-
-        if watermark is not None:
-            if from_message_id is not None:
-                raise SyncStartError(
-                    "Для продолжения используй /sync без начального поста."
+                log.info(
+                    "telegram.sync_offset",
+                    outcome="rejected",
+                    reason="channel_not_active",
                 )
-            return watermark
-        if from_message_id is None:
-            raise SyncStartError("Укажи начальный пост: /sync @username 1500.")
-        if not 1 <= from_message_id <= 2**31 - 1:
-            raise SyncStartError("Некорректный ID начального поста.")
-        return from_message_id - 1
+                raise SyncStartError("Сначала подключи канал: /join @username.")
+            watermark, start_id = saved.high_watermark, saved.sync_start_id
+
+            # None is uninitialized; zero means we've already checked history starting at ID 1.
+            if watermark is not None:
+                if from_message_id is not None:
+                    log.info(
+                        "telegram.sync_offset",
+                        outcome="rejected",
+                        reason="resume_needs_no_start_id",
+                        high_watermark=watermark,
+                    )
+                    raise SyncStartError(
+                        "Для продолжения используй /sync без начального поста."
+                    )
+                return watermark
+            if from_message_id is None:
+                log.info(
+                    "telegram.sync_offset",
+                    outcome="rejected",
+                    reason="start_id_required",
+                )
+                raise SyncStartError("Укажи начальный пост: /sync @username 1500.")
+            if not 1 <= from_message_id <= 2**31 - 1:
+                log.info(
+                    "telegram.sync_offset",
+                    outcome="rejected",
+                    reason="invalid_start_id",
+                )
+                raise SyncStartError("Некорректный ID начального поста.")
+            if start_id is not None and start_id != from_message_id:
+                log.info(
+                    "telegram.sync_offset",
+                    outcome="rejected",
+                    reason="start_id_mismatch",
+                    expected_start_id=start_id,
+                )
+                raise SyncStartError(
+                    f"Повтори первый /sync с тем же начальным ID: {start_id}."
+                )
+            return (
+                from_message_id - 1
+            )  # Telethon's offset is exclusive; the requested start is inclusive.
 
     async def synchronize_channel(
         self, channel: tl.Channel, *, from_message_id: int | None = None
     ) -> None:
+        from worker.db import get_db
+
         channel_id = get_peer_id(channel)
-        offset_id = await self.get_sync_offset(channel_id, from_message_id)
-        peer = await self.client.get_input_entity(channel)
-        album: list[MessageSnap] = []
-        found_post = False
+        with log_context(channel_id=channel_id):
+            offset_id = await self.get_sync_offset(channel_id, from_message_id)
+            peer = await self.client.get_input_entity(channel)
+            state = self._channels.get(channel_id)
+            if state is None:
+                # Persist eligibility before reading history so updates can queue during import.
+                with log_context(db_operation="channel.enable_live"):
+                    async with get_db() as session:
+                        if not await ChannelRepository(session).enable_live(
+                            channel_id, from_message_id
+                        ):
+                            log.info(
+                                "telegram.tracking",
+                                outcome="rejected",
+                                reason="channel_not_active",
+                            )
+                            raise SyncStartError(
+                                "Сначала подключи канал: /join @username."
+                            )
+                state = ChannelUpdates(
+                    channel_id, channel.username or "", offset_id + 1, peer
+                )
+                self._channels[channel_id] = state
+                log.info(
+                    "telegram.tracking", outcome="enabled", start_id=state.start_id
+                )
+
+            async with state.lock:
+                state.peer = peer
+                await self._synchronize_history(state, peer, offset_id, from_message_id)
+
+    async def _synchronize_history(
+        self,
+        state: ChannelUpdates,
+        peer: tl.TypeInputPeer,
+        offset_id: int,
+        start_id: int | None,
+    ) -> None:
+        started = perf_counter()
+        log.info(
+            "telegram.history",
+            outcome="started",
+            offset_id=offset_id,
+            start_id=start_id,
+            mode="resume" if start_id is None else "inclusive",
+        )
+        album: list[TelegramMessage] = []
+        seen = 0
         async for message in self.client.iter_messages(
             peer, reverse=True, offset_id=offset_id
         ):
             if not isinstance(message, TelegramMessage):
+                log.info(
+                    "telegram.message",
+                    source="history",
+                    message_id=message.id,
+                    outcome="skipped",
+                    reason="service_or_empty_message",
+                )
                 continue
             # An explicit start can land in the middle of the first album.
             if (
-                not found_post
-                and from_message_id is not None
+                not seen
+                and start_id is not None
                 and offset_id > 0
                 and message.grouped_id is not None
             ):
-                earlier = await self._album_prefix(peer, message)
-                album = [
-                    await self._snapshot(item, channel_id, peer) for item in earlier
-                ]
-            found_post = True
+                album = await self._album_prefix(peer, message)
+                if album:
+                    log.debug(
+                        "telegram.album",
+                        outcome="prefix_loaded",
+                        grouped_id=message.grouped_id,
+                        message_id=message.id,
+                        first_message_id=album[0].id,
+                        count=len(album),
+                    )
+            seen += 1
 
             if album and message.grouped_id != album[0].grouped_id:
-                await self.make_post(album)
+                await self._import_history_publication(state, album)
                 album = []
 
-            snapshot = await self._snapshot(message, channel_id, peer)
-            if snapshot.grouped_id is None:
-                await self.make_post([snapshot])
+            if message.grouped_id is None:
+                await self._import_history_publication(state, [message])
             else:
-                album.append(snapshot)
+                album.append(message)
 
         if album:
-            await self.make_post(album)
-        if not found_post and from_message_id == 1:
-            await self._advance_watermark(channel_id, 0)
+            await self._import_history_publication(state, album)
+        if not seen and start_id == 1:
+            await self._advance_watermark(state.channel_id, 0)
+        log.info(
+            "telegram.history",
+            outcome="completed",
+            reason=None if seen else "no_posts_after_offset",
+            scanned_messages=seen,
+            elapsed_ms=elapsed_ms(started),
+        )
+        if start_id is None:
+            await self._reconcile_publications(state, peer)
+
+    async def _import_history_publication(
+        self, state: ChannelUpdates, messages: list[TelegramMessage]
+    ) -> None:
+        processed_through = messages[-1].id
+        with log_context(source="history"):
+            await self._process_publication(
+                state,
+                history=messages,
+                grouped_id=messages[0].grouped_id,
+                through=processed_through,
+            )
+        # Already-imported IDs can be revised between publications. New IDs wait until
+        # history has reached them, so replies are not applied before their targets exist.
+        eligible = next(
+            (id_ for id_ in state.pending if id_ <= processed_through), None
+        )
+        if eligible is not None:
+            await self._try_update(state, eligible)
+
+    async def _reconcile_publications(
+        self, state: ChannelUpdates, peer: tl.TypeInputPeer
+    ) -> None:
+        from worker.db import get_db
+
+        started = perf_counter()
+        log.info("telegram.reconcile", outcome="started")
+        after_id = 0
+        checked = changed = unconfirmed = 0
+        while True:
+            with log_context(db_operation="publication.reconcile"):
+                async with get_db() as session:
+                    sources = await PublicationRepository(session).list_sources(
+                        state.channel_id, after_id, limit=CHANNEL_MESSAGES_BATCH
+                    )
+            if not sources:
+                break
+
+            batch = await self._fetch(
+                peer, (id_ for source in sources for id_ in source.versions)
+            )
+            for source in sources:
+                needs_refresh = False
+                for id_, version in source.versions.items():
+                    checked += 1
+                    if id_ in batch.deleted_ids or (
+                        id_ in batch.messages
+                        and batch.messages[id_].edit_date != version
+                    ):
+                        needs_refresh = True
+                        changed += 1
+                    elif id_ not in batch.messages:
+                        unconfirmed += 1
+                        log.warning(
+                            "telegram.reconcile_message",
+                            message_id=id_,
+                            outcome="unconfirmed",
+                            reason="missing_from_telegram",
+                        )
+                    else:
+                        log.debug(
+                            "telegram.reconcile_message",
+                            message_id=id_,
+                            outcome="skipped",
+                            reason="same_version",
+                        )
+                if needs_refresh:
+                    with log_context(source="reconcile"):
+                        await self._process_publication(
+                            state,
+                            ids=tuple(source.versions),
+                            grouped_id=source.grouped_id,
+                        )
+            after_id = sources[-1].first_message_id
+        log.info(
+            "telegram.reconcile",
+            outcome="completed",
+            checked_messages=checked,
+            changed_messages=changed,
+            unconfirmed_messages=unconfirmed,
+            elapsed_ms=elapsed_ms(started),
+        )
+
+    async def _fetch(
+        self, peer: tl.TypeInputPeer, ids: Iterable[int]
+    ) -> ChannelMessages:
+        result = ChannelMessages()
+        for chunk in batched(ids, CHANNEL_MESSAGES_BATCH):
+            started = perf_counter()
+            try:
+                part = await self.client_service.fetch_channel_messages(peer, chunk)
+            except Exception as error:
+                log.warning(
+                    "telegram.fetch",
+                    outcome="failed",
+                    first_requested_id=chunk[0],
+                    last_requested_id=chunk[-1],
+                    requested=len(chunk),
+                    error_type=type(error).__name__,
+                    elapsed_ms=elapsed_ms(started),
+                )
+                raise
+            result.messages.update(part.messages)
+            result.deleted_ids.update(part.deleted_ids)
+            log.debug(
+                "telegram.fetch",
+                outcome="completed",
+                first_requested_id=chunk[0],
+                last_requested_id=chunk[-1],
+                requested=len(chunk),
+                fetched=len(part.messages),
+                confirmed_deleted=len(part.deleted_ids),
+                elapsed_ms=elapsed_ms(started),
+            )
+        return result
+
+    async def _process_publication(
+        self,
+        state: ChannelUpdates,
+        *,
+        ids: Collection[int] = (),
+        history: Collection[TelegramMessage] = (),
+        grouped_id: int | None = None,
+        through: int | None = None,
+    ) -> None:
+        watch = set(ids) | {message.id for message in history}
+        started = perf_counter()
+        with log_context(
+            channel_id=state.channel_id, message_id=min(watch), grouped_id=grouped_id
+        ):
+            try:
+                await self._refresh_publication(
+                    state, watch, history, grouped_id, through
+                )
+            except asyncio.CancelledError:
+                for id_ in sorted(watch):
+                    log.info(
+                        "telegram.message",
+                        message_id=id_,
+                        outcome="cancelled",
+                        elapsed_ms=elapsed_ms(started),
+                    )
+                raise
+            except Exception as error:
+                for id_ in sorted(watch):
+                    log.warning(
+                        "telegram.message",
+                        message_id=id_,
+                        outcome="failed",
+                        error_type=type(error).__name__,
+                        elapsed_ms=elapsed_ms(started),
+                    )
+                raise
+
+    async def _refresh_publication(
+        self,
+        state: ChannelUpdates,
+        watch: set[int],
+        history: Collection[TelegramMessage],
+        grouped_id: int | None,
+        through: int | None,
+    ) -> None:
+        from worker.db import get_db
+
+        peer = await self._resolve_peer(state)
+        refresh = not history
+        while True:
+            with log_context(db_operation="publication.find"):
+                async with get_db() as session:
+                    saved = await PublicationRepository(session).find(
+                        state.channel_id, watch, grouped_id
+                    )
+            if saved is not None and grouped_id is None:
+                grouped_id = saved.grouped_id
+            known = {message.id: message for message in saved.messages} if saved else {}
+            watch.update(known)
+            queued = state.related(watch, grouped_id)
+            revision = state.revision
+            watch.update(queued)
+
+            deleted = {id_ for id_, msg in known.items() if msg.deleted}
+            deleted.update(id_ for id_, event in queued.items() if event.deleted)
+            retry_reason = "revision_changed"
+            try:
+                if (
+                    through is None
+                    and saved is None
+                    and grouped_id is None
+                    and max(watch) < state.start_id
+                ):
+                    _log_skipped_messages(watch, "before_sync_start")
+                    state.acknowledge(watch, grouped_id, revision)
+                    return
+
+                if refresh or queued or saved is not None:
+                    requested = watch - deleted
+                    batch = await self._fetch(peer, sorted(requested))
+                    deleted.update(batch.deleted_ids)
+                    if missing := requested - (batch.messages.keys() | deleted):
+                        for id_ in sorted(missing):
+                            log.warning(
+                                "telegram.fetch_message",
+                                message_id=id_,
+                                outcome="unconfirmed",
+                                reason="missing_from_telegram",
+                            )
+                        raise RuntimeError(
+                            "Telegram вернул неполный список запрошенных сообщений"
+                        )
+                    raw = batch.messages
+                else:
+                    raw = {message.id: message for message in history}
+
+                if raw and grouped_id is None:
+                    grouped_id = next(iter(raw.values())).grouped_id
+                if grouped_id is not None and (
+                    not raw or (not history and watch - known.keys())
+                ):
+                    # Raw album updates can arrive in separate batches. Read neighboring members,
+                    # including when all previously known IDs have just been deleted.
+                    anchor_id = next(iter(raw)) if raw else min(watch)
+                    neighbors = await self._album_neighbors(peer, anchor_id, grouped_id)
+                    discovered = {message.id for message in neighbors} - watch
+                    if discovered:
+                        log.debug(
+                            "telegram.album",
+                            outcome="expanded",
+                            grouped_id=grouped_id,
+                            added_messages=len(discovered),
+                        )
+                        watch.update(discovered)
+                        refresh = True
+                        continue
+
+                def stale(version=revision, group=grouped_id) -> bool:
+                    return state.changed_since(watch, group, version)
+
+                if state.changed_since(watch, grouped_id, revision):
+                    raise _ChangedWhileProcessing
+                snapshots = []
+                if (
+                    saved is not None
+                    or through is not None
+                    or any(id_ >= state.start_id for id_ in raw.keys() - deleted)
+                ):
+                    for id_ in sorted(raw.keys() - deleted):
+                        snap = await self._snapshot(raw[id_], state.channel_id, peer)
+                        event, old = queued.get(id_), known.get(id_)
+                        dates = [
+                            event.edit_date if event else None,
+                            old.edit_date if old else None,
+                        ]
+                        if any(
+                            date is not None
+                            and (snap.edit_date is None or snap.edit_date < date)
+                            for date in dates
+                        ):
+                            log.warning(
+                                "telegram.snapshot",
+                                message_id=id_,
+                                outcome="rejected",
+                                reason="older_version",
+                            )
+                            raise RuntimeError(
+                                "Telegram вернул более старую версию сообщения"
+                            )
+                        snapshots.append(snap)
+                else:
+                    _log_skipped_messages(raw.keys() - deleted, "before_sync_start")
+
+                with log_context(grouped_id=grouped_id, revision=revision):
+                    await self._persist_publication(
+                        state.channel_id, saved, snapshots, deleted, through, stale
+                    )
+                if stale():
+                    # The update arrived while COMMIT was in flight. Never acknowledge it;
+                    # refresh before we let another write for this channel run.
+                    retry_reason = "changed_during_commit"
+                    raise _ChangedWhileProcessing
+            except Exception as error:
+                if not isinstance(
+                    error, _ChangedWhileProcessing
+                ) and not state.changed_since(watch, grouped_id, revision):
+                    raise
+                log.info(
+                    "telegram.publication",
+                    grouped_id=grouped_id,
+                    outcome="retry",
+                    reason=retry_reason,
+                    revision=revision,
+                    latest_revision=state.revision,
+                    watched_messages=len(watch),
+                )
+                refresh = True
+                continue
+
+            state.acknowledge(watch, grouped_id, revision)
+            return
+
+    async def _album_neighbors(
+        self, peer: tl.TypeInputPeer, anchor_id: int, grouped_id: int
+    ) -> list[TelegramMessage]:
+        neighbors = []
+        for reverse in (False, True):
+            async for message in self.client.iter_messages(
+                peer, reverse=reverse, offset_id=anchor_id, limit=20
+            ):
+                if not isinstance(message, TelegramMessage):
+                    continue
+                if message.grouped_id != grouped_id:
+                    break
+                neighbors.append(message)
+        return neighbors
 
     async def _album_prefix(
         self, peer: tl.TypeInputPeer, first_message: TelegramMessage
@@ -105,19 +725,46 @@ class Observer:
     ) -> MessageSnap:
         rich = message.rich_message
         if rich is not None and rich.part:
+            log.debug(
+                "telegram.rich_message",
+                channel_id=channel_id,
+                message_id=message.id,
+                outcome="fetching",
+                reason="truncated",
+            )
             result = await self.client(GetRichMessageRequest(peer=peer, id=message.id))
-            rich = next(
+            full_message = next(
                 (
-                    item.rich_message
+                    item
                     for item in getattr(result, "messages", ())
                     if isinstance(item, TelegramMessage) and item.id == message.id
                 ),
                 None,
             )
-            if rich is None or rich.part:
+            if (
+                full_message is None
+                or full_message.rich_message is None
+                or full_message.rich_message.part
+            ):
+                log.warning(
+                    "telegram.rich_message",
+                    channel_id=channel_id,
+                    message_id=message.id,
+                    outcome="failed",
+                    reason="full_message_unavailable",
+                )
                 raise RuntimeError(f"Не получен полный Rich Message {message.id}")
+            message = full_message
+            rich = full_message.rich_message
+            log.debug(
+                "telegram.rich_message",
+                channel_id=channel_id,
+                message_id=message.id,
+                outcome="fetched",
+            )
 
-        text = message.text or message.raw_text or ""
+        # ID lookups return raw TL messages, without Telethon's configured parse mode.
+        text = markdown.unparse(message.raw_text or "", message.entities or [])
         if rich is not None:
             rich_caption, images = _parse_rich(rich)
             text = rich_caption or text
@@ -130,6 +777,26 @@ class Observer:
                 else []
             )
 
+        reply = message.reply_to
+        external_reply = (
+            isinstance(reply, tl.MessageReplyHeader)
+            and not reply.reply_to_scheduled
+            and reply.reply_to_peer_id is not None
+            and get_peer_id(reply.reply_to_peer_id) != channel_id
+        )
+        reply_id = _same_channel_reply(message, channel_id)
+        log.debug(
+            "telegram.snapshot",
+            channel_id=channel_id,
+            message_id=message.id,
+            grouped_id=message.grouped_id,
+            outcome="ready",
+            has_text=bool(text.strip()),
+            photos=len(images),
+            rich=rich is not None,
+            reply_to_message_id=reply_id,
+            external_reply=external_reply,
+        )
         return MessageSnap(
             id=message.id,
             channel_id=channel_id,
@@ -137,83 +804,400 @@ class Observer:
             text=text,
             images=images,
             published_at=message.date,
+            reply_to_message_id=reply_id,
+            external_reply=external_reply,
+            edit_date=message.edit_date,
         )
 
     async def _advance_watermark(self, channel_id: int, message_id: int) -> None:
         from worker.db import get_db
 
-        async with get_db() as session:
-            await ChannelRepository(session).change_watermark(channel_id, message_id)
-
-    async def make_post(self, messages: list[MessageSnap]) -> None:
-        if not messages:
-            return
-
-        async with self.posts_semaphore:
-            text = "\n".join(
-                message.text
-                for message in messages
-                if message.text and message.text.strip()
+        with log_context(channel_id=channel_id, db_operation="channel.watermark"):
+            async with get_db() as session:
+                await ChannelRepository(session).change_watermark(
+                    channel_id, message_id
+                )
+            log.info(
+                "telegram.watermark",
+                outcome="committed",
+                through_id=message_id,
+                reason="empty_history_from_id_1",
             )
-            if text:
-                category = (await analyze_type(text)).text_type
-                if category == "cloth_description":
-                    await self.analyze_clothes_description(text, category, messages)
-                    return
 
-            # Пока сохраняем только cloth_description с текстом.
-            await self._advance_watermark(messages[0].channel_id, messages[-1].id)
-
-    async def analyze_clothes_description(
+    async def _persist_publication(
         self,
-        text: str,
-        message_category: Literal["cloth_description"],
+        channel_id: int,
+        saved: Publication | None,
         messages: list[MessageSnap],
+        deleted: set[int],
+        through: int | None,
+        stale: Callable[[], bool],
     ) -> None:
         from worker.db import get_db
-        from worker.s3 import s3_put_image
 
-        analyzed_text = await analyze_text(text, message_category)
-        medias = await asyncio.gather(
-            *(
-                self.client_service.download_image(photo)
-                for msg in messages
-                for photo in msg.images
+        started = perf_counter()
+        old = {message.id: message for message in saved.messages} if saved else {}
+        text = "\n".join(m.text for m in messages if m.text and m.text.strip())
+        previous_text = "\n".join(
+            previous.text
+            for message in messages
+            if (previous := old.get(message.id)) is not None
+            and previous.text
+            and previous.text.strip()
+        )
+        cards: list[ClothDescription] | None = None
+        pricing: PricingAnalysis | None = None
+        listing_reason = None
+        text_type = (saved.text_type if saved else None) or "other"
+        was_pricing = text_type in ("price", "sale")
+        # Only compare texts of surviving messages: losing an album caption alone is not a sale.
+        if was_pricing and saved is not None:
+            # Deleting an album caption can invalidate the event even if the surviving
+            # texts are unchanged (unlike the stock status of a partial album).
+            previous_text = "\n".join(
+                m.text
+                for m in saved.messages
+                if not m.deleted and m.text and m.text.strip()
+            )
+        if stale():
+            raise _ChangedWhileProcessing
+
+        if messages and (saved is None or text != previous_text):
+            text_type = (await analyze_type(text)).text_type if text else "other"
+            if stale():
+                raise _ChangedWhileProcessing
+            cards = []
+            # Even if an edit leaves just one visible lot, use multi-lot matching for old UUIDs.
+            if text_type == "multiple_clothes" or (
+                saved is not None
+                and saved.text_type == "multiple_clothes"
+                and text_type in ("cloth_description", "sold")
+            ):
+                cards = await analyze_text(text, "multiple_clothes")
+                if not cards:
+                    listing_reason = "no_eligible_lots"
+            elif text_type == "cloth_description":
+                card = await analyze_text(text, text_type)
+                has_price, has_contact = (
+                    bool(card.price.strip()),
+                    bool(card.sailer.strip()),
+                )
+                if has_price and has_contact:
+                    cards = [card]
+                else:
+                    listing_reason = (
+                        "missing_price_and_contact"
+                        if not (has_price or has_contact)
+                        else "missing_contact"
+                        if has_price
+                        else "missing_price"
+                    )
+            else:
+                listing_reason = "non_listing_type" if text else "no_text"
+            log.debug(
+                "telegram.classification",
+                outcome="analyzed" if text else "skipped",
+                text_type=text_type,
+                extracted_lots=len(cards),
+                listing_reason=listing_reason,
+            )
+        elif messages:
+            log.debug(
+                "telegram.classification",
+                outcome="skipped",
+                reason="text_unchanged",
+                text_type=text_type,
+            )
+
+        if messages and text_type in ("price", "sale") and not (saved and saved.posts):
+            reply_ids = {
+                m.reply_to_message_id
+                for m in messages
+                if m.reply_to_message_id is not None
+            }
+            external_reply = any(m.external_reply for m in messages)
+            old_replies = {
+                m.reply_to_message_id
+                for m in old.values()
+                if not m.deleted and m.reply_to_message_id is not None
+            }
+            if (
+                saved is None
+                or not saved.pricing_checked
+                or cards is not None
+                or reply_ids != old_replies
+                or external_reply
+                != any(m.external_reply for m in old.values() if not m.deleted)
+            ):
+                with log_context(db_operation="channel.pricing_context"):
+                    async with get_db() as session:
+                        channel = await ChannelRepository(session).get_channel_by_id(
+                            channel_id
+                        )
+                if channel is None:
+                    raise RuntimeError("Исходный канал не найден")
+                if stale():
+                    raise _ChangedWhileProcessing
+                first = messages[0]
+                first_id, published_at = first.id, first.published_at
+                if (
+                    saved is not None
+                    and saved.first_message_id is not None
+                    and saved.first_message_id <= first.id
+                ):
+                    first_id = saved.first_message_id
+                    published_at = saved.published_at or published_at
+                pricing = await analyze_pricing(
+                    text,
+                    text_type,
+                    channel,
+                    first_id,
+                    published_at,
+                    reply_ids=reply_ids,
+                    external_reply=external_reply,
+                )
+            else:
+                log.debug(
+                    "pricing.analysis", outcome="skipped", reason="already_checked"
+                )
+        elif messages and was_pricing and cards is not None:
+            # If an edit reclassifies the source, its old price event no longer applies.
+            pricing = PricingAnalysis(None)
+
+        if stale():
+            raise _ChangedWhileProcessing
+        clothes_type, photos = None, None
+        if messages and (
+            cards or (saved is not None and (saved.posts or saved.photos))
+        ):
+            clothes_type, photos = await self._store_listing_photos(
+                messages,
+                saved,
+                classify=text_type == "cloth_description"
+                and (saved is None or not saved.posts),
+            )
+        if stale():
+            raise _ChangedWhileProcessing
+
+        metadata_changed = bool(
+            saved
+            and messages
+            and (
+                saved.grouped_id != messages[0].grouped_id or saved.published_at is None
             )
         )
-        analyzed_images = await analyze_images(medias)
-        await asyncio.gather(
-            *(
-                asyncio.to_thread(
-                    s3_put_image,
-                    media.bytes,
-                    messages[0].channel_id,
-                    messages[0].id,
-                    media.image_id,
-                )
-                for media in medias
+        source_ids = {message.id for message in messages}
+        new = source_ids - old.keys()
+        edited = {
+            m.id
+            for m in messages
+            if (prior := old.get(m.id)) is not None
+            and (
+                prior.edit_date,
+                prior.text,
+                prior.reply_to_message_id,
+                bool(prior.external_reply),
             )
+            != (m.edit_date, m.text or None, m.reply_to_message_id, m.external_reply)
+        }
+        newly_deleted = {id_ for id_ in deleted & old.keys() if not old[id_].deleted}
+        changed = (
+            metadata_changed
+            or cards is not None
+            or pricing is not None
+            or photos is not None
+            or bool(new or edited or newly_deleted)
         )
-        async with get_db() as session:
-            post_service = PostService(session)
-            message_service = MessageService(session)
-
-            post_id = await post_service.create_post(
-                messages[0].channel_id,
-                analyzed_images.clothes_type,
-                analyzed_text,
-            )
-            for message in messages:
-                await message_service.create_message(
-                    message.id, message.channel_id, post_id
+        publication_id = saved.id if saved else None
+        first_id = (
+            saved.first_message_id if saved else messages[0].id if messages else None
+        )
+        action = "watermark_only"
+        if changed or through is not None:
+            with log_context(
+                db_operation="publication.apply",
+                channel_id=channel_id,
+                first_message_id=first_id,
+            ):
+                async with get_db() as session:
+                    if stale():
+                        raise _ChangedWhileProcessing
+                    publications = PublicationService(session)
+                    if saved is not None and changed:
+                        await publications.revise(
+                            saved,
+                            messages,
+                            deleted,
+                            text_type,
+                            cards=cards,
+                            clothes_type=clothes_type,
+                            photos=photos,
+                            pricing=pricing,
+                        )
+                        action = "revised" if messages else "deleted"
+                    elif saved is None and messages:
+                        publication_id = await publications.save(
+                            messages,
+                            text_type,
+                            cards=cards or [],
+                            clothes_type=clothes_type,
+                            photos=photos or [],
+                            pricing=pricing,
+                        )
+                        action = (
+                            "created" if publication_id is not None else "duplicate"
+                        )
+                    if through is not None:
+                        await ChannelRepository(session).change_watermark(
+                            channel_id, through
+                        )
+                    # Check after flushing but before COMMIT. A newer revision invalidates the draft.
+                    await session.flush()
+                    log.debug(
+                        "telegram.publication",
+                        outcome="staged",
+                        action=action,
+                        publication_id=publication_id,
+                        through_id=through,
+                    )
+                    if stale():
+                        raise _ChangedWhileProcessing
+                log.info(
+                    "telegram.publication",
+                    outcome="committed",
+                    action=action,
+                    publication_id=publication_id,
+                    text_type=text_type,
+                    through_id=through,
+                    message_count=len(messages),
+                    newly_deleted=len(newly_deleted),
+                    listing_reason=listing_reason,
+                    elapsed_ms=elapsed_ms(started),
                 )
-            await ChannelRepository(session).change_watermark(
-                messages[0].channel_id, messages[-1].id
+
+        # Report message outcomes after the transaction exits; an unchanged album member
+        # is not itself an edit just because another member of the publication changed.
+        for id_ in sorted(source_ids | deleted):
+            if id_ in newly_deleted:
+                outcome, reason = "deleted", None
+            elif id_ in deleted:
+                outcome, reason = (
+                    "skipped",
+                    "already_deleted" if id_ in old else "unknown_deleted_message",
+                )
+            elif action == "duplicate":
+                outcome, reason = "skipped", "duplicate_publication"
+            elif id_ in new:
+                outcome, reason = "stored", None
+            elif id_ in edited:
+                outcome, reason = "edited", None
+            else:
+                outcome, reason = "skipped", "unchanged_snapshot"
+            log.info(
+                "telegram.message",
+                channel_id=channel_id,
+                message_id=id_,
+                outcome=outcome,
+                reason=reason,
+                publication_id=publication_id,
+                text_type=text_type,
+                listing_reason=listing_reason,
             )
 
-    async def analyze_price(self, text, message_category):
-        analyzed_text = await analyze_text(text, message_category)
-        return analyzed_text
+    async def _store_listing_photos(
+        self, messages: list[MessageSnap], saved: Publication | None, *, classify: bool
+    ) -> tuple[int | None, list[StoredPhoto] | None]:
+        sources = [
+            (msg.id, media.photo.id, media)
+            for msg in messages
+            for media in msg.images
+            if isinstance(media.photo, tl.Photo)
+        ]
+        previous = saved.photos if saved is not None else []
+        if [(message_id, photo_id) for message_id, photo_id, _ in sources] == [
+            (photo.message_id, photo.telegram_photo_id) for photo in previous
+        ]:
+            log.debug(
+                "telegram.media",
+                outcome="skipped",
+                reason="unchanged_photo_order",
+                photos=len(sources),
+            )
+            return None, None
+        keys = {
+            photo.telegram_photo_id: photo.s3_key
+            for photo in previous
+            if photo.telegram_photo_id is not None
+        }
+        missing = {
+            photo_id: media for _, photo_id, media in sources if photo_id not in keys
+        }
+        log.debug(
+            "telegram.media",
+            outcome="preparing",
+            photos=len(sources),
+            uploads_needed=len(missing),
+            vision_requested=bool(missing and classify),
+        )
+        clothes_type = None
+        if missing:
+            from worker.s3 import s3_put_image
+
+            images = await asyncio.gather(
+                *(
+                    self.client_service.download_image(media)
+                    for media in missing.values()
+                )
+            )
+            # A multi-lot publication's photos don't imply a category for each card.
+            if classify:
+                clothes_type = (await analyze_images(images)).clothes_type or None
+            first = messages[0]
+            first_id = (
+                min(first.id, saved.first_message_id or first.id) if saved else first.id
+            )
+            uploaded = await asyncio.gather(
+                *(
+                    asyncio.to_thread(
+                        s3_put_image,
+                        image.bytes,
+                        first.channel_id,
+                        first_id,
+                        image.image_id,
+                    )
+                    for image in images
+                )
+            )
+            keys.update(zip(missing, uploaded, strict=True))
+        log.debug(
+            "telegram.media",
+            outcome="prepared",
+            photos=len(sources),
+            uploaded=len(missing),
+            category_id=clothes_type,
+        )
+        return clothes_type, [
+            StoredPhoto(message_id, photo_id, keys[photo_id])
+            for message_id, photo_id, _ in sources
+        ]
+
+
+def _log_skipped_messages(ids: Iterable[int], reason: str) -> None:
+    for id_ in sorted(ids):
+        log.info("telegram.message", message_id=id_, outcome="skipped", reason=reason)
+
+
+def _same_channel_reply(message: TelegramMessage, channel_id: int) -> int | None:
+    reply = message.reply_to
+    if not isinstance(reply, tl.MessageReplyHeader) or reply.reply_to_scheduled:
+        return None
+    if (
+        reply.reply_to_peer_id is not None
+        and get_peer_id(reply.reply_to_peer_id) != channel_id
+    ):
+        return None
+    reply_id = reply.reply_to_msg_id
+    return reply_id if reply_id is not None and 0 < reply_id < message.id else None
 
 
 def _rich_text(node: tl.TypeRichText | str | None) -> str:
@@ -222,6 +1206,7 @@ def _rich_text(node: tl.TypeRichText | str | None) -> str:
     if isinstance(node, tl.TextConcat):
         return "".join(_rich_text(part) for part in node.texts)
     if isinstance(node, tl.TextUrl):
+        # Hidden link destinations are needed for seller contacts and same-channel price references.
         label = _rich_text(node.text)
         return f"{label} ({node.url})" if label and label != node.url else node.url
     return _rich_text(getattr(node, "text", None)) if node is not None else ""

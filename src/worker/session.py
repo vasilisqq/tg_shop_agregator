@@ -1,9 +1,14 @@
 from contextlib import asynccontextmanager
+from time import perf_counter
 
 from filelock import FileLock, Timeout
-from telethon import TelegramClient
+from telethon import TelegramClient, utils
+from telethon.tl.types import User
 
 from worker.config import settings
+from worker.observability import EventLogger, elapsed_ms
+
+log = EventLogger(__name__)
 
 
 @asynccontextmanager
@@ -18,36 +23,39 @@ async def open_client():
     try:
         lock.acquire(timeout=0)
     except Timeout:
+        log.error("telegram.session", outcome="rejected", reason="session_locked")
         raise ValueError(
             "Эта MTProto-сессия уже используется другим процессом"
         ) from None
+    log.debug("telegram.session", outcome="locked")
     client = None
+    started = perf_counter()
     try:
         client = TelegramClient(
             str(path),
-            settings.TG_API_ID,
+            int(settings.TG_API_ID),
             settings.TG_API_HASH,
-            # Live-приём включает Observer.run после регистрации обработчиков.
-            # receive_updates=False,
-            # sequential_updates=True,
-            # auto_reconnect=True,
-            # # RPC должен сразу вернуть срок FLOOD_WAIT, а не ждать его внутри Telethon.
-            # flood_sleep_threshold=0,
-            # request_retries=5,
-            # raise_last_call_error=True,
+            # Observer включает обновления после восстановления каналов и регистрации callback.
+            receive_updates=False,
+            sequential_updates=True,
             connection_retries=5,
+            # Telethon waits for short FLOOD_WAITs itself; long ones reach the caller.
             flood_sleep_threshold=60,
         )
         path.chmod(0o600)
-        await client.start()
+        log.info("telegram.session", outcome="connecting")
+        await utils.maybe_async(client.start())
         me = await client.get_me()
-        if me is None or me.bot:
+        if not isinstance(me, User) or me.bot:
+            log.error("telegram.session", outcome="rejected", reason="not_user_session")
             raise ValueError("Нужна пользовательская Telegram-сессия, не бот")
-        # logger.info("Сессия готова: @%s, user_id=%s", me.username or "без_username", me.id)
+        log.info("telegram.session", outcome="ready", elapsed_ms=elapsed_ms(started))
         yield client
     finally:
         try:
             if client is not None:
-                await client.disconnect()
+                await utils.maybe_async(client.disconnect())
+                log.info("telegram.session", outcome="disconnected")
         finally:
             lock.release()
+            log.debug("telegram.session", outcome="unlocked")

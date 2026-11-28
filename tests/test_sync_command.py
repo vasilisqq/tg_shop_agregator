@@ -12,7 +12,7 @@ from worker.schemas.queue_schemas import QueueRequest
 
 
 @pytest.fixture
-def handler(monkeypatch):
+def bot_module(monkeypatch):
     send = AsyncMock(return_value="Синхронизация запущена.")
     monkeypatch.setitem(sys.modules, "broker", SimpleNamespace(send_command=send))
     monkeypatch.setitem(
@@ -25,7 +25,31 @@ def handler(monkeypatch):
     assert spec is not None and spec.loader is not None
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module, send
+
+
+@pytest.fixture
+def handler(bot_module):
+    module, send = bot_module
     return module.sync_channel, send
+
+
+@pytest.mark.asyncio
+async def test_bot_retry_logs_delay_not_raw_telegram_error(
+    bot_module, monkeypatch, caplog
+):
+    module, _ = bot_module
+    sleep = AsyncMock()
+    monkeypatch.setattr(module, "asyncio", SimpleNamespace(sleep=sleep))
+    operation = AsyncMock(
+        side_effect=[TimeoutError("private_bot_token_url_marker"), True]
+    )
+
+    assert await module.telegram_retry(operation)
+
+    sleep.assert_awaited_once_with(2)
+    assert "error_type=TimeoutError attempt=1 retry_in_s=2" in caplog.text
+    assert "private_bot_token_url_marker" not in caplog.text
 
 
 @pytest.mark.asyncio

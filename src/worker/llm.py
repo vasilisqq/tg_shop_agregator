@@ -1,5 +1,4 @@
 import asyncio
-import logging
 import time
 from collections.abc import Callable
 from datetime import date
@@ -9,6 +8,7 @@ from typing import TYPE_CHECKING, Literal, overload
 import httpx
 from pydantic import BaseModel, SecretStr, ValidationError
 
+from worker.observability import EventLogger, elapsed_ms, log_context
 from worker.schemas.analysis import (
     ClothDescription,
     ImageAnalysis,
@@ -22,7 +22,7 @@ from worker.schemas.image import ImageSnap
 if TYPE_CHECKING:
     from worker.config import Settings
 
-logger = logging.getLogger(__name__)
+log = EventLogger(__name__)
 
 type _ImageContent = list[dict[str, str | dict[str, str]]]
 type _TextSchema = ClothDescription | MultipleClothesDescription | Price | Sale
@@ -44,6 +44,14 @@ class _InvalidResponse(ValueError):
     """An invalid provider response that can be retried."""
 
 
+class _TokenLimit(ValueError):
+    pass
+
+
+class _ProviderRefusal(ValueError):
+    pass
+
+
 def _get_settings() -> "Settings":
     from worker.config import settings
 
@@ -63,11 +71,11 @@ def _completion(response: httpx.Response) -> tuple[str, int | None]:
         raise _InvalidResponse("Некорректный формат ответа API LLM") from None
 
     if choice.get("finish_reason") == "length":
-        raise ValueError("Ответ LLM оборван по лимиту токенов")
+        raise _TokenLimit("Ответ LLM оборван по лимиту токенов")
     if not isinstance(message, dict):
         raise _InvalidResponse("Некорректный формат сообщения LLM")
     if choice.get("finish_reason") == "content_filter" or message.get("refusal"):
-        raise ValueError("LLM отказалась обрабатывать запрос")
+        raise _ProviderRefusal("LLM отказалась обрабатывать запрос")
 
     content = message.get("content")
     if not isinstance(content, str) or not content.strip():
@@ -133,9 +141,11 @@ async def request_llm[ResponseT: BaseModel](
         payload["max_completion_tokens"] = max_completion_tokens
 
     async with httpx.AsyncClient(**client_kwargs) as client:
+        schema = response_model.__name__
         attempt = 1
         while True:
             started = time.perf_counter()
+            log.debug("llm.request", outcome="started", schema=schema, attempt=attempt)
             try:
                 response = await client.post("chat/completions", json=payload)
                 response.raise_for_status()
@@ -143,33 +153,35 @@ async def request_llm[ResponseT: BaseModel](
                 result = response_model.model_validate_json(content)
                 if validate_result is not None:
                     validate_result(result)
-            except (httpx.HTTPError, ValidationError, _InvalidResponse) as error:
-                if attempt == max_attempts:
-                    raise
-                delay = _retry_delay(error, attempt)
+            except Exception as error:
+                # Only known transient failures consume another attempt. Provider bodies and
+                # Pydantic errors can include a copy of the post or the model's entire answer.
+                delay = _retry_delay(error, attempt) if attempt < max_attempts else None
+                log.warning(
+                    "llm.request",
+                    schema=schema,
+                    outcome="retry" if delay is not None else "failed",
+                    error_type=type(error).__name__,
+                    status=error.response.status_code
+                    if isinstance(error, httpx.HTTPStatusError)
+                    else None,
+                    attempt=attempt,
+                    max_attempts=max_attempts,
+                    retry_in_s=delay,
+                    elapsed_ms=elapsed_ms(started),
+                )
                 if delay is None:
                     raise
-                reason = (
-                    f"HTTP {error.response.status_code}"
-                    if isinstance(error, httpx.HTTPStatusError)
-                    else type(error).__name__
-                )
-                logger.warning(
-                    "LLM (%s): %s, попытка %s/%s, повтор через %s с",
-                    model,
-                    reason,
-                    attempt,
-                    max_attempts,
-                    delay,
-                )
                 await asyncio.sleep(delay)
                 attempt += 1
             else:
-                logger.info(
-                    "LLM timing (%s): %.2fs, tokens=%s",
-                    model,
-                    time.perf_counter() - started,
-                    tokens,
+                log.info(
+                    "llm.request",
+                    outcome="completed",
+                    schema=schema,
+                    attempt=attempt,
+                    elapsed_ms=elapsed_ms(started),
+                    completion_tokens=tokens,
                 )
                 return result
 
@@ -257,8 +269,9 @@ async def analyze_images(images: list[ImageSnap]) -> ImageAnalysis:
     from worker.services.category_service import Category_service
     from worker.utils.ai.imstructions import image_instruction
 
-    async with get_db() as session:
-        categories = await Category_service(session).get_leaf_categories()
+    with log_context(db_operation="vision.categories"):
+        async with get_db() as session:
+            categories = await Category_service(session).get_leaf_categories()
 
     total_images = len(images)
     category_ids = {category.id for category in categories}

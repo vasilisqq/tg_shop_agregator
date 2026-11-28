@@ -6,3 +6,10 @@ class ImageSnap:
     bytes: bytes
     base64: str
     image_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class StoredPhoto:
+    message_id: int
+    telegram_photo_id: int
+    s3_key: str

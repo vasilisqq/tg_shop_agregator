@@ -7,5 +7,5 @@ class MessageRepository:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def create(self, message: Message):
-        self.db.add(message)
+    def add_many(self, messages: list[Message]) -> None:
+        self.db.add_all(messages)

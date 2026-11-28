@@ -1,26 +1,52 @@
-import uuid
+from datetime import datetime
+from typing import TYPE_CHECKING
+from uuid import UUID
 
-from sqlalchemy import UUID, ForeignKey, Text
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Text,
+    UniqueConstraint,
+    true,
+)
 from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .base import Base
-from typing import List
+
+if TYPE_CHECKING:
+    from .publications import Publication
 
 
 class Post(Base):
     __tablename__ = "posts"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
-    # grouped_id: Mapped[int] = mapped_column(BigInteger)
-    channel_id: Mapped[int] = mapped_column(ForeignKey("channels.id"))
-    name: Mapped[str] = mapped_column(Text, nullable=False)
-    description: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
-    price: Mapped[str] = mapped_column(Text, nullable=False)
-    size: Mapped[List[str] | None] = mapped_column(
-        ARRAY(Text), nullable=True, default=None
+    __table_args__ = (
+        UniqueConstraint(
+            "publication_id",
+            "position",
+            name="uq_posts_publication_position",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+        CheckConstraint("position > 0", name="ck_posts_position"),
     )
-    kind: Mapped[int] = mapped_column(ForeignKey("categories.id"), nullable=False)
-    seller: Mapped[str] = mapped_column(Text, nullable=False)
-    brand: Mapped[str] = mapped_column(Text, nullable=True, default=None)
-    messages: Mapped[list["Message"]] = relationship(back_populates="post")
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    publication_id: Mapped[UUID] = mapped_column(
+        ForeignKey("publications.id", name="fk_posts_publication")
+    )
+    position: Mapped[int]
+    active: Mapped[bool] = mapped_column(default=True, server_default=true())
+    name: Mapped[str | None] = mapped_column(Text)
+    description: Mapped[str | None] = mapped_column(Text)
+    price: Mapped[str] = mapped_column(Text)
+    # Only a change to this lot's price in the listing advances this timestamp.
+    price_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    size: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
+    measures: Mapped[str | None] = mapped_column(Text)
+    kind: Mapped[int | None] = mapped_column(ForeignKey("categories.id"))
+    seller: Mapped[str] = mapped_column(Text)
+    brand: Mapped[str | None] = mapped_column(Text)
+
+    publication: Mapped["Publication"] = relationship(back_populates="posts")
