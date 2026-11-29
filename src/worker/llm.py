@@ -21,6 +21,7 @@ from worker.schemas.analysis import (
     TextTypeClassification,
 )
 from worker.schemas.image import ImageSnap, PhotoLotHint
+from worker.usage import UsageKind, record_llm_usage
 
 if TYPE_CHECKING:
     from worker.config import Settings
@@ -65,12 +66,23 @@ def _auth_headers(api_key: SecretStr) -> dict[str, str]:
     return {"Authorization": f"Bearer {api_key.get_secret_value()}"}
 
 
-def _completion(response: httpx.Response) -> tuple[str, int | None]:
+def _response_object(response: httpx.Response) -> dict:
     try:
         body = response.json()
+    except (ValueError, RecursionError):
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _reported_tokens(value: object) -> int | None:
+    return value if type(value) is int and 0 <= value <= 2**31 - 1 else None
+
+
+def _completion(body: dict) -> str:
+    try:
         choice = body["choices"][0]
         message = choice["message"]
-    except (ValueError, KeyError, IndexError, TypeError):
+    except (KeyError, IndexError, TypeError):
         raise _InvalidResponse("Некорректный формат ответа API LLM") from None
 
     if choice.get("finish_reason") == "length":
@@ -84,12 +96,10 @@ def _completion(response: httpx.Response) -> tuple[str, int | None]:
     if not isinstance(content, str) or not content.strip():
         raise _InvalidResponse("В ответе LLM нет текста")
 
-    usage = body.get("usage")
-    tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
-    return content, tokens if type(tokens) is int else None
+    return content
 
 
-def _retry_delay(error: Exception, attempt: int) -> int | None:
+def _retry_delay(error: Exception, attempt: int, body: dict) -> int | None:
     if isinstance(error, (ValidationError, _InvalidResponse)):
         return 1
     if isinstance(
@@ -101,11 +111,11 @@ def _retry_delay(error: Exception, attempt: int) -> int | None:
         if response.status_code == 429 or response.status_code >= 500:
             return min(2**attempt, 30)
         if response.status_code == 400:
-            try:
-                code = response.json()["error"]["code"]
-            except (ValueError, KeyError, TypeError):
-                return None
-            if code == "json_validate_failed":
+            failure = body.get("error")
+            if (
+                isinstance(failure, dict)
+                and failure.get("code") == "json_validate_failed"
+            ):
                 return 2
     return None
 
@@ -143,23 +153,40 @@ async def request_llm[ResponseT: BaseModel](
     if max_completion_tokens is not None:
         payload["max_completion_tokens"] = max_completion_tokens
 
+    kind: UsageKind = (
+        "vision"
+        if isinstance(user_content, list)
+        and any(part.get("type") == "image_url" for part in user_content)
+        else "text"
+    )
     async with httpx.AsyncClient(**client_kwargs) as client:
         schema = response_model.__name__
         attempt = 1
         while True:
             started = time.perf_counter()
             log.debug("llm.request", outcome="started", schema=schema, attempt=attempt)
+            body: dict = {}
+            input_tokens = output_tokens = None
             try:
                 response = await client.post("chat/completions", json=payload)
+                body = _response_object(response)
+                usage = body.get("usage")
+                if isinstance(usage, dict):
+                    input_tokens = _reported_tokens(usage.get("prompt_tokens"))
+                    output_tokens = _reported_tokens(usage.get("completion_tokens"))
                 response.raise_for_status()
-                content, tokens = _completion(response)
+                content = _completion(body)
                 result = response_model.model_validate_json(content)
                 if validate_result is not None:
                     validate_result(result)
             except Exception as error:
                 # Only known transient failures consume another attempt. Provider bodies and
                 # Pydantic errors can include a copy of the post or the model's entire answer.
-                delay = _retry_delay(error, attempt) if attempt < max_attempts else None
+                delay = (
+                    _retry_delay(error, attempt, body)
+                    if attempt < max_attempts
+                    else None
+                )
                 log.warning(
                     "llm.request",
                     schema=schema,
@@ -175,8 +202,6 @@ async def request_llm[ResponseT: BaseModel](
                 )
                 if delay is None:
                     raise
-                await asyncio.sleep(delay)
-                attempt += 1
             else:
                 log.info(
                     "llm.request",
@@ -184,9 +209,14 @@ async def request_llm[ResponseT: BaseModel](
                     schema=schema,
                     attempt=attempt,
                     elapsed_ms=elapsed_ms(started),
-                    completion_tokens=tokens,
+                    completion_tokens=output_tokens,
                 )
                 return result
+            finally:
+                # A failed or cancelled attempt may still be billed. Missing usage is not zero.
+                record_llm_usage(kind, input_tokens, output_tokens)
+            await asyncio.sleep(delay)
+            attempt += 1
 
 
 async def analyze_type(text: str) -> TextTypeClassification:

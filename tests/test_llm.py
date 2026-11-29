@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sys
 from contextlib import asynccontextmanager
@@ -17,11 +18,12 @@ from worker.schemas.analysis import (
     TextTypeClassification,
 )
 from worker.schemas.image import ImageSnap, PhotoLotHint
+from worker.usage import UsageLedger, collect_usage
 
 pytestmark = pytest.mark.asyncio
 
 
-def completion(answer, *, finish_reason="stop", refusal=None):
+def completion(answer, *, finish_reason="stop", refusal=None, usage=None):
     return httpx.Response(
         200,
         json={
@@ -31,7 +33,7 @@ def completion(answer, *, finish_reason="stop", refusal=None):
                     "message": {"content": json.dumps(answer), "refusal": refusal},
                 }
             ],
-            "usage": None,
+            "usage": usage,
         },
     )
 
@@ -50,7 +52,7 @@ def mock_api(monkeypatch):
             reply = next(pending, None)
             if reply is None:
                 pytest.fail("Unexpected API request")
-            if isinstance(reply, Exception):
+            if isinstance(reply, BaseException):
                 raise reply
             return reply
 
@@ -110,6 +112,46 @@ async def test_retries_transient_failures_without_logging_response_text(
     assert "message_id=1500 schema=TextTypeClassification outcome=retry" in caplog.text
     assert f"attempt=1 max_attempts=3 retry_in_s={delay}" in caplog.text
     assert "provider body" not in caplog.text
+
+
+async def test_usage_counts_each_http_attempt_even_when_result_is_rejected(mock_api):
+    requests, _ = mock_api(
+        httpx.Response(
+            503, json={"usage": {"prompt_tokens": 4, "completion_tokens": -1}}
+        ),
+        completion(
+            {"text_type": "invalid"},
+            usage={"prompt_tokens": 10, "completion_tokens": 2},
+        ),
+        completion(
+            {"text_type": "price"},
+            usage={"prompt_tokens": True, "completion_tokens": 0},
+        ),
+    )
+    ledger = UsageLedger(None)
+    with collect_usage(ledger):
+        assert (await classify()).text_type == "price"
+
+    period = ledger.snapshot().day
+    assert len(requests) == period.text.attempts == 3
+    assert (period.text.input_tokens, period.text.input_reports) == (14, 2)
+    assert (period.text.output_tokens, period.text.output_reports) == (2, 2)
+    assert period.vision.attempts == 0
+
+
+async def test_timeout_and_cancellation_count_as_attempts_without_usage(mock_api):
+    mock_api(httpx.ReadTimeout("private_raw_error"), asyncio.CancelledError())
+    ledger = UsageLedger(None)
+    with collect_usage(ledger), pytest.raises(asyncio.CancelledError):
+        await classify()
+
+    assert ledger.snapshot().day.text.model_dump() == {
+        "attempts": 2,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "input_reports": 0,
+        "output_reports": 0,
+    }
 
 
 @pytest.mark.parametrize(
@@ -260,10 +302,22 @@ async def test_album_vision_uses_fixed_anchor_and_only_visual_hints(mock_api, vi
     ]
     lots = [PhotoLotHint(i, name, None, None) for i, name in enumerate("ABCD", 1)]
     requests, sleep = mock_api(
-        completion({"matches": [{"photo_number": 2, "lot_position": 4}]})
+        completion(
+            {"matches": [{"photo_number": 2, "lot_position": 4}]},
+            usage={"prompt_tokens": 340, "completion_tokens": 3},
+        )
     )
 
-    assert await llm.match_album_photos(photos, lots, {1: 1}, [2, 3]) == {2: 4}
+    ledger = UsageLedger(None)
+    with collect_usage(ledger):
+        assert await llm.match_album_photos(photos, lots, {1: 1}, [2, 3]) == {2: 4}
+    period = ledger.snapshot().day
+    assert period.text.attempts == 0
+    assert (
+        period.vision.attempts,
+        period.vision.input_tokens,
+        period.vision.output_tokens,
+    ) == (1, 340, 3)
     sleep.assert_not_awaited()
     category_prompt.assert_not_called()
     (request,) = requests

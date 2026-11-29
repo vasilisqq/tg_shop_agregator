@@ -4,8 +4,9 @@ from collections.abc import Awaitable, Callable
 from time import perf_counter
 from typing import Any
 
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, Router
 from aiogram.client.session.middlewares.base import NextRequestMiddlewareType
+from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramNetworkError, TelegramServerError
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.methods import Response, TelegramMethod
@@ -13,9 +14,9 @@ from aiogram.types import Message, TelegramObject
 from broker import send_command
 from pydantic import ValidationError
 
-from worker.config import settings
 from worker.observability import EventLogger, elapsed_ms, log_context, request_id
 from worker.schemas.queue_schemas import QueueRequest
+from worker.settings import bot_settings
 
 log = EventLogger("bot.handlers")
 
@@ -59,8 +60,11 @@ async def telegram_retry[T](
             return result
 
 
-bot = Bot(settings.TG_BOT_TOKEN)
+settings = bot_settings()
+bot = Bot(settings.TG_BOT_TOKEN.get_secret_value())
 dp = Dispatcher()
+operations = Router()
+dp.include_router(operations)
 
 
 async def log_telegram_call[T](
@@ -108,7 +112,27 @@ bot.session.middleware.register(log_telegram_call)
 dp.message.outer_middleware.register(log_bot_message)
 
 
-@dp.message(Command("ping"))
+async def require_operator(
+    handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+    event: TelegramObject,
+    data: dict[str, Any],
+) -> Any:
+    assert isinstance(event, Message)
+    # Always check the Telegram user ID and keep operational replies out of group chats.
+    if (
+        event.chat.type != ChatType.PRIVATE
+        or event.from_user is None
+        or event.from_user.id not in settings.BOT_ALLOWED_USER_IDS
+    ):
+        log.info("bot.command", outcome="rejected", reason="not_operator")
+        return None
+    return await handler(event, data)
+
+
+operations.message.middleware.register(require_operator)
+
+
+@operations.message(Command("ping"))
 async def check_observer(message: Message):
     await message.answer("проверка парсера")
     answer = await send_command(QueueRequest(command="ping"))
@@ -136,7 +160,7 @@ def _sync_post_id(channel: str, post: str) -> int:
     return int(post)
 
 
-@dp.message(Command("sync"))
+@operations.message(Command("sync"))
 async def sync_channel(message: Message, command: CommandObject):
     args = (command.args or "").split()
     if not 1 <= len(args) <= 2:
@@ -171,7 +195,7 @@ async def sync_channel(message: Message, command: CommandObject):
     await message.answer(answer or "Команда синхронизации уже отправлена.")
 
 
-@dp.message(Command("join"))
+@operations.message(Command("join"))
 async def join_channel(message: Message, command: CommandObject):
     args = (command.args or "").split()
     if not args:
@@ -191,7 +215,7 @@ async def join_channel(message: Message, command: CommandObject):
     await message.answer(answer or "Команда подключения уже отправлена.")
 
 
-@dp.message(Command("leave"))
+@operations.message(Command("leave"))
 async def leave_channel(message: Message, command: CommandObject):
     args = (command.args or "").split()
     if not args:
@@ -221,6 +245,8 @@ async def command_start_handler(message: Message) -> None:
 
 
 async def start_bot() -> None:
+    if not settings.BOT_ALLOWED_USER_IDS:
+        log.warning("bot.access", outcome="disabled", reason="no_operators")
     async with bot:
         log.info("bot.polling", outcome="preparing", operation="delete_webhook")
         await telegram_retry(bot.delete_webhook)

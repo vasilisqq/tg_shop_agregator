@@ -1,6 +1,8 @@
+import re
 from datetime import datetime
 from decimal import Decimal
 from typing import Literal, Self
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -103,4 +105,93 @@ class ProductPage(BaseModel):
     items: list[Product]
     limit: int
     offset: int
+    has_more: bool
+
+
+PREVIEW_LIMIT = 12
+_PREVIEW_PHOTOS = 10
+_CONTACT = re.compile(
+    r"@\w+|https?://|(?:t|wa)\.me/|(?:\d[\s().+\-]*){9}\d", re.IGNORECASE
+)
+_PHOTO_AUTHORITY = re.compile(
+    r"(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::[0-9]{1,5})?", re.IGNORECASE | re.ASCII
+)
+
+
+def photo_origin(url: str) -> str | None:
+    # Do not embed URLs with credentials or signed query strings in the panel.
+    if len(url) > 2048 or any(ord(ch) <= 32 or ch in "\\?#" for ch in url):
+        return None
+    try:
+        parts = urlsplit(url)
+        if (
+            parts.scheme in ("http", "https")
+            and parts.hostname
+            and _PHOTO_AUTHORITY.fullmatch(parts.netloc)
+            and parts.port != 0
+        ):
+            return f"{parts.scheme}://{parts.netloc.lower()}"
+    except ValueError:
+        pass
+    return None
+
+
+class PreviewCard(BaseModel):
+    """Only display fields; no seller, source URL, channel metadata or caption."""
+
+    model_config = ConfigDict(strict=True)
+
+    name: str | None
+    brand: str | None
+    price: str | None
+    price_change: str | None
+    size: list[str]
+    measures: str | None
+    sales: list[str]
+    photos: list[CatalogPhoto] = Field(max_length=_PREVIEW_PHOTOS)
+
+    @classmethod
+    def from_product(cls, card: Product) -> Self:
+        seller = card.seller.strip().casefold()
+
+        def display(value: str | None, max_length: int = 200) -> str | None:
+            if (
+                value is None
+                or len(value) > max_length
+                or not value.strip()
+                or (seller and seller in value.casefold())
+                or _CONTACT.search(value)
+            ):
+                return None
+            return value
+
+        event = card.price_event
+        return cls(
+            name=display(card.name),
+            brand=display(card.brand),
+            price=display(card.price),
+            price_change=display(event.value)
+            if event and event.kind == "delta"
+            else None,
+            size=[
+                size for value in (card.size or [])[:12] if (size := display(value, 40))
+            ],
+            measures=display(card.measures, 2000),
+            sales=list(
+                dict.fromkeys(
+                    value
+                    for sale in card.sales[:8]
+                    if (value := display(sale.value, 40))
+                )
+            ),
+            photos=[
+                photo for photo in card.photos if photo_origin(photo.url) is not None
+            ][:_PREVIEW_PHOTOS],
+        )
+
+
+class PreviewPage(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    items: list[PreviewCard] = Field(max_length=PREVIEW_LIMIT)
     has_more: bool

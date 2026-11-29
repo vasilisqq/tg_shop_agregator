@@ -6,8 +6,8 @@ from time import perf_counter
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
-from worker.config import settings
 from worker.observability import EventLogger, elapsed_ms
+from worker.settings import DatabaseSettings
 
 log = EventLogger(__name__)
 
@@ -17,7 +17,9 @@ class Base(DeclarativeBase):
 
 
 # Even if someone enables SQLAlchemy logging separately, don't print bound values.
-engine = create_async_engine(settings.database_url, future=True, hide_parameters=True)
+engine = create_async_engine(
+    DatabaseSettings.from_env().database_url, future=True, hide_parameters=True
+)
 
 AsyncSessionLocal = async_sessionmaker(
     engine, class_=AsyncSession, expire_on_commit=False

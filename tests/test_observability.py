@@ -73,6 +73,10 @@ async def test_rpc_traces_background_failure_without_payload(monkeypatch, caplog
         "worker.config",
         SimpleNamespace(settings=SimpleNamespace(rabbitmq_url="amqp://unused.invalid")),
     )
+    monkeypatch.setattr(
+        "worker.settings.bot_settings",
+        lambda: SimpleNamespace(rabbitmq_url="amqp://unused.invalid"),
+    )
     worker = Broker(Mock())
     publisher = _load_module("bot_broker_logging_test", "bot/src/bot/broker.py")
     publisher.broker = worker.broker
@@ -141,13 +145,10 @@ async def test_rpc_traces_background_failure_without_payload(monkeypatch, caplog
 
 @pytest.mark.asyncio
 async def test_commit_failure_logs_local_rollback_but_not_success(monkeypatch, caplog):
-    monkeypatch.setitem(
-        sys.modules,
-        "worker.config",
-        SimpleNamespace(
-            settings=SimpleNamespace(
-                database_url="postgresql+asyncpg://test@unused.invalid/test"
-            )
+    monkeypatch.setattr(
+        "worker.settings.DatabaseSettings.from_env",
+        lambda: SimpleNamespace(
+            database_url="postgresql+asyncpg://test@unused.invalid/test"
         ),
     )
     worker_db = _load_module("catalog_db_logging_test", "src/worker/db.py")

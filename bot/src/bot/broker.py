@@ -5,7 +5,6 @@ from time import perf_counter
 
 from faststream.rabbit import Channel, RabbitBroker
 
-from worker.config import settings
 from worker.observability import (
     EventLogger,
     current_request_id,
@@ -13,6 +12,7 @@ from worker.observability import (
     log_context,
 )
 from worker.schemas.queue_schemas import QueueRequest
+from worker.settings import bot_settings
 
 log = EventLogger("bot.broker")
 
@@ -50,7 +50,7 @@ registry = CommandRegistry()
 
 
 broker = RabbitBroker(
-    settings.rabbitmq_url,
+    bot_settings().rabbitmq_url,
     default_channel=Channel(prefetch_count=1, on_return_raises=True),
     timeout=30,
     logger=None,

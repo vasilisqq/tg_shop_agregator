@@ -1,6 +1,7 @@
-from asyncio import CancelledError
+from asyncio import CancelledError, timeout
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from os import getenv
 from time import perf_counter
 from typing import Annotated
 from uuid import UUID
@@ -9,6 +10,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from starlette.datastructures import MutableHeaders
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from worker.observability import (
@@ -19,7 +21,16 @@ from worker.observability import (
     request_id,
 )
 from worker.repositories.catalog_repo import CatalogRepository
-from worker.schemas.catalog import CatalogCategory, Product, ProductPage, ProductQuery
+from worker.schemas.catalog import (
+    PREVIEW_LIMIT,
+    CatalogCategory,
+    PreviewCard,
+    PreviewPage,
+    Product,
+    ProductPage,
+    ProductQuery,
+)
+from worker.settings import catalog_settings
 
 log = EventLogger(__name__)
 _HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"})
@@ -82,9 +93,13 @@ class CatalogRequestLog:
                     headers={"Cache-Control": "no-store"},
                 )(scope, receive, send_with_id)
             else:
-                log.info(
+                route = route_template()
+                report = (
+                    log.debug if route == "/healthz" and status == 200 else log.info
+                )
+                report(
                     "catalog.request",
-                    route=route_template(),
+                    route=route,
                     status=status,
                     outcome="rejected"
                     if status is not None and status >= 400
@@ -104,13 +119,22 @@ async def catalog_lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Telegram Catalog API", version="1.0.0", lifespan=catalog_lifespan)
+if getenv("CATALOG_LOOPBACK_ONLY") == "1":
+    hosts = ["127.0.0.1", "localhost"]
+    if getenv("CATALOG_TRUST_PANEL_HOST") == "1":
+        hosts.append("api")  # Private Compose DNS name, not a wildcard.
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=hosts,
+        www_redirect=False,
+    )
 app.add_middleware(CatalogRequestLog)
 
 
 async def catalog_repository() -> AsyncIterator[CatalogRepository]:
-    from worker.config import settings
     from worker.db import AsyncSessionLocal
 
+    settings = catalog_settings()
     started = perf_counter()
     async with AsyncSessionLocal() as db:
         # Product selection, photos and sale details must see the same worker snapshot.
@@ -129,6 +153,24 @@ async def catalog_repository() -> AsyncIterator[CatalogRepository]:
 
 
 Catalog = Annotated[CatalogRepository, Depends(catalog_repository)]
+
+
+@app.get("/healthz", include_in_schema=False)
+async def catalog_health() -> JSONResponse:
+    # Check a catalog table, not just the HTTP process. Never expose DB errors.
+    headers = {"Cache-Control": "no-store"}
+    try:
+        from worker.db import AsyncSessionLocal
+
+        catalog_settings()
+        async with timeout(3), AsyncSessionLocal() as db:
+            await db.execute(text("SELECT 1 FROM posts LIMIT 1"))
+    except Exception as error:  # noqa: BLE001 - health responses must not expose secrets
+        log.warning(
+            "catalog.health", outcome="unavailable", error_type=type(error).__name__
+        )
+        return JSONResponse({"status": "unavailable"}, status_code=503, headers=headers)
+    return JSONResponse({"status": "ok"}, headers=headers)
 
 
 @app.get("/api/v1/products")
@@ -155,6 +197,23 @@ async def list_products(
         has_price_range=query.min_price is not None or query.max_price is not None,
     )
     return page
+
+
+@app.get("/api/v1/preview")
+async def preview_products(
+    catalog: Catalog,
+    response: Response,
+    limit: Annotated[int, Query(ge=1, le=PREVIEW_LIMIT)] = PREVIEW_LIMIT,
+    offset: Annotated[int, Query(ge=0, le=10_000)] = 0,
+) -> PreviewPage:
+    # Apply the same read-only snapshot, channel allowlist, pricing and photo ownership.
+    response.headers["Cache-Control"] = "no-store"
+    query = ProductQuery.model_validate({"limit": limit, "offset": offset})
+    page = await catalog.list_products(query)
+    return PreviewPage(
+        items=[PreviewCard.from_product(product) for product in page.items],
+        has_more=page.has_more,
+    )
 
 
 @app.get("/api/v1/products/{post_id}")

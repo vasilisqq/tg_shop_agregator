@@ -1,0 +1,201 @@
+name: tg-pilot
+
+x-logs: &logs
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-app: &app
+  image: tg-market-pilot:local
+  user: "${PILOT_UID:-1000}:${PILOT_GID:-1000}"
+  init: true
+  read_only: true
+  tmpfs: ["/tmp:mode=1777"]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  logging: *logs
+
+x-db-env: &db-env
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_USER: "${POSTGRES_USER:?Set POSTGRES_USER}"
+  POSTRES_PASSWORD: "${POSTRES_PASSWORD:?Set POSTRES_PASSWORD}"
+  POSTGRES_DATABASE: "${POSTGRES_DATABASE:?Set POSTGRES_DATABASE}"
+
+x-rabbit-env: &rabbit-env
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_PORT: "5672"
+  RABBITMQ_DEFAULT_USER: "${RABBITMQ_DEFAULT_USER:?Set RABBITMQ_DEFAULT_USER}"
+  RABBITMQ_DEFAULT_PASS: "${RABBITMQ_DEFAULT_PASS:?Set RABBITMQ_DEFAULT_PASS}"
+
+x-log-env: &log-env
+  LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:?Set POSTGRES_USER}"
+      POSTGRES_PASSWORD: "${POSTRES_PASSWORD:?Set POSTRES_PASSWORD}"
+      POSTGRES_DB: "${POSTGRES_DATABASE:?Set POSTGRES_DATABASE}"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -q -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    logging: *logs
+
+  rabbitmq:
+    image: rabbitmq:4.3-alpine
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: "${RABBITMQ_DEFAULT_USER:?Set RABBITMQ_DEFAULT_USER}"
+      RABBITMQ_DEFAULT_PASS: "${RABBITMQ_DEFAULT_PASS:?Set RABBITMQ_DEFAULT_PASS}"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    restart: unless-stopped
+    logging: *logs
+
+  migrate:
+    <<: *app
+    restart: "no"
+    command: ["python", "-m", "worker.scripts.migrate"]
+    environment:
+      <<: [*db-env, *log-env]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    <<: *app
+    # Build the shared application image once; the other services use this tag.
+    build: .
+    command: ["python", "-m", "worker.main"]
+    # asyncio.run handles SIGINT and lets the worker close its Telegram session.
+    stop_signal: SIGINT
+    stop_grace_period: 45s
+    environment:
+      <<: [*db-env, *rabbit-env, *log-env]
+      TG_API_ID: "${TG_API_ID:?Set TG_API_ID}"
+      TG_API_HASH: "${TG_API_HASH:?Set TG_API_HASH}"
+      TG_INTERACTIVE_LOGIN: "false"
+      SESSION_PATH: /runtime/telegram/account.session
+      WORKER_STATUS_PATH: /runtime/monitor/worker.json
+      LLM_API_KEY: "${LLM_API_KEY:?Set LLM_API_KEY}"
+      LLM_BASE_URL: "${LLM_BASE_URL:?Set LLM_BASE_URL}"
+      LLM_MODEL: "${LLM_MODEL:?Set LLM_MODEL}"
+      CATEGORY_API_KEY: "${CATEGORY_API_KEY:?Set CATEGORY_API_KEY}"
+      CATEGORY_BASE_URL: "${CATEGORY_BASE_URL:?Set CATEGORY_BASE_URL}"
+      CATEGORY_MODEL: "${CATEGORY_MODEL:?Set CATEGORY_MODEL}"
+      VISION_API_KEY: "${VISION_API_KEY:?Set VISION_API_KEY}"
+      VISION_BASE_URL: "${VISION_BASE_URL:?Set VISION_BASE_URL}"
+      VISION_MODEL: "${VISION_MODEL:?Set VISION_MODEL}"
+      S3_ACCESS_KEY_ID: "${S3_ACCESS_KEY_ID:?Set S3_ACCESS_KEY_ID}"
+      S3_SECRET_ACCESS_KEY: "${S3_SECRET_ACCESS_KEY:?Set S3_SECRET_ACCESS_KEY}"
+      S3_ENDPOINT_URL: "${S3_ENDPOINT_URL:?Set S3_ENDPOINT_URL}"
+      S3_REGION: "${S3_REGION:?Set S3_REGION}"
+      S3_BUCKET: "${S3_BUCKET:?Set S3_BUCKET}"
+      MONITOR_S3_SCAN_ENABLED: "${MONITOR_S3_SCAN_ENABLED:-false}"
+      MONITOR_S3_LIMIT_BYTES: "${MONITOR_S3_LIMIT_BYTES:-}"
+      MONITOR_PROXYAPI_BALANCE_KEY: "${MONITOR_PROXYAPI_BALANCE_KEY:-}"
+    volumes:
+      - type: bind
+        source: ${PILOT_RUNTIME_DIR:-./data/pilot}/telegram
+        target: /runtime/telegram
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PILOT_RUNTIME_DIR:-./data/pilot}/monitor
+        target: /runtime/monitor
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PILOT_RUNTIME_DIR:-./data/pilot}/imstructions.py
+        target: /app/src/worker/utils/ai/imstructions.py
+        read_only: true
+        bind: {create_host_path: false}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-m", "worker.monitoring"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  bot:
+    <<: *app
+    command: ["python", "bot/src/bot/main.py"]
+    environment:
+      <<: [*rabbit-env, *log-env]
+      TG_BOT_TOKEN: "${TG_BOT_TOKEN:?Set TG_BOT_TOKEN}"
+      BOT_ALLOWED_USER_IDS: "${BOT_ALLOWED_USER_IDS:-[]}"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      worker:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    command: ["uvicorn", "worker.api:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--no-proxy-headers"]
+    environment:
+      <<: [*db-env, *log-env]
+      CATALOG_LOOPBACK_ONLY: "1"
+      CATALOG_TRUST_PANEL_HOST: "1"
+      CATALOG_CHANNEL_IDS: "${CATALOG_CHANNEL_IDS:-[]}"
+      S3_PUBLIC_BASE_URL: "${S3_PUBLIC_BASE_URL:?Set S3_PUBLIC_BASE_URL}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${PILOT_API_PORT:-8000}:8000"
+    networks: [default, monitor_net]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/healthz', timeout=4).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  monitor:
+    <<: *app
+    command: ["uvicorn", "worker.monitor:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log", "--no-proxy-headers"]
+    environment:
+      WORKER_STATUS_PATH: /runtime/monitor/worker.json
+      MONITOR_CATALOG_ORIGIN: http://api:8000
+    volumes:
+      - type: bind
+        source: ${PILOT_RUNTIME_DIR:-./data/pilot}/monitor
+        target: /runtime/monitor
+        read_only: true
+        bind: {create_host_path: false}
+    ports:
+      - "127.0.0.1:${PILOT_MONITOR_PORT:-8001}:8001"
+    networks: [monitor_net]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8001/healthz', timeout=4).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  postgres_data:
+  rabbitmq_data:
+
+networks:
+  monitor_net:

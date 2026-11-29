@@ -1,18 +1,27 @@
 from time import perf_counter
 
 import boto3
+from botocore.config import Config
 
 from worker.config import settings
 from worker.observability import EventLogger, elapsed_ms, log_context
+from worker.usage import record_s3_upload
 
 log = EventLogger(__name__)
 
-s3 = boto3.client(
-    "s3",
-    aws_access_key_id=settings.S3_ACCESS_KEY_ID,
-    aws_secret_access_key=settings.S3_SECRET_ACCESS_KEY,
-    endpoint_url=settings.S3_ENDPOINT_URL,
-)
+
+def make_s3_client(config: Config | None = None):
+    return boto3.client(
+        "s3",
+        aws_access_key_id=settings.S3_ACCESS_KEY_ID,
+        aws_secret_access_key=settings.S3_SECRET_ACCESS_KEY,
+        endpoint_url=settings.S3_ENDPOINT_URL,
+        region_name=settings.S3_REGION,
+        config=config,
+    )
+
+
+s3 = make_s3_client()
 
 
 def s3_put_image(photo: bytes, channel_id: int, message_id: int, photo_id: int) -> str:
@@ -35,6 +44,7 @@ def s3_put_image(photo: bytes, channel_id: int, message_id: int, photo_id: int) 
                 elapsed_ms=elapsed_ms(started),
             )
             raise
+        record_s3_upload(len(photo))
         log.debug(
             "s3.upload",
             outcome="uploaded",

@@ -1,11 +1,15 @@
-import asyncio
-from worker.utils.categories import CATEGORIES
-from worker.db import get_db
-from worker.database.models import Category
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from worker.database.models import Category
+from worker.observability import EventLogger, run_cli
+
+log = EventLogger(__name__)
 
 
-async def create_category_tree(session, categories: dict, parent_id: int | None = None):
+async def create_category_tree(
+    session: AsyncSession, categories: dict, parent_id: int | None = None
+) -> None:
     for name, children in categories.items():
         # Проверяем, существует ли категория у этого родителя
         stmt = select(Category).where(
@@ -25,8 +29,6 @@ async def create_category_tree(session, categories: dict, parent_id: int | None 
             session.add(category)
             await session.flush()
 
-            print(f"Создана категория: {name}")
-
         # Рекурсивно создаём дочерние категории
         if children:
             await create_category_tree(
@@ -36,14 +38,14 @@ async def create_category_tree(session, categories: dict, parent_id: int | None 
             )
 
 
-async def main():
+async def main() -> None:
+    from worker.db import get_db
+    from worker.utils.categories import CATEGORIES
+
     async with get_db() as session:
-        try:
-            await create_category_tree(session, CATEGORIES)
-            print("Все категории успешно добавлены в БД.")
-        except Exception:
-            raise
+        await create_category_tree(session, CATEGORIES)
+    log.info("categories.seed", outcome="committed")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    run_cli("category_seed", main)

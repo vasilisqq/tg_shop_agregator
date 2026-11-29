@@ -97,10 +97,9 @@ def database_url():
         try:
             url = f"postgresql+asyncpg://catalog_test@/postgres?host={tmp}&port={port}"
             with pytest.MonkeyPatch.context() as patch:
-                patch.setitem(
-                    sys.modules,
-                    "worker.config",
-                    SimpleNamespace(settings=SimpleNamespace(database_url=url)),
+                patch.setattr(
+                    "worker.settings.DatabaseSettings.from_env",
+                    lambda: SimpleNamespace(database_url=url),
                 )
                 # Apply migrations without letting Alembic reconfigure pytest's loggers.
                 config = Config()
@@ -135,9 +134,7 @@ async def http(monkeypatch):
     settings = SimpleNamespace(
         CATALOG_CHANNEL_IDS=[], S3_PUBLIC_BASE_URL="https://photos.invalid/catalog/"
     )
-    monkeypatch.setitem(
-        sys.modules, "worker.config", SimpleNamespace(settings=settings)
-    )
+    monkeypatch.setattr("worker.api.catalog_settings", lambda: settings)
     async with AsyncClient(
         transport=ASGITransport(app), base_url="http://catalog.test"
     ) as client:
@@ -154,6 +151,13 @@ def card(name, price, *, brand="Test", size="M"):
         description="В хорошем состоянии",
         sailer="@demo_contact",
     )
+
+
+async def test_catalog_health_reads_the_migrated_database(db, http):
+    client, _settings = http
+    response = await client.get("/healthz")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
 
 
 async def test_deleted_post_restores_previous_price_and_base_via_real_queries(
@@ -386,6 +390,7 @@ async def test_catalog_visibility_search_prices_sales_pagination_and_photos(db, 
             )
 
     assert (await api.get("/api/v1/products")).json()["items"] == []
+    assert (await api.get("/api/v1/preview")).json()["items"] == []
     settings.CATALOG_CHANNEL_IDS = [shop.id, left.id, joined.id]
 
     async def items(params=None):
@@ -401,6 +406,9 @@ async def test_catalog_visibility_search_prices_sales_pagination_and_photos(db, 
         "Пальто",
         "Куртка",
     ]
+    preview = (await api.get("/api/v1/preview")).json()["items"]
+    assert [row["name"] for row in preview] == [row["name"] for row in products]
+    assert all("seller" not in row and "source_url" not in row for row in preview)
     products = await items(
         {
             "q": "КУРТКА test",
@@ -473,8 +481,8 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
             messages, "multiple_clothes", cards=items, clothes_type=None, photos=photos
         )
 
-    async def products():
-        response = await api.get("/api/v1/products")
+    async def products(path="/api/v1/products"):
+        response = await api.get(path)
         assert response.status_code == 200
         return {row["name"]: row for row in response.json()["items"]}
 
@@ -493,6 +501,7 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
         "Пальто": [],
         "Сумка": [(2, "31.jpg"), (6, "35.jpg")],
     }
+    assert album_photos(await products("/api/v1/preview")) == album_photos(before)
 
     async with db() as session:
         saved = await PublicationRepository(session).find(shop.id, [30], None)
@@ -519,6 +528,7 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
         "Пальто": [],
         "Сумка": [(1, "31.jpg"), (5, "35.jpg")],
     }
+    assert album_photos(await products("/api/v1/preview")) == album_photos(after)
 
 
 async def test_price_event_on_a_multi_lot_publication_changes_only_named_lot(db, http):

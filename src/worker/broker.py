@@ -56,6 +56,9 @@ class Broker:
             raise
         log.info("rabbit.consumer", outcome="ready")
 
+    async def is_connected(self) -> bool:
+        return await self.broker.ping(timeout=0.5)
+
     async def _on_message(self, message: RabbitMessage) -> str:
         with log_context(request_id=request_id(message.correlation_id)):
             try:

@@ -1,4 +1,6 @@
 import logging
+import sys
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -125,3 +127,27 @@ async def test_request_failure_is_correlated_without_exposing_the_exception(
         in caplog.text
     )
     assert "private_exception_marker" not in caplog.text
+
+
+async def test_health_check_failure_does_not_expose_database_errors(
+    monkeypatch, caplog
+):
+    @asynccontextmanager
+    async def db():
+        yield SimpleNamespace(
+            execute=AsyncMock(side_effect=OSError("private_password_marker"))
+        )
+
+    monkeypatch.setitem(sys.modules, "worker.db", SimpleNamespace(AsyncSessionLocal=db))
+    monkeypatch.setattr("worker.api.catalog_settings", lambda: None)
+    async with AsyncClient(
+        transport=ASGITransport(app), base_url="http://test"
+    ) as client:
+        reply = await client.get("/healthz")
+
+    assert reply.status_code == 503
+    assert reply.json() == {"status": "unavailable"}
+    assert reply.headers["Cache-Control"] == "no-store"
+    assert "event=catalog.health" in caplog.text
+    assert "outcome=unavailable error_type=OSError" in caplog.text
+    assert "private_password_marker" not in caplog.text

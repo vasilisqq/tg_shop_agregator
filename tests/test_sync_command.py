@@ -1,4 +1,5 @@
 import sys
+from datetime import UTC, datetime
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
@@ -6,7 +7,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiogram.filters import CommandObject
-from pydantic import ValidationError
+from aiogram.types import Message, Update
+from pydantic import SecretStr, ValidationError
 
 from worker.schemas.queue_schemas import QueueRequest
 
@@ -15,10 +17,11 @@ from worker.schemas.queue_schemas import QueueRequest
 def bot_module(monkeypatch):
     send = AsyncMock(return_value="Синхронизация запущена.")
     monkeypatch.setitem(sys.modules, "broker", SimpleNamespace(send_command=send))
-    monkeypatch.setitem(
-        sys.modules,
-        "worker.config",
-        SimpleNamespace(settings=SimpleNamespace(TG_BOT_TOKEN="123:offline-test")),
+    monkeypatch.setattr(
+        "worker.settings.bot_settings",
+        lambda: SimpleNamespace(
+            TG_BOT_TOKEN=SecretStr("123:offline-test"), BOT_ALLOWED_USER_IDS=[42]
+        ),
     )
     path = Path(__file__).resolve().parents[1] / "bot/src/bot/bot.py"
     spec = spec_from_file_location("bot_sync_test", path)
@@ -94,6 +97,50 @@ async def test_invalid_sync_command_does_not_contact_worker(handler, args, hint)
 
     send.assert_not_awaited()
     assert hint in message.answer.await_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command", ["/ping", "/join @shop", "/sync @shop", "/leave @shop"]
+)
+@pytest.mark.parametrize(
+    ("user_id", "chat_type", "operator_ids", "allowed"),
+    [
+        (42, "private", [42], True),
+        (43, "private", [42], False),
+        (42, "supergroup", [42], False),
+        (None, "private", [42], False),
+        (42, "private", [], False),
+    ],
+)
+async def test_bot_gates_all_operator_commands_in_dispatcher(
+    bot_module, monkeypatch, command, user_id, chat_type, operator_ids, allowed
+):
+    module, send = bot_module
+    monkeypatch.setattr(module.settings, "BOT_ALLOWED_USER_IDS", operator_ids)
+    answer = AsyncMock()
+    monkeypatch.setattr(Message, "answer", answer)
+    update = Update.model_validate(
+        {
+            "update_id": 1,
+            "message": {
+                "message_id": 10,
+                "date": datetime.now(UTC),
+                "chat": {"id": 100, "type": chat_type},
+                "from": {"id": user_id, "is_bot": False, "first_name": "Test"}
+                if user_id
+                else None,
+                "text": command,
+            },
+        }
+    )
+    await module.dp.feed_update(module.bot, update)
+    if allowed:
+        send.assert_awaited_once()
+        assert answer.await_count > 0
+    else:
+        send.assert_not_awaited()
+        answer.assert_not_awaited()
 
 
 @pytest.mark.parametrize("value", [True, "1500", 0, -1, 2**31])

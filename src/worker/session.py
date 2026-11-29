@@ -1,12 +1,12 @@
 from contextlib import asynccontextmanager
+from inspect import isawaitable
 from time import perf_counter
 
 from filelock import FileLock, Timeout
-from telethon import TelegramClient, utils
+from telethon import TelegramClient
 from telethon.tl.types import User
 
-from worker.config import settings
-from worker.observability import EventLogger, elapsed_ms
+from worker.observability import EventLogger, elapsed_ms, run_cli
 
 log = EventLogger(__name__)
 
@@ -14,9 +14,14 @@ log = EventLogger(__name__)
 @asynccontextmanager
 async def open_client():
     """Открыть пользовательскую MTProto-сессию и освободить её ресурсы при выходе."""
+    from worker.config import settings
+
     path = settings.session_path.expanduser().resolve()
     if not str(path).endswith(".session"):
         path = path.with_name(path.name + ".session")
+    if not settings.TG_INTERACTIVE_LOGIN and not path.is_file():
+        log.error("telegram.session", outcome="rejected", reason="session_missing")
+        raise ValueError("Сначала авторизуй Telegram-сессию")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Файл сессии защищён от одновременного открытия; блокировку держим до disconnect().
     lock = FileLock(str(path) + ".lock")
@@ -44,8 +49,18 @@ async def open_client():
         )
         path.chmod(0o600)
         log.info("telegram.session", outcome="connecting")
-        await utils.maybe_async(client.start())
+        if settings.TG_INTERACTIVE_LOGIN:
+            authorization = client.start()
+            if isawaitable(authorization):
+                await authorization
+        else:
+            await client.connect()
         me = await client.get_me()
+        if me is None:
+            log.error(
+                "telegram.session", outcome="rejected", reason="session_not_authorized"
+            )
+            raise ValueError("Сначала авторизуй Telegram-сессию")
         if not isinstance(me, User) or me.bot:
             log.error("telegram.session", outcome="rejected", reason="not_user_session")
             raise ValueError("Нужна пользовательская Telegram-сессия, не бот")
@@ -54,8 +69,19 @@ async def open_client():
     finally:
         try:
             if client is not None:
-                await utils.maybe_async(client.disconnect())
+                disconnected = client.disconnect()
+                if isawaitable(disconnected):
+                    await disconnected
                 log.info("telegram.session", outcome="disconnected")
         finally:
             lock.release()
             log.debug("telegram.session", outcome="unlocked")
+
+
+async def authorize() -> None:
+    async with open_client():
+        pass
+
+
+if __name__ == "__main__":
+    run_cli("telegram_session", authorize)
