@@ -61,9 +61,17 @@ class BotSettings(RabbitSettings):
 
 
 class CatalogSettings(ServiceSettings):
-    S3_PUBLIC_BASE_URL: str
+    S3_PUBLIC_BASE_URL: str = ""
     # Publication in the buyer-facing API is opt-in, independent of subscribing.
     CATALOG_CHANNEL_IDS: list[int] = Field(default_factory=list)
+
+
+class PreviewStorageSettings(ServiceSettings):
+    S3_ENDPOINT_URL: str
+    S3_REGION: str
+    S3_BUCKET: str
+    S3_ACCESS_KEY_ID: SecretStr
+    S3_SECRET_ACCESS_KEY: SecretStr
 
 
 class UsageSettings(ServiceSettings):

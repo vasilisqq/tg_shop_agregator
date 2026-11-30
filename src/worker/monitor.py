@@ -1,15 +1,17 @@
 """Loopback-only worker panel for operators. It never opens the application DB."""
 
 from asyncio import gather, to_thread
+from base64 import b64encode
 from datetime import UTC, datetime
+from hashlib import sha256
 from html import escape
 from os import getenv
 from pathlib import Path
 from time import time
 from typing import Annotated
 
-from fastapi import FastAPI, Query, Response
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, Query, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from worker.monitor_catalog import (
@@ -17,6 +19,7 @@ from worker.monitor_catalog import (
     DASHBOARD_CARDS,
     DEFAULT_CATALOG_ORIGIN,
     local_catalog_origin,
+    read_catalog_photo,
     read_catalog_preview,
     render_gallery,
 )
@@ -31,7 +34,7 @@ from worker.monitoring import (
     status_path,
     worker_state,
 )
-from worker.schemas.catalog import PREVIEW_LIMIT
+from worker.schemas.catalog import PREVIEW_LIMIT, PREVIEW_PHOTO_ROUTE
 from worker.usage import (
     PROXYAPI_BALANCE_SECONDS,
     S3_SCAN_SECONDS,
@@ -58,6 +61,28 @@ _HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
 }
+# Poll just the status so an open dashboard doesn't reload JPEGs from S3 every heartbeat.
+_WORKER_POLL = f"""
+async function refreshWorker() {{
+  const notice = document.getElementById("worker-poll-error");
+  try {{
+    if (document.hidden) return;
+    const reply = await fetch("/worker-status", {{signal: AbortSignal.timeout(4000)}});
+    if (reply.ok) {{
+      const {{summary, rows}} = await reply.json();
+      document.getElementById("worker-summary").innerHTML = summary;
+      document.getElementById("worker-events").innerHTML = rows;
+    }}
+    notice.hidden = reply.ok;
+  }} catch {{
+    notice.hidden = false;
+  }} finally {{
+    setTimeout(refreshWorker, {HEARTBEAT_SECONDS * 1000});
+  }}
+}}
+setTimeout(refreshWorker, {HEARTBEAT_SECONDS * 1000});
+"""
+_WORKER_POLL_HASH = b64encode(sha256(_WORKER_POLL.encode()).digest()).decode("ascii")
 _PROBE_REASONS = {
     "access_denied": "нет разрешения",
     "invalid_response": "неожиданный ответ провайдера",
@@ -93,6 +118,20 @@ def _row(row: Outcome) -> str:
         + "".join(f"<td>{escape(str(value or '—'))}</td>" for value in columns)
         + "</tr>"
     )
+
+
+def _worker_fragments(snapshot: Snapshot | None) -> tuple[str, str]:
+    state = worker_state(snapshot, time())
+    updated = _timestamp(snapshot["updated_at"]) if snapshot else "—"
+    telegram = _connection(snapshot["telegram"] if snapshot else None)
+    rabbit = _connection(snapshot["rabbit"] if snapshot else None)
+    summary = f"""<section class="status {state}" aria-label="Состояние воркера">
+  <strong>{_STATES[state]}</strong>
+  <p>Последний сигнал: {updated} · Время UTC · Обновление каждые {HEARTBEAT_SECONDS} с</p>
+  <p>На момент сигнала: Telegram — {telegram}; RabbitMQ — {rabbit}.</p>
+</section>"""
+    rows = "".join(_row(row) for row in snapshot["events"]) if snapshot else ""
+    return summary, rows or '<tr><td colspan="7">Событий пока нет.</td></tr>'
 
 
 def _number(value: int) -> str:
@@ -271,6 +310,7 @@ def _page(
     content: str,
     *,
     refresh: bool = True,
+    poll_worker: bool = False,
     image_origins: set[str] | None = None,
 ) -> HTMLResponse:
     headers = _HEADERS.copy()
@@ -278,6 +318,11 @@ def _page(
         headers["Content-Security-Policy"] += "; img-src " + " ".join(
             sorted(image_origins)
         )
+    if poll_worker:
+        headers["Content-Security-Policy"] += (
+            f"; script-src 'sha256-{_WORKER_POLL_HASH}'; connect-src 'self'"
+        )
+    script = f"<script>{_WORKER_POLL}</script>" if poll_worker else ""
     refresh_tag = (
         f'<meta http-equiv="refresh" content="{HEARTBEAT_SECONDS}">' if refresh else ""
     )
@@ -301,7 +346,7 @@ def _page(
 {CARD_STYLES}
 </style></head><body><main>
 <nav aria-label="Панель воркера"><a href="/">Мониторинг</a><a href="/catalog">Карточки</a><a href="/usage">Расходы и лимиты</a></nav>
-{content}</main></body></html>""",
+{content}</main>{script}</body></html>""",
         headers=headers,
     )
 
@@ -321,6 +366,11 @@ def create_app(path: Path, catalog_origin: str | None = None) -> FastAPI:
         # The panel must stay available when the worker is offline.
         return Response(status_code=204, headers=_HEADERS)
 
+    @app.get("/worker-status")
+    def dashboard_worker_status() -> JSONResponse:
+        summary, rows = _worker_fragments(read_snapshot(path))
+        return JSONResponse({"summary": summary, "rows": rows}, headers=_HEADERS)
+
     @app.get("/", response_class=HTMLResponse)
     async def dashboard() -> HTMLResponse:
         snapshot, cards = await gather(
@@ -328,27 +378,21 @@ def create_app(path: Path, catalog_origin: str | None = None) -> FastAPI:
             read_catalog_preview(origin, DASHBOARD_CARDS, 0),
         )
         gallery, image_origins = render_gallery(cards, configured=origin is not None)
-        now = time()
-        state = worker_state(snapshot, now)
-        updated = _timestamp(snapshot["updated_at"]) if snapshot else "—"
-        telegram = _connection(snapshot["telegram"] if snapshot else None)
-        rabbit = _connection(snapshot["rabbit"] if snapshot else None)
-        rows = "".join(_row(row) for row in snapshot["events"]) if snapshot else ""
+        summary, rows = _worker_fragments(snapshot)
         return _page(
             "Мониторинг воркера",
             f"""<h1>Мониторинг воркера</h1>
-<section class="status {state}" aria-label="Состояние воркера">
-  <strong>{_STATES[state]}</strong>
-  <p>Последний сигнал: {updated} · Время UTC · Обновление каждые {HEARTBEAT_SECONDS} с</p>
-  <p>На момент сигнала: Telegram — {telegram}; RabbitMQ — {rabbit}.</p>
-</section>
+<div id="worker-summary">{summary}</div>
+<p id="worker-poll-error" hidden>Не удалось обновить состояние воркера.</p>
 {gallery}
 <h2>Последние события (до {EVENT_LIMIT})</h2>
 <div class="table-scroll" tabindex="0" aria-label="Таблица событий воркера"><table>
 <thead><tr><th scope="col">Время UTC</th><th scope="col">Канал</th><th scope="col">Сообщение</th>
 <th scope="col">Источник</th><th scope="col">Событие</th><th scope="col">Итог</th><th scope="col">Причина</th></tr></thead>
-<tbody>{rows or '<tr><td colspan="7">Событий пока нет.</td></tr>'}</tbody>
+<tbody id="worker-events">{rows}</tbody>
 </table></div>""",
+            refresh=False,
+            poll_worker=True,
             image_origins=image_origins,
         )
 
@@ -370,6 +414,13 @@ def create_app(path: Path, catalog_origin: str | None = None) -> FastAPI:
     @app.get("/usage", response_class=HTMLResponse)
     def dashboard_usage() -> HTMLResponse:
         return _page("Расходы и лимиты", _usage_content(read_snapshot(path), time()))
+
+    @app.get(PREVIEW_PHOTO_ROUTE)
+    async def dashboard_photo(request: Request) -> Response:
+        image = await read_catalog_photo(origin, request.url.path)
+        if image is None:
+            return Response(status_code=404, headers=_HEADERS)
+        return Response(image, media_type="image/jpeg", headers=_HEADERS)
 
     return app
 

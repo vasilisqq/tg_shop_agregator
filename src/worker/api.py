@@ -1,14 +1,16 @@
 from asyncio import CancelledError, timeout
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from ipaddress import ip_address
 from os import getenv
 from time import perf_counter
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -20,15 +22,18 @@ from worker.observability import (
     log_context,
     request_id,
 )
+from worker.preview_storage import read_preview_photo
 from worker.repositories.catalog_repo import CatalogRepository
 from worker.schemas.catalog import (
     PREVIEW_LIMIT,
+    PREVIEW_PHOTO_ROUTE,
     CatalogCategory,
     PreviewCard,
     PreviewPage,
     Product,
     ProductPage,
     ProductQuery,
+    parse_preview_photo_path,
 )
 from worker.settings import catalog_settings
 
@@ -131,7 +136,8 @@ if getenv("CATALOG_LOOPBACK_ONLY") == "1":
 app.add_middleware(CatalogRequestLog)
 
 
-async def catalog_repository() -> AsyncIterator[CatalogRepository]:
+@asynccontextmanager
+async def _catalog_snapshot() -> AsyncIterator[CatalogRepository]:
     from worker.db import AsyncSessionLocal
 
     settings = catalog_settings()
@@ -150,6 +156,11 @@ async def catalog_repository() -> AsyncIterator[CatalogRepository]:
         yield CatalogRepository(
             db, settings.CATALOG_CHANNEL_IDS, settings.S3_PUBLIC_BASE_URL
         )
+
+
+async def catalog_repository() -> AsyncIterator[CatalogRepository]:
+    async with _catalog_snapshot() as repository:
+        yield repository
 
 
 Catalog = Annotated[CatalogRepository, Depends(catalog_repository)]
@@ -199,9 +210,28 @@ async def list_products(
     return page
 
 
+def _private_preview_enabled(request: Request) -> bool:
+    if (
+        getenv("CATALOG_PRIVATE_PREVIEW_PHOTOS") != "1"
+        or getenv("CATALOG_LOOPBACK_ONLY") != "1"
+        or request.client is None
+    ):
+        return False
+    try:
+        peer = ip_address(request.client.host)
+    except ValueError:
+        return False
+    return peer.is_loopback or (
+        peer.is_private
+        and getenv("CATALOG_TRUST_PANEL_HOST") == "1"
+        and request.url.hostname == "api"
+    )
+
+
 @app.get("/api/v1/preview")
 async def preview_products(
     catalog: Catalog,
+    request: Request,
     response: Response,
     limit: Annotated[int, Query(ge=1, le=PREVIEW_LIMIT)] = PREVIEW_LIMIT,
     offset: Annotated[int, Query(ge=0, le=10_000)] = 0,
@@ -209,11 +239,30 @@ async def preview_products(
     # Apply the same read-only snapshot, channel allowlist, pricing and photo ownership.
     response.headers["Cache-Control"] = "no-store"
     query = ProductQuery.model_validate({"limit": limit, "offset": offset})
-    page = await catalog.list_products(query)
+    page = await catalog.list_products(
+        query, private_photos=_private_preview_enabled(request)
+    )
     return PreviewPage(
         items=[PreviewCard.from_product(product) for product in page.items],
         has_more=page.has_more,
     )
+
+
+@app.get(PREVIEW_PHOTO_ROUTE, include_in_schema=False)
+async def preview_photo(request: Request) -> Response:
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    ref = parse_preview_photo_path(request.url.path)
+    if ref is None or not _private_preview_enabled(request):
+        return Response(status_code=404, headers=headers)
+    async with _catalog_snapshot() as catalog:
+        key = await catalog.get_preview_photo_key(*ref)
+    if key is None:
+        return Response(status_code=404, headers=headers)
+    # Release the read-only DB snapshot before the bounded network call to S3.
+    image = await run_in_threadpool(read_preview_photo, key)
+    if image is None:
+        return Response(status_code=502, headers=headers)
+    return Response(image, media_type="image/jpeg", headers=headers)
 
 
 @app.get("/api/v1/products/{post_id}")

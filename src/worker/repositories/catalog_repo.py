@@ -29,6 +29,7 @@ from worker.database.models import (
     Post,
     PriceEvent,
     Publication,
+    PublicationPhoto,
 )
 from worker.schemas.catalog import (
     CatalogCategory,
@@ -40,6 +41,7 @@ from worker.schemas.catalog import (
     Product,
     ProductPage,
     ProductQuery,
+    preview_photo_path,
 )
 
 _CURRENCIES: dict[Currency, str] = {
@@ -87,22 +89,23 @@ def _sale_conditions(source: type[Publication]) -> tuple:
     )
 
 
-def _photo_url(base: str, key: str) -> str | None:
-    base = base.rstrip("/")
-    if urlsplit(base).scheme not in ("http", "https"):
-        return None
-    if key.startswith(base + "/"):
+def _photo_key(base: str, key: str) -> str | None:
+    if base and key.startswith(base + "/"):
         key = key[len(base) + 1 :]
-    if "://" in key or any(part in ("", ".", "..") for part in key.split("/")):
+    if (
+        len(key) > 1024
+        or "://" in key
+        or any(part in ("", ".", "..") for part in key.split("/"))
+    ):
         return None
-    return f"{base}/{quote(key, safe='/')}"
+    return key
 
 
 class CatalogRepository:
     def __init__(self, db: AsyncSession, channel_ids: Collection[int], photo_base: str):
         self.db = db
         self.channel_ids = tuple(channel_ids)
-        self.photo_base = photo_base
+        self.photo_base = photo_base.rstrip("/")
 
     def _visible(self):
         # Joining or syncing a channel is not consent to publish its catalog.
@@ -163,7 +166,9 @@ class CatalogRepository:
         )
         return statement, price
 
-    async def list_products(self, query: ProductQuery) -> ProductPage:
+    async def list_products(
+        self, query: ProductQuery, *, private_photos: bool = False
+    ) -> ProductPage:
         statement, price = self._product_query()
         for term in (query.q or "").split():
             statement = statement.where(
@@ -234,7 +239,9 @@ class CatalogRepository:
         )
         rows = result.all()
         return ProductPage(
-            items=await self._products(rows[: query.limit]),
+            items=await self._products(
+                rows[: query.limit], private_photos=private_photos
+            ),
             limit=query.limit,
             offset=query.offset,
             has_more=len(rows) > query.limit,
@@ -245,6 +252,34 @@ class CatalogRepository:
         rows = (await self.db.execute(statement.where(Post.id == post_id))).all()
         products = await self._products(rows)
         return products[0] if products else None
+
+    async def get_preview_photo_key(self, post_id: UUID, position: int) -> str | None:
+        # Recheck visibility and lot ownership at read time, not just when rendering HTML.
+        key = await self.db.scalar(
+            select(PublicationPhoto.s3_key)
+            .select_from(Post)
+            .join(Publication, Post.publication_id == Publication.id)
+            .join(Channel, Channel.id == Publication.channel_id)
+            .join(PublicationPhoto, PublicationPhoto.publication_id == Publication.id)
+            .join(
+                Message,
+                and_(
+                    Message.publication_id == Publication.id,
+                    Message.id == PublicationPhoto.message_id,
+                ),
+            )
+            .where(
+                self._visible(),
+                Post.id == post_id,
+                PublicationPhoto.position == position,
+                Message.deleted.is_(False),
+                or_(
+                    Publication.text_type.is_distinct_from("multiple_clothes"),
+                    PublicationPhoto.post_id == post_id,
+                ),
+            )
+        )
+        return _photo_key(self.photo_base, key) if key is not None else None
 
     async def list_categories(self) -> list[CatalogCategory]:
         used = (
@@ -260,7 +295,21 @@ class CatalogRepository:
         )
         return [CatalogCategory.model_validate(category) for category in categories]
 
-    async def _products(self, rows: Sequence[_CatalogRow]) -> list[Product]:
+    def _photo_href(
+        self, post_id: UUID, photo: PublicationPhoto, private_photos: bool
+    ) -> str | None:
+        key = _photo_key(self.photo_base, photo.s3_key)
+        if key is None:
+            return None
+        if private_photos:
+            return preview_photo_path(post_id, photo.position)
+        if urlsplit(self.photo_base).scheme in ("http", "https"):
+            return f"{self.photo_base}/{quote(key, safe='/')}"
+        return None
+
+    async def _products(
+        self, rows: Sequence[_CatalogRow], *, private_photos: bool = False
+    ) -> list[Product]:
         if not rows:
             return []
         ids = {row[0].id for row in rows}
@@ -303,7 +352,7 @@ class CatalogRepository:
                 for photo in publication.photos
                 if publication.text_type != "multiple_clothes"
                 or photo.post_id == post.id
-                if (url := _photo_url(self.photo_base, photo.s3_key)) is not None
+                if (url := self._photo_href(post.id, photo, private_photos)) is not None
             ]
             products.append(
                 Product(

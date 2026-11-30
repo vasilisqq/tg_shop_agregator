@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from uuid import UUID
 
 import pytest
 import pytest_asyncio
@@ -37,6 +38,7 @@ from worker.schemas.analysis import (
     Sale,
     TextTypeClassification,
 )
+from worker.schemas.catalog import JPEG_START, preview_photo_path
 from worker.schemas.image import StoredPhoto
 from worker.schemas.messages import MessageSnap
 from worker.scripts import backfill_price_events
@@ -462,7 +464,7 @@ async def test_catalog_visibility_search_prices_sales_pagination_and_photos(db, 
 
 
 async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
-    db, http
+    db, http, monkeypatch
 ):
     api, settings = http
     shop = Channel(
@@ -503,6 +505,45 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
     }
     assert album_photos(await products("/api/v1/preview")) == album_photos(before)
 
+    jacket = UUID(before["Куртка"]["id"])
+    original_cover = preview_photo_path(jacket, 1)
+    monkeypatch.setenv("CATALOG_PRIVATE_PREVIEW_PHOTOS", "1")
+    monkeypatch.delenv("CATALOG_LOOPBACK_ONLY", raising=False)
+    assert (await api.get(original_cover)).status_code == 404
+
+    monkeypatch.setenv("CATALOG_LOOPBACK_ONLY", "1")
+    jpeg = JPEG_START + b"demo"
+    reader = Mock(return_value=jpeg)
+    monkeypatch.setattr("worker.api.read_preview_photo", reader)
+    public_base = settings.S3_PUBLIC_BASE_URL
+    settings.S3_PUBLIC_BASE_URL = ""
+    private = await products("/api/v1/preview")
+    assert private["Куртка"]["photos"] == [
+        {"position": pos, "url": preview_photo_path(jacket, pos)} for pos in (1, 4)
+    ]
+    assert (await products())["Куртка"]["photos"] == []
+    settings.S3_PUBLIC_BASE_URL = public_base
+    response = await api.get(original_cover)
+    assert response.status_code == 200 and response.content == jpeg
+    assert response.headers["Content-Type"] == "image/jpeg"
+    assert response.headers["Cache-Control"] == "no-store"
+    assert (await api.get(preview_photo_path(jacket, 2))).status_code == 404
+    assert (await api.get(preview_photo_path(jacket, 5))).status_code == 404
+    settings.CATALOG_CHANNEL_IDS = []
+    assert (await api.get(original_cover)).status_code == 404
+    settings.CATALOG_CHANNEL_IDS = [shop.id]
+    reader.assert_called_once_with("fake/30.jpg")
+
+    # Compose's panel uses the private service hostname. A direct remote request does not.
+    monkeypatch.setenv("CATALOG_TRUST_PANEL_HOST", "1")
+    async with AsyncClient(
+        transport=ASGITransport(app, client=("172.30.0.5", 12345)),
+        base_url="http://api",
+    ) as panel:
+        assert (await panel.get(f"http://127.0.0.1{original_cover}")).status_code == 404
+        assert (await panel.get(original_cover)).status_code == 200
+    reader.assert_called_with("fake/30.jpg")
+
     async with db() as session:
         saved = await PublicationRepository(session).find(shop.id, [30], None)
         assert saved is not None
@@ -528,7 +569,19 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
         "Пальто": [],
         "Сумка": [(1, "31.jpg"), (5, "35.jpg")],
     }
-    assert album_photos(await products("/api/v1/preview")) == album_photos(after)
+    assert (await api.get(original_cover)).status_code == 404
+    remaining = preview_photo_path(jacket, 3)
+    assert (await products("/api/v1/preview"))["Куртка"]["photos"] == [
+        {"position": 3, "url": remaining}
+    ]
+    assert (await api.get(remaining)).status_code == 200
+    reader.assert_called_with("fake/33.jpg")
+    async with db() as session:
+        await session.execute(
+            update(Post).where(Post.id == jacket).values(active=False)
+        )
+    assert (await api.get(remaining)).status_code == 404
+    assert reader.call_count == 3
 
 
 async def test_price_event_on_a_multi_lot_publication_changes_only_named_lot(db, http):

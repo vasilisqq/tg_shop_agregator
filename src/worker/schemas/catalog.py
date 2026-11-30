@@ -109,7 +109,16 @@ class ProductPage(BaseModel):
 
 
 PREVIEW_LIMIT = 12
+PREVIEW_PHOTO_ROUTE = "/api/v1/preview/photos/{post_id}/{position}"
+PREVIEW_PHOTO_MAX_BYTES = 8 * 1024 * 1024
+JPEG_START = b"\xff\xd8\xff"
 _PREVIEW_PHOTOS = 10
+_PREVIEW_PHOTO_PATH = re.compile(
+    PREVIEW_PHOTO_ROUTE.format(
+        post_id=r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})",
+        position=r"([1-9][0-9]{0,9})",
+    )
+)
 _CONTACT = re.compile(
     r"@\w+|https?://|(?:t|wa)\.me/|(?:\d[\s().+\-]*){9}\d", re.IGNORECASE
 )
@@ -134,6 +143,22 @@ def photo_origin(url: str) -> str | None:
     except ValueError:
         pass
     return None
+
+
+def preview_photo_path(post_id: UUID, position: int) -> str:
+    return PREVIEW_PHOTO_ROUTE.format(post_id=post_id, position=position)
+
+
+def parse_preview_photo_path(path: str) -> tuple[UUID, int] | None:
+    if (match := _PREVIEW_PHOTO_PATH.fullmatch(path)) and (
+        position := int(match[2])
+    ) <= 2**31 - 1:
+        return UUID(match[1]), position
+    return None
+
+
+def preview_image_origin(url: str) -> str | None:
+    return "'self'" if parse_preview_photo_path(url) is not None else photo_origin(url)
 
 
 class PreviewCard(BaseModel):
@@ -185,7 +210,9 @@ class PreviewCard(BaseModel):
                 )
             ),
             photos=[
-                photo for photo in card.photos if photo_origin(photo.url) is not None
+                photo
+                for photo in card.photos
+                if preview_image_origin(photo.url) is not None
             ][:_PREVIEW_PHOTOS],
         )
 

@@ -6,7 +6,16 @@ from urllib.parse import urlsplit
 
 from httpx import AsyncClient, HTTPError
 
-from worker.schemas.catalog import PREVIEW_LIMIT, PreviewCard, PreviewPage, photo_origin
+from worker.schemas.catalog import (
+    JPEG_START,
+    PREVIEW_LIMIT,
+    PREVIEW_PHOTO_MAX_BYTES,
+    PreviewCard,
+    PreviewPage,
+    parse_preview_photo_path,
+    photo_origin,
+    preview_image_origin,
+)
 
 DEFAULT_CATALOG_ORIGIN = "http://127.0.0.1:8000"
 DASHBOARD_CARDS = 6
@@ -45,33 +54,78 @@ def local_catalog_origin(value: str | None) -> str | None:
     )
 
 
-async def read_catalog_preview(
-    origin: str | None, limit: int, offset: int
-) -> PreviewPage | None:
+async def _read_catalog_body(
+    origin: str | None,
+    path: str,
+    *,
+    media_type: str,
+    max_bytes: int,
+    seconds: int,
+    params: dict[str, int] | None = None,
+) -> bytes | None:
     if origin is None:
         return None
     try:
         async with (
-            timeout(2),
+            timeout(seconds),
             AsyncClient(trust_env=False, follow_redirects=False) as client,
             client.stream(
                 "GET",
-                f"{origin}/api/v1/preview",
-                params={"limit": limit, "offset": offset},
+                f"{origin}{path}",
+                params=params,
+                headers={"Accept-Encoding": "identity"},
             ) as response,
         ):
-            if response.status_code != 200:
+            if (
+                response.status_code != 200
+                or response.headers.get("Content-Type", "").partition(";")[0].lower()
+                != media_type
+                or response.headers.get("Content-Encoding", "identity").lower()
+                != "identity"
+            ):
                 return None
             body = bytearray()
             async for chunk in response.aiter_bytes():
-                if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
+                if len(body) + len(chunk) > max_bytes:
                     return None
                 body.extend(chunk)
-        page = PreviewPage.model_validate_json(bytes(body))
-        return page if len(page.items) <= limit else None
-    except (HTTPError, TimeoutError, ValueError):
+        return bytes(body)
+    except (HTTPError, TimeoutError):
         # The rest of the panel remains usable; no raw upstream response is shown or logged.
         return None
+
+
+async def read_catalog_preview(
+    origin: str | None, limit: int, offset: int
+) -> PreviewPage | None:
+    body = await _read_catalog_body(
+        origin,
+        "/api/v1/preview",
+        params={"limit": limit, "offset": offset},
+        media_type="application/json",
+        max_bytes=_MAX_RESPONSE_BYTES,
+        seconds=2,
+    )
+    if body is None:
+        return None
+    try:
+        page = PreviewPage.model_validate_json(body)
+    except ValueError:
+        return None
+    return page if len(page.items) <= limit else None
+
+
+async def read_catalog_photo(origin: str | None, path: str) -> bytes | None:
+    if parse_preview_photo_path(path) is None:
+        return None
+    body = await _read_catalog_body(
+        origin,
+        path,
+        media_type="image/jpeg",
+        max_bytes=PREVIEW_PHOTO_MAX_BYTES,
+        seconds=7,
+    )
+    return body if body is not None and body.startswith(JPEG_START) else None
 
 
 def _photo(url: str, number: int, *, cover: bool) -> str:
@@ -87,7 +141,7 @@ def _card(card: PreviewCard, origins: set[str], *, full: bool) -> str:
     photos = [
         (photo.url, origin)
         for photo in card.photos
-        if (origin := photo_origin(photo.url))
+        if (origin := preview_image_origin(photo.url))
     ]
     shown = photos if full else photos[:1]
     origins.update(origin for _, origin in shown)
@@ -142,7 +196,7 @@ def render_gallery(
     origins: set[str] = set()
     heading = (
         '<div class="gallery-heading"><h2 id="cards-title">Предпросмотр карточек</h2>'
-        '<a href="/catalog">Все карточки</a></div>'
+        '<a href="/catalog">Все карточки</a><a href="/">Обновить карточки</a></div>'
     )
     if full:
         heading = '<h2 id="cards-title">Каталог</h2>'

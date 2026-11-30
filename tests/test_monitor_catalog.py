@@ -11,7 +11,14 @@ from worker import monitor_catalog
 from worker.api import app as catalog_api
 from worker.api import catalog_repository
 from worker.monitor import create_app
-from worker.schemas.catalog import Product, ProductPage
+from worker.schemas.catalog import (
+    JPEG_START,
+    PreviewCard,
+    PreviewPage,
+    Product,
+    ProductPage,
+    preview_photo_path,
+)
 
 _TEST_PHOTOS = "https://photos.invalid"
 
@@ -43,7 +50,7 @@ def _lot(**changes):
                 {"position": 1, "url": f"{_TEST_PHOTOS}/cover.jpg"},
                 {
                     "position": 2,
-                    "url": "https://user:private_credential_marker@photos.invalid/a.jpg", # pragma: allowlist secret
+                    "url": "https://user:private_credential_marker@photos.invalid/a.jpg",  # pragma: allowlist secret
                 },
                 {
                     "position": 3,
@@ -69,7 +76,7 @@ def repository(monkeypatch):
         ),
     ]
 
-    async def list_products(query):
+    async def list_products(query, **_):
         return ProductPage(
             items=items, limit=query.limit, offset=query.offset, has_more=True
         )
@@ -197,10 +204,88 @@ async def test_panel_reports_empty_catalog_separately_from_unavailable_api(
         assert "Нет данных от воркера" in reply.text
         assert "private_" not in reply.text
         assert "img-src" not in reply.headers["Content-Security-Policy"]
+        worker_status = await client.get("/worker-status")
+        assert "Нет данных от воркера" in worker_status.json()["summary"]
         assert (await client.get("/healthz")).status_code == 204
         assert (await client.get("/usage")).status_code == 200
     (request,) = requests
     assert request.url == httpx.URL("http://api:8000/api/v1/preview?limit=6&offset=0")
+
+
+@pytest.mark.asyncio
+async def test_panel_relays_private_photos_at_its_own_origin(tmp_path, monkeypatch):
+    asset = preview_photo_path(uuid4(), 1)
+    jpeg = JPEG_START + b"demo"
+    page = PreviewPage(
+        items=[PreviewCard.from_product(_lot(photos=[{"position": 1, "url": asset}]))],
+        has_more=False,
+    )
+    requests = []
+
+    def mock(request):
+        requests.append(request.url)
+        if request.url.path == asset:
+            return httpx.Response(
+                200, content=jpeg, headers={"Content-Type": "image/jpeg"}
+            )
+        return httpx.Response(200, json=page.model_dump())
+
+    monkeypatch.setattr(
+        monitor_catalog,
+        "AsyncClient",
+        partial(AsyncClient, transport=MockTransport(mock)),
+    )
+    panel = create_app(tmp_path / "worker.json", "http://api:8000")
+    async with AsyncClient(
+        transport=ASGITransport(panel), base_url="http://127.0.0.1"
+    ) as client:
+        main = await client.get("/")
+        assert f'src="{asset}"' in main.text
+        assert "img-src 'self'" in main.headers["Content-Security-Policy"]
+        assert 'http-equiv="refresh"' not in main.text
+        image = await client.get(asset, params={"ignored": "demo"})
+        assert image.status_code == 200 and image.content == jpeg
+        assert image.headers["Content-Type"] == "image/jpeg"
+        assert image.headers["Cache-Control"] == "no-store"
+        assert (await client.get(f"{asset}23456789012")).status_code == 404
+    assert requests == [
+        httpx.URL("http://api:8000/api/v1/preview?limit=6&offset=0"),
+        httpx.URL(f"http://api:8000{asset}"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(302, headers={"Location": "http://untrusted.invalid/photo.jpg"}),
+        httpx.Response(200, text="private_upstream_marker"),
+        httpx.Response(
+            200,
+            content=b"private_upstream_marker",
+            headers={"Content-Type": "image/jpeg"},
+        ),
+    ],
+)
+async def test_panel_does_not_forward_invalid_photo_bodies_or_redirects(
+    tmp_path, monkeypatch, response
+):
+    def mock(request):
+        assert request.url.host == "api"
+        return response
+
+    monkeypatch.setattr(
+        monitor_catalog,
+        "AsyncClient",
+        partial(AsyncClient, transport=MockTransport(mock)),
+    )
+    panel = create_app(tmp_path / "worker.json", "http://api:8000")
+    async with AsyncClient(
+        transport=ASGITransport(panel), base_url="http://localhost"
+    ) as client:
+        image = await client.get(preview_photo_path(uuid4(), 1))
+    assert image.status_code == 404 and not image.content
+    assert "Location" not in image.headers
 
 
 @pytest.mark.parametrize(
@@ -209,7 +294,7 @@ async def test_panel_reports_empty_catalog_separately_from_unavailable_api(
         "https://untrusted.invalid",
         "http://localhost:8000/path",
         "http://localhost:8000?token=test",
-        "http://user:password@localhost", # pragma: allowlist secret
+        "http://user:password@localhost",  # pragma: allowlist secret
         "http://api:99999",
         "",
     ],
