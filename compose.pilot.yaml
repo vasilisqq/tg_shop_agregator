@@ -184,6 +184,7 @@ services:
     environment:
       WORKER_STATUS_PATH: /runtime/monitor/worker.json
       MONITOR_CATALOG_ORIGIN: http://api:8000
+      MONITOR_TAILSCALE_HOST: "${MONITOR_TAILSCALE_HOST:-}"
     volumes:
       - type: bind
         source: ${PILOT_RUNTIME_DIR:-./data/pilot}/monitor

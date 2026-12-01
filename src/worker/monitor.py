@@ -1,5 +1,6 @@
-"""Loopback-only worker panel for operators. It never opens the application DB."""
+"""Private worker panel for operators. It never opens the application DB."""
 
+import re
 from asyncio import gather, to_thread
 from base64 import b64encode
 from datetime import UTC, datetime
@@ -45,6 +46,7 @@ from worker.usage import (
     utc_periods,
 )
 
+_TAILSCALE_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2}ts\.net")
 _STATES = {
     "offline": "Нет данных от воркера",
     "starting": "Запускается",
@@ -351,13 +353,22 @@ def _page(
     )
 
 
-def create_app(path: Path, catalog_origin: str | None = None) -> FastAPI:
+def create_app(
+    path: Path, catalog_origin: str | None = None, *, tailscale_host: str | None = None
+) -> FastAPI:
     origin = local_catalog_origin(catalog_origin)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    # No proxy is required. Reject non-loopback Host values, including DNS rebinding.
+    # Serve preserves the browser's Host; allow exactly the configured device name.
+    hosts = ["127.0.0.1", "localhost"]
+    if host := (tailscale_host or "").strip().lower():
+        if not _TAILSCALE_HOST.fullmatch(host):
+            raise ValueError(
+                "MONITOR_TAILSCALE_HOST must be a device hostname like node.tailnet.ts.net"
+            )
+        hosts.append(host)
     app.add_middleware(
         TrustedHostMiddleware,
-        allowed_hosts=["127.0.0.1", "localhost"],
+        allowed_hosts=hosts,
         www_redirect=False,
     )
 
@@ -433,4 +444,5 @@ def create_app(path: Path, catalog_origin: str | None = None) -> FastAPI:
 app = create_app(
     status_path() or DEFAULT_STATUS_PATH,
     getenv("MONITOR_CATALOG_ORIGIN", DEFAULT_CATALOG_ORIGIN),
+    tailscale_host=getenv("MONITOR_TAILSCALE_HOST"),
 )

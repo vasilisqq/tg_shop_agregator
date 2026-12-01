@@ -274,6 +274,44 @@ async def test_panel_is_read_only_private_and_marks_old_signals(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
+async def test_panel_only_allows_the_configured_tailscale_host(tmp_path):
+    path = tmp_path / "worker.json"
+    host = "vm-mini.tail-example.ts.net"
+    base_url = f"https://{host}"
+    async with AsyncClient(
+        transport=ASGITransport(create_app(path)), base_url=base_url
+    ) as client:
+        assert (await client.get("/")).status_code == 400
+
+    async with AsyncClient(
+        transport=ASGITransport(create_app(path, tailscale_host=host)),
+        base_url=base_url,
+    ) as client:
+        assert (await client.get("/")).status_code == 200
+        assert (await client.get("/worker-status")).status_code == 200
+        assert (await client.get("http://127.0.0.1:8001/healthz")).status_code == 204
+        assert (await client.get("http://localhost:8001/healthz")).status_code == 204
+        for untrusted in ("other.tail-example.ts.net", "untrusted.invalid"):
+            assert (await client.get(f"https://{untrusted}/")).status_code == 400
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "*",
+        "*.tail-example.ts.net",
+        "https://vm-mini.tail-example.ts.net/",
+        "vm-mini.tail-example.ts.net:443",
+        "vm-mini.tail-example.ts.net.invalid",
+        "vm-mini.example.com",
+    ],
+)
+def test_panel_rejects_invalid_tailscale_host_config(tmp_path, host):
+    with pytest.raises(ValueError, match="MONITOR_TAILSCALE_HOST"):
+        create_app(tmp_path / "worker.json", tailscale_host=host)
+
+
+@pytest.mark.asyncio
 async def test_usage_panel_distinguishes_missing_reports_estimates_and_key_budget(
     tmp_path, monkeypatch
 ):
