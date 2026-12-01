@@ -38,7 +38,7 @@ from worker.schemas.analysis import (
     Sale,
     TextTypeClassification,
 )
-from worker.schemas.catalog import JPEG_START, preview_photo_path
+from worker.schemas.catalog import JPEG_START, SOLD_PREVIEW_ROUTE, preview_photo_path
 from worker.schemas.image import StoredPhoto
 from worker.schemas.messages import MessageSnap
 from worker.scripts import backfill_price_events
@@ -577,11 +577,176 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
     assert (await api.get(remaining)).status_code == 200
     reader.assert_called_with("fake/33.jpg")
     async with db() as session:
-        await session.execute(
-            update(Post).where(Post.id == jacket).values(active=False)
+        saved = await PublicationRepository(session).find(shop.id, [31], None)
+        assert saved is not None
+        await PublicationService(session).revise(
+            saved,
+            [],
+            set(range(31, 36)),
+            "multiple_clothes",
+            cards=None,
+            clothes_type=None,
+            photos=None,
         )
     assert (await api.get(remaining)).status_code == 404
     assert reader.call_count == 3
+
+
+async def test_sold_preview_is_private_preserves_lots_and_excludes_full_deletions(
+    db, http, monkeypatch
+):
+    api, settings = http
+    shop = Channel(
+        id=-1000000000071, username="stock", title="Stock", live_enabled=True
+    )
+    hidden = Channel(
+        id=-1000000000072, username="notallowed", title="Hidden", live_enabled=True
+    )
+    left = Channel(
+        id=-1000000000073,
+        username="notactive",
+        title="Left",
+        is_active=False,
+        live_enabled=True,
+    )
+    joined = Channel(
+        id=-1000000000074, username="notlive", title="Joined", live_enabled=False
+    )
+    settings.CATALOG_CHANNEL_IDS = [shop.id, left.id, joined.id]
+    settings.S3_PUBLIC_BASE_URL = ""
+    scarf = card("Шарф", "1 500 ₽")
+    async with db() as session:
+        session.add_all([shop, hidden, left, joined])
+        service = PublicationService(session)
+        for channel, id_, name in [
+            (shop, 1, "Пальто"),
+            (shop, 2, "Сапоги"),
+            (hidden, 1, "Скрытый канал"),
+            (left, 1, "Отключённый канал"),
+            (joined, 1, "Канал без импорта"),
+        ]:
+            await service.save(
+                [snap(channel, id_, name)],
+                "cloth_description",
+                cards=[card(name, "4 500 ₽")],
+                clothes_type=None,
+                photos=[StoredPhoto(id_, id_ + 100, f"fake/{id_}.jpg")],
+            )
+        await service.save(
+            [
+                snap(
+                    shop,
+                    3,
+                    "Куртка — 4 500 ₽\nШарф — 1 500 ₽",
+                    date=FIRST + timedelta(minutes=1),
+                ),
+                snap(shop, 4, None),
+            ],
+            "multiple_clothes",
+            cards=[card("Куртка", "4 500 ₽"), scarf],
+            clothes_type=None,
+            photos=[
+                StoredPhoto(3, 103, "fake/3.jpg", 1),
+                StoredPhoto(4, 104, "fake/4.jpg", 2),
+            ],
+        )
+    before = {
+        row["name"]: UUID(row["id"])
+        for row in (await api.get("/api/v1/products")).json()["items"]
+    }
+    assert set(before) == {"Пальто", "Сапоги", "Куртка", "Шарф"}
+
+    async with db() as session:
+        service = PublicationService(session)
+        repo = PublicationRepository(session)
+        # Same-channel replies sell each single lot without generating a new card.
+        for channel in (shop, hidden, left, joined):
+            await service.save(
+                [snap(channel, 5, "Продано", reply=1)],
+                "sold",
+                cards=[],
+                clothes_type=None,
+                photos=[],
+            )
+        album = await repo.find(shop.id, [3], None)
+        deleted = await repo.find(shop.id, [2], None)
+        assert album is not None and deleted is not None
+        await service.revise(
+            album,
+            [snap(shop, 3, "Куртка — продано\nШарф — 1 500 ₽"), snap(shop, 4, None)],
+            set(),
+            "multiple_clothes",
+            cards=[scarf],
+            clothes_type=None,
+            photos=None,
+        )
+        await service.revise(
+            deleted,
+            [],
+            {2},
+            "cloth_description",
+            cards=None,
+            clothes_type=None,
+            photos=None,
+        )
+
+    monkeypatch.delenv("CATALOG_LOOPBACK_ONLY", raising=False)
+    assert (await api.get(SOLD_PREVIEW_ROUTE)).status_code == 404
+    assert [
+        row["name"] for row in (await api.get("/api/v1/preview")).json()["items"]
+    ] == ["Шарф"]
+    products = (await api.get("/api/v1/products")).json()["items"]
+    assert [(row["name"], UUID(row["id"])) for row in products] == [
+        ("Шарф", before["Шарф"])
+    ]
+    assert (await api.get(f"/api/v1/products/{before['Куртка']}")).status_code == 404
+    assert (await api.get("/api/v1/products?status=sold")).status_code == 422
+
+    monkeypatch.setenv("CATALOG_LOOPBACK_ONLY", "1")
+    monkeypatch.setenv("CATALOG_TRUST_PANEL_HOST", "1")
+    monkeypatch.setenv("CATALOG_PRIVATE_PREVIEW_PHOTOS", "0")
+    # The sold tab does not require S3 access or private-photo mode.
+    listing = await api.get(SOLD_PREVIEW_ROUTE, params={"limit": 1})
+    assert listing.status_code == 200 and listing.headers["Cache-Control"] == "no-store"
+    assert listing.json()["has_more"]
+    assert [
+        (item["name"], item["status"], item["photos"])
+        for item in listing.json()["items"]
+    ] == [
+        ("Куртка", "sold", []),
+    ]
+
+    monkeypatch.setenv("CATALOG_PRIVATE_PREVIEW_PHOTOS", "1")
+    jpeg = JPEG_START + b"demo"
+    reader = Mock(return_value=jpeg)
+    monkeypatch.setattr("worker.api.read_preview_photo", reader)
+    asset = preview_photo_path(before["Куртка"], 1)
+    async with AsyncClient(
+        transport=ASGITransport(app, client=("172.30.0.5", 12345)),
+        base_url="http://api:8000",
+    ) as panel:
+        listing = await panel.get(SOLD_PREVIEW_ROUTE)
+        assert listing.status_code == 200 and "demo_contact" not in listing.text
+        sold = listing.json()["items"]
+        assert [(item["name"], item["status"]) for item in sold] == [
+            ("Куртка", "sold"),
+            ("Пальто", "sold"),
+        ]
+        assert sold[0]["photos"] == [{"position": 1, "url": asset}]
+        assert (await panel.get(asset)).content == jpeg
+        assert (
+            await panel.get(preview_photo_path(before["Куртка"], 2))
+        ).status_code == 404
+        assert (
+            await panel.get(preview_photo_path(before["Сапоги"], 1))
+        ).status_code == 404
+    async with AsyncClient(
+        transport=ASGITransport(app, client=("8.8.8.8", 12345)),
+        base_url="http://api:8000",
+    ) as remote:
+        assert (await remote.get(SOLD_PREVIEW_ROUTE)).status_code == 404
+        assert (await remote.get(asset)).status_code == 404
+    reader.assert_called_once_with("fake/3.jpg")
 
 
 async def test_price_event_on_a_multi_lot_publication_changes_only_named_lot(db, http):

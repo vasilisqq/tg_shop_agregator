@@ -34,7 +34,7 @@ from worker.monitoring import (
     status_path,
     worker_state,
 )
-from worker.schemas.catalog import PREVIEW_LIMIT, PREVIEW_PHOTO_ROUTE
+from worker.schemas.catalog import PREVIEW_LIMIT, PREVIEW_PHOTO_ROUTE, PreviewStatus
 from worker.usage import (
     PROXYAPI_BALANCE_SECONDS,
     S3_SCAN_SECONDS,
@@ -399,10 +399,15 @@ def create_app(path: Path, catalog_origin: str | None = None) -> FastAPI:
     @app.get("/catalog", response_class=HTMLResponse)
     async def dashboard_catalog(
         offset: Annotated[int, Query(ge=0, le=10_000)] = 0,
+        status: PreviewStatus = "active",
     ) -> HTMLResponse:
-        cards = await read_catalog_preview(origin, PREVIEW_LIMIT, offset)
+        cards = await read_catalog_preview(origin, PREVIEW_LIMIT, offset, status=status)
         gallery, image_origins = render_gallery(
-            cards, configured=origin is not None, full=True, offset=offset
+            cards,
+            configured=origin is not None,
+            full=True,
+            offset=offset,
+            status=status,
         )
         return _page(
             "Карточки",

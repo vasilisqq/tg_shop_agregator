@@ -38,6 +38,7 @@ from worker.schemas.catalog import (
     CatalogPriceEvent,
     CatalogSale,
     Currency,
+    PreviewStatus,
     Product,
     ProductPage,
     ProductQuery,
@@ -101,22 +102,34 @@ def _photo_key(base: str, key: str) -> str | None:
     return key
 
 
+def _sold_lot() -> ColumnElement[bool]:
+    # Only a sale or full source deletion can deactivate a lot. A sold lot has a
+    # surviving source; missing/deleted sources aren't evidence of a sale.
+    return and_(
+        Post.active.is_(False), Publication.messages.any(Message.deleted.is_(False))
+    )
+
+
 class CatalogRepository:
     def __init__(self, db: AsyncSession, channel_ids: Collection[int], photo_base: str):
         self.db = db
         self.channel_ids = tuple(channel_ids)
         self.photo_base = photo_base.rstrip("/")
 
-    def _visible(self):
+    def _visible_channel(self):
         # Joining or syncing a channel is not consent to publish its catalog.
         return and_(
             Channel.id.in_(self.channel_ids),
             Channel.is_active,
             Channel.live_enabled,
-            Post.active,
         )
 
-    def _product_query(self):
+    def _visible(self, status: PreviewStatus = "active"):
+        return and_(
+            self._visible_channel(), _sold_lot() if status == "sold" else Post.active
+        )
+
+    def _product_query(self, status: PreviewStatus = "active"):
         source = aliased(Publication)
         # A lateral join picks one surviving event for this lot, without replacing the base price.
         latest = (
@@ -161,15 +174,19 @@ class CatalogRepository:
             .join(Channel, Channel.id == Publication.channel_id)
             .outerjoin(Category, Category.id == Post.kind)
             .outerjoin(latest, true())
-            .where(self._visible())
+            .where(self._visible(status))
             .options(selectinload(Publication.photos))
         )
         return statement, price
 
     async def list_products(
-        self, query: ProductQuery, *, private_photos: bool = False
+        self,
+        query: ProductQuery,
+        *,
+        private_photos: bool = False,
+        status: PreviewStatus = "active",
     ) -> ProductPage:
-        statement, price = self._product_query()
+        statement, price = self._product_query(status)
         for term in (query.q or "").split():
             statement = statement.where(
                 or_(
@@ -269,7 +286,8 @@ class CatalogRepository:
                 ),
             )
             .where(
-                self._visible(),
+                self._visible_channel(),
+                or_(Post.active, _sold_lot()),
                 Post.id == post_id,
                 PublicationPhoto.position == position,
                 Message.deleted.is_(False),

@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 type Currency = Literal["RUB", "EUR", "USD", "BYN", "GBP", "KZT", "UAH"]
 type CatalogSort = Literal["newest", "oldest", "price_asc", "price_desc"]
+type PreviewStatus = Literal["active", "sold"]
 
 
 class ProductQuery(BaseModel):
@@ -109,6 +110,8 @@ class ProductPage(BaseModel):
 
 
 PREVIEW_LIMIT = 12
+PREVIEW_ROUTE = "/api/v1/preview"
+SOLD_PREVIEW_ROUTE = f"{PREVIEW_ROUTE}/sold"
 PREVIEW_PHOTO_ROUTE = "/api/v1/preview/photos/{post_id}/{position}"
 PREVIEW_PHOTO_MAX_BYTES = 8 * 1024 * 1024
 JPEG_START = b"\xff\xd8\xff"
@@ -174,9 +177,10 @@ class PreviewCard(BaseModel):
     measures: str | None
     sales: list[str]
     photos: list[CatalogPhoto] = Field(max_length=_PREVIEW_PHOTOS)
+    status: PreviewStatus = "active"
 
     @classmethod
-    def from_product(cls, card: Product) -> Self:
+    def from_product(cls, card: Product, *, status: PreviewStatus = "active") -> Self:
         seller = card.seller.strip().casefold()
 
         def display(value: str | None, max_length: int = 200) -> str | None:
@@ -202,18 +206,23 @@ class PreviewCard(BaseModel):
                 size for value in (card.size or [])[:12] if (size := display(value, 40))
             ],
             measures=display(card.measures, 2000),
-            sales=list(
-                dict.fromkeys(
-                    value
-                    for sale in card.sales[:8]
-                    if (value := display(sale.value, 40))
+            sales=(
+                list(
+                    dict.fromkeys(
+                        value
+                        for sale in card.sales[:8]
+                        if (value := display(sale.value, 40))
+                    )
                 )
+                if status == "active"
+                else []
             ),
             photos=[
                 photo
                 for photo in card.photos
                 if preview_image_origin(photo.url) is not None
             ][:_PREVIEW_PHOTOS],
+            status=status,
         )
 
 
@@ -222,3 +231,15 @@ class PreviewPage(BaseModel):
 
     items: list[PreviewCard] = Field(max_length=PREVIEW_LIMIT)
     has_more: bool
+
+    @classmethod
+    def from_products(
+        cls, page: ProductPage, *, status: PreviewStatus = "active"
+    ) -> Self:
+        return cls(
+            items=[
+                PreviewCard.from_product(product, status=status)
+                for product in page.items
+            ],
+            has_more=page.has_more,
+        )

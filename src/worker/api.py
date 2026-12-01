@@ -27,8 +27,9 @@ from worker.repositories.catalog_repo import CatalogRepository
 from worker.schemas.catalog import (
     PREVIEW_LIMIT,
     PREVIEW_PHOTO_ROUTE,
+    PREVIEW_ROUTE,
+    SOLD_PREVIEW_ROUTE,
     CatalogCategory,
-    PreviewCard,
     PreviewPage,
     Product,
     ProductPage,
@@ -210,12 +211,8 @@ async def list_products(
     return page
 
 
-def _private_preview_enabled(request: Request) -> bool:
-    if (
-        getenv("CATALOG_PRIVATE_PREVIEW_PHOTOS") != "1"
-        or getenv("CATALOG_LOOPBACK_ONLY") != "1"
-        or request.client is None
-    ):
+def _private_panel_access(request: Request) -> bool:
+    if getenv("CATALOG_LOOPBACK_ONLY") != "1" or request.client is None:
         return False
     try:
         peer = ip_address(request.client.host)
@@ -228,7 +225,13 @@ def _private_preview_enabled(request: Request) -> bool:
     )
 
 
-@app.get("/api/v1/preview")
+def _private_preview_enabled(request: Request) -> bool:
+    return getenv("CATALOG_PRIVATE_PREVIEW_PHOTOS") == "1" and _private_panel_access(
+        request
+    )
+
+
+@app.get(PREVIEW_ROUTE)
 async def preview_products(
     catalog: Catalog,
     request: Request,
@@ -242,10 +245,29 @@ async def preview_products(
     page = await catalog.list_products(
         query, private_photos=_private_preview_enabled(request)
     )
-    return PreviewPage(
-        items=[PreviewCard.from_product(product) for product in page.items],
-        has_more=page.has_more,
-    )
+    return PreviewPage.from_products(page)
+
+
+@app.get(SOLD_PREVIEW_ROUTE, include_in_schema=False)
+async def sold_preview_products(
+    request: Request,
+    response: Response,
+    limit: Annotated[int, Query(ge=1, le=PREVIEW_LIMIT)] = PREVIEW_LIMIT,
+    offset: Annotated[int, Query(ge=0, le=10_000)] = 0,
+) -> PreviewPage:
+    if not _private_panel_access(request):
+        raise HTTPException(
+            status_code=404, detail="Not found", headers={"Cache-Control": "no-store"}
+        )
+    response.headers["Cache-Control"] = "no-store"
+    query = ProductQuery.model_validate({"limit": limit, "offset": offset})
+    async with _catalog_snapshot() as catalog:
+        page = await catalog.list_products(
+            query,
+            private_photos=_private_preview_enabled(request),
+            status="sold",
+        )
+    return PreviewPage.from_products(page, status="sold")
 
 
 @app.get(PREVIEW_PHOTO_ROUTE, include_in_schema=False)

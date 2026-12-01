@@ -10,8 +10,11 @@ from worker.schemas.catalog import (
     JPEG_START,
     PREVIEW_LIMIT,
     PREVIEW_PHOTO_MAX_BYTES,
+    PREVIEW_ROUTE,
+    SOLD_PREVIEW_ROUTE,
     PreviewCard,
     PreviewPage,
+    PreviewStatus,
     parse_preview_photo_path,
     photo_origin,
     preview_image_origin,
@@ -25,6 +28,8 @@ CARD_STYLES = """
   .gallery { margin-block: 1.8rem; }
   .gallery-heading, .gallery-pages { display: flex; flex-wrap: wrap; gap: .6rem 1.4rem; align-items: baseline; }
   .gallery-heading h2 { margin: 0; }
+  .gallery-tabs { margin-block: .65rem 1rem; }
+  .gallery-tabs [aria-current="page"] { font-weight: 700; }
   .gallery-note { opacity: .8; }
   .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); gap: 1rem; }
   .card { border: 1px solid #7c879a66; border-radius: 1rem; overflow: hidden; min-width: 0; }
@@ -38,6 +43,7 @@ CARD_STYLES = """
   .card-price { font-size: 1.25rem; font-weight: 700; white-space: pre-wrap; }
   .card-chip { display: inline-block; padding: .18rem .55rem; border-radius: 1rem; background: #7c879a22; margin: 0 .25rem .25rem 0; }
   .card-sale { background: #21865226; }
+  .card-sold { background: #c46c1633; font-weight: 700; }
   .card-measures { white-space: pre-wrap; font-size: .875rem; }
   .gallery-pages { margin-top: 1rem; }
 """
@@ -96,11 +102,11 @@ async def _read_catalog_body(
 
 
 async def read_catalog_preview(
-    origin: str | None, limit: int, offset: int
+    origin: str | None, limit: int, offset: int, *, status: PreviewStatus = "active"
 ) -> PreviewPage | None:
     body = await _read_catalog_body(
         origin,
-        "/api/v1/preview",
+        SOLD_PREVIEW_ROUTE if status == "sold" else PREVIEW_ROUTE,
         params={"limit": limit, "offset": offset},
         media_type="application/json",
         max_bytes=_MAX_RESPONSE_BYTES,
@@ -112,7 +118,9 @@ async def read_catalog_preview(
         page = PreviewPage.model_validate_json(body)
     except ValueError:
         return None
-    return page if len(page.items) <= limit else None
+    if len(page.items) > limit or any(item.status != status for item in page.items):
+        return None
+    return page
 
 
 async def read_catalog_photo(origin: str | None, path: str) -> bytes | None:
@@ -160,6 +168,11 @@ def _card(card: PreviewCard, origins: set[str], *, full: bool) -> str:
 
     title = escape(card.name or "Без названия")
     brand = f'<p class="card-meta">{escape(card.brand)}</p>' if card.brand else ""
+    badge = (
+        '<p><span class="card-chip card-sold">Продано</span></p>'
+        if card.status == "sold"
+        else ""
+    )
     price = card.price or "Итоговая цена не указана"
     change = (
         f'<p class="card-meta">Изменение: {escape(card.price_change)}</p>'
@@ -182,7 +195,7 @@ def _card(card: PreviewCard, origins: set[str], *, full: bool) -> str:
     chips = f"<p>{sizes}{sales}</p>" if sizes or sales else ""
     return (
         f'<article class="card">{cover}{thumbs}<div class="card-body">{brand}<h3>{title}</h3>'
-        f'<p class="card-price">{escape(price)}</p>{change}{chips}{measures}{count}</div></article>'
+        f'{badge}<p class="card-price">{escape(price)}</p>{change}{chips}{measures}{count}</div></article>'
     )
 
 
@@ -192,39 +205,55 @@ def render_gallery(
     configured: bool,
     full: bool = False,
     offset: int = 0,
+    status: PreviewStatus = "active",
 ) -> tuple[str, set[str]]:
     origins: set[str] = set()
+    sold = status == "sold"
     heading = (
         '<div class="gallery-heading"><h2 id="cards-title">Предпросмотр карточек</h2>'
-        '<a href="/catalog">Все карточки</a><a href="/">Обновить карточки</a></div>'
+        '<a href="/catalog">Все карточки</a><a href="/catalog?status=sold">Проданные</a>'
+        '<a href="/">Обновить карточки</a></div>'
     )
     if full:
-        heading = '<h2 id="cards-title">Каталог</h2>'
+        current = ' aria-current="page"'
+        heading = (
+            '<h2 id="cards-title">Каталог</h2>'
+            '<nav class="gallery-tabs" aria-label="Статус карточек">'
+            f'<a href="/catalog"{current if not sold else ""}>Активные</a>'
+            f'<a href="/catalog?status=sold"{current if sold else ""}>Проданные</a></nav>'
+        )
 
     if not configured:
         content = '<p class="gallery-note">Источник карточек не настроен.</p>'
     elif page is None:
         content = '<p class="gallery-note">API каталога недоступен. Это не означает, что карточек нет.</p>'
     elif not page.items:
-        content = (
-            '<p class="gallery-note">На этой странице нет карточек.</p>'
-            if offset
-            else '<p class="gallery-note">Нет доступных карточек. Проверь список каналов в CATALOG_CHANNEL_IDS и активность карточек.</p>'
-        )
+        if offset:
+            note = "На этой странице нет карточек."
+        elif sold:
+            note = "Нет сохранённых проданных карточек."
+        else:
+            note = "Нет доступных карточек. Проверь список каналов в CATALOG_CHANNEL_IDS и активность карточек."
+        content = f'<p class="gallery-note">{note}</p>'
     else:
         rows = "".join(_card(item, origins, full=full) for item in page.items)
         label = "Только доступные в каталоге карточки; исходные сообщения и контакты скрыты."
-        if not full:
+        if sold:
+            label = (
+                "Сохранённые проданные карточки. Цена карточки не означает цену сделки."
+            )
+        elif not full:
             label = "Последние карточки из каталога."
         content = f'<p class="gallery-note">{label}</p><div class="cards">{rows}</div>'
 
     links = []
+    page_url = "/catalog?" + ("status=sold&amp;" if sold else "") + "offset="
     if full and offset:
         links.append(
-            f'<a href="/catalog?offset={max(0, offset - PREVIEW_LIMIT)}">← Назад</a>'
+            f'<a href="{page_url}{max(0, offset - PREVIEW_LIMIT)}">← Назад</a>'
         )
     if full and page is not None and page.has_more and offset + PREVIEW_LIMIT <= 10_000:
-        links.append(f'<a href="/catalog?offset={offset + PREVIEW_LIMIT}">Дальше →</a>')
+        links.append(f'<a href="{page_url}{offset + PREVIEW_LIMIT}">Дальше →</a>')
     pagination = (
         f'<nav class="gallery-pages" aria-label="Страницы каталога">{"".join(links)}</nav>'
         if links

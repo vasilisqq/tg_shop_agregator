@@ -13,6 +13,7 @@ from worker.api import catalog_repository
 from worker.monitor import create_app
 from worker.schemas.catalog import (
     JPEG_START,
+    SOLD_PREVIEW_ROUTE,
     PreviewCard,
     PreviewPage,
     Product,
@@ -157,6 +158,58 @@ async def test_main_panel_shows_latest_cards_without_worker_and_full_catalog_sho
         (call.args[0].limit, call.args[0].offset)
         for call in repository.list_products.await_args_list
     ] == [(6, 0), (12, 12)]
+
+
+@pytest.mark.asyncio
+async def test_sold_tab_shows_marked_cards_and_preserves_status_in_pagination(
+    tmp_path, monkeypatch
+):
+    photo = preview_photo_path(uuid4(), 1)
+    sold = PreviewCard.from_product(
+        _lot(photos=[{"position": 1, "url": photo}]), status="sold"
+    )
+    requests = []
+
+    def mock(request):
+        requests.append(request.url)
+        page = (
+            PreviewPage(items=[sold], has_more=True)
+            if request.url.path == SOLD_PREVIEW_ROUTE
+            else PreviewPage(items=[], has_more=False)
+        )
+        return httpx.Response(200, json=page.model_dump())
+
+    monkeypatch.setattr(
+        monitor_catalog,
+        "AsyncClient",
+        partial(AsyncClient, transport=MockTransport(mock)),
+    )
+    panel = create_app(tmp_path / "worker.json", "http://api:8000")
+    async with AsyncClient(
+        transport=ASGITransport(panel), base_url="http://localhost"
+    ) as client:
+        active = await client.get("/catalog")
+        assert '<a href="/catalog" aria-current="page">Активные</a>' in active.text
+        assert '<a href="/catalog?status=sold">Проданные</a>' in active.text
+        assert "Куртка" not in active.text
+
+        page = await client.get("/catalog", params={"status": "sold", "offset": 12})
+        assert page.status_code == 200
+        assert 'href="/catalog?status=sold" aria-current="page"' in page.text
+        assert 'class="card-chip card-sold">Продано</span>' in page.text
+        assert "Куртка &lt;модель&gt;" in page.text
+        assert 'class="card-price">2.990₽' in page.text
+        assert f'src="{photo}"' in page.text
+        assert "img-src 'self'" in page.headers["Content-Security-Policy"]
+        assert "Акция" not in page.text and "private_" not in page.text
+        assert 'href="/catalog?status=sold&amp;offset=0"' in page.text
+        assert 'href="/catalog?status=sold&amp;offset=24"' in page.text
+        assert (await client.get("/catalog?status=invalid")).status_code == 422
+
+    assert requests == [
+        httpx.URL("http://api:8000/api/v1/preview?limit=12&offset=0"),
+        httpx.URL(f"http://api:8000{SOLD_PREVIEW_ROUTE}?limit=12&offset=12"),
+    ]
 
 
 @pytest.mark.asyncio
