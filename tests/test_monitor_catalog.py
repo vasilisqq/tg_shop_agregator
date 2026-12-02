@@ -150,9 +150,13 @@ async def test_main_and_catalog_show_brand_category_and_only_one_cover_per_lot(
         )
         assert '<a href="/catalog">Карточки</a>' in main.text
         assert 'class="card-price">2.990₽' in main.text
-        assert "Марка &lt;ателье&gt;" in main.text and "Куртки" in main.text
+        assert '<span class="card-brand">Марка &lt;ателье&gt;</span></a>' in main.text
+        assert main.text.count('<span class="card-sizes card-meta">') == 1
+        assert (
+            '>Куртки</a></h3><span class="card-sizes card-meta">M · L</span></div>'
+            in main.text
+        )
         assert main.text.count('<p class="card-chips">') == 1
-        assert '<p class="card-chips"><span class="card-chip">M</span>' in main.text
         assert '<span class="card-chip card-sale">Акция -10%</span>' in main.text
         assert f'src="{_TEST_PHOTOS}/cover.jpg"' in main.text
         assert "back.jpg" not in main.text and "Фото:" not in main.text
@@ -195,7 +199,9 @@ async def test_main_and_catalog_show_brand_category_and_only_one_cover_per_lot(
         (None, False, "Объявление"),
     ],
 )
-def test_category_keeps_its_style_with_or_without_brand(brand, has_category, title):
+def test_gallery_moves_brand_to_cover_without_changing_detail_heading(
+    brand, has_category, title
+):
     category = {"id": 17, "name": "Тип <одежды>", "parent_id": None}
     card = PreviewCard.from_product(
         _lot(
@@ -213,6 +219,23 @@ def test_category_keeps_its_style_with_or_without_brand(brand, has_category, tit
         PreviewDetail(card=card, can_contact=False, can_open_source=False)
     )
 
+    if card.brand:
+        assert f'<span class="card-brand">{title}</span></a>' in gallery
+    else:
+        assert '<span class="card-brand">' not in gallery
+    category_label = "Тип &lt;одежды&gt;" if has_category else None
+    gallery_label = category_label or (None if card.brand else "Объявление")
+    if gallery_label:
+        assert (
+            f'<div class="card-meta-row"><h3><a class="card-heading card-meta" '
+            f'href="/catalog/{card.id}">{gallery_label}</a></h3></div>' in gallery
+        )
+    else:
+        assert '<div class="card-meta-row">' not in gallery
+    assert '<span class="lot-title">' not in gallery
+    assert '<span class="card-sizes card-meta">' not in gallery
+    assert '<p class="card-price">2.990₽</p></div></article>' in gallery
+
     heading = (
         '<span class="card-meta lot-label">Тип &lt;одежды&gt;</span>'
         if has_category
@@ -220,10 +243,21 @@ def test_category_keeps_its_style_with_or_without_brand(brand, has_category, tit
     )
     if title:
         heading += f'<span class="lot-title">{title}</span>'
-    assert f'<a class="card-heading" href="/catalog/{card.id}">{heading}</a>' in gallery
-    assert '</h3><p class="card-price">2.990₽</p></div></article>' in gallery
     assert f"<h1>{heading}</h1>" in detail
     assert "private_" not in gallery + detail
+
+
+def test_gallery_shows_sizes_even_without_a_saved_category():
+    card = PreviewCard.from_product(
+        _lot(category=None, size=["M", "L <46>"], sales=[], photos=[])
+    )
+    gallery, _ = monitor_catalog.render_gallery(
+        PreviewPage(items=[card], has_more=False), configured=True
+    )
+    assert (
+        '<div class="card-meta-row"><span class="card-sizes card-meta">'
+        'M · L &lt;46&gt;</span></div><p class="card-price">' in gallery
+    )
 
 
 @pytest.mark.asyncio
@@ -263,7 +297,11 @@ async def test_sold_tab_shows_marked_cards_and_preserves_status_in_pagination(
         assert page.status_code == 200
         assert 'href="/catalog?status=sold" aria-current="page"' in page.text
         assert 'class="card-chip card-sold">Продано</span>' in page.text
-        assert "Марка &lt;ателье&gt;" in page.text and "Куртки" in page.text
+        assert '<span class="card-brand">Марка &lt;ателье&gt;</span></a>' in page.text
+        assert (
+            '>Куртки</a></h3><span class="card-sizes card-meta">M · L</span>'
+            in page.text
+        )
         assert 'class="card-price">2.990₽' in page.text
         assert f'src="{photo}?size=preview"' in page.text
         assert "img-src 'self'" in page.headers["Content-Security-Policy"]

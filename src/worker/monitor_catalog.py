@@ -53,24 +53,36 @@ CARD_STYLES = """
     --card-muted: light-dark(#505d71, #acbbcf);
     --action-primary: #1d54c5;
   }
-  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr)); gap: 1rem; align-items: start; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr)); gap: 1rem; }
   .card, .lot-info { border: 1px solid var(--card-border); border-radius: 1rem; background: var(--card-surface); min-width: 0; }
-  .card { overflow: hidden; }
+  .card { display: flex; flex-direction: column; overflow: hidden; }
   .card-cover, .detail-cover {
     display: grid; place-items: center; position: relative; background: var(--card-image);
     color: var(--card-muted); text-decoration: none; text-align: center;
   }
-  .card-cover { aspect-ratio: 4 / 5; }
+  .card-cover { aspect-ratio: 4 / 5; flex: none; }
   .card-cover img, .detail-cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
   .card-cover:focus-visible { outline-offset: -4px; }
-  .card-body { display: grid; gap: .35rem; padding: 1rem; overflow-wrap: anywhere; }
-  .card-body h3, .card-body p { margin: 0; }
-  .card-heading {
-    display: grid; gap: .2rem;
-    color: inherit; text-decoration: none; text-underline-offset: .2em;
+  .card-brand {
+    position: absolute; inset-inline-start: .5rem; inset-block-end: .5rem; z-index: 1;
+    box-sizing: border-box; max-inline-size: calc(100% - 1rem);
+    padding: .25rem .55rem; border-radius: .55rem; color: #fff; background: #101622e6;
+    font-size: .8125rem; font-weight: 700; line-height: 1.25; text-align: start;
   }
-  .card-heading .lot-title { text-decoration: underline; }
-  .card-heading:is(:hover, :focus-visible) .lot-label { text-decoration: underline; }
+  .card-body {
+    display: grid; grid-template-columns: minmax(0, 1fr); align-content: center;
+    flex: 1; gap: .35rem; padding: 1rem; overflow-wrap: anywhere;
+  }
+  .card-body h3, .card-body p { margin: 0; }
+  .card-meta-row { display: flex; align-items: baseline; gap: .5rem; }
+  .card-meta-row h3 { min-inline-size: 0; flex: 1; }
+  .card-brand, .card-heading, .card-sizes { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .card-heading {
+    display: block; font-weight: 400; line-height: 1.4; text-decoration: none; text-underline-offset: .2em;
+  }
+  .card-heading:is(:hover, :focus-visible) { text-decoration: underline; }
+  .card-sizes { margin-inline-start: auto; min-inline-size: 0; max-inline-size: 50%; line-height: 1.4; font-weight: 600; text-align: end; }
+  .card-sizes:only-child { max-inline-size: 100%; }
   .card-meta { font-size: .875rem; color: var(--card-muted); }
   .lot-label { display: block; font-weight: 400; line-height: 1.4; }
   .lot-title { display: block; }
@@ -409,6 +421,23 @@ def render_channels(channels: PreviewChannels | None, *, configured: bool) -> st
     return heading + f'<ul class="channel-list">{"".join(rows)}</ul>'
 
 
+def _card_metadata(card: PreviewCard, href: str) -> str:
+    category = card.category or (None if card.brand else "Объявление")
+    heading = (
+        f'<h3><a class="card-heading card-meta" href="{href}">{escape(category)}</a></h3>'
+        if category
+        else ""
+    )
+    sizes = (
+        f'<span class="card-sizes card-meta">{escape(" · ".join(card.size))}</span>'
+        if card.size
+        else ""
+    )
+    return (
+        f'<div class="card-meta-row">{heading}{sizes}</div>' if heading or sizes else ""
+    )
+
+
 def _card(
     card: PreviewCard,
     origins: set[str],
@@ -427,13 +456,16 @@ def _card(
         if photos
         else '<span class="card-meta">Нет фото</span>'
     )
-    sizes, sales = _size_chips(card), _sale_chips(card)
-    chips = f'<p class="card-chips">{sizes}{sales}</p>' if sizes or sales else ""
+    brand = (
+        f'<span class="card-brand">{escape(card.brand)}</span>' if card.brand else ""
+    )
+    sales = _sale_chips(card)
+    sale_badges = f'<p class="card-chips">{sales}</p>' if sales else ""
     return (
         f'<article class="card"><a class="card-cover" href="{href}" '
-        f'aria-label="Открыть карточку: {_title(card)}">{cover}</a>'
-        f'<div class="card-body"><h3><a class="card-heading" href="{href}">{_lot_heading(card)}</a></h3>'
-        f"{_badge(card)}{_price(card)}{chips}</div></article>"
+        f'aria-label="Открыть карточку: {_title(card)}">{cover}{brand}</a>'
+        f'<div class="card-body">{_card_metadata(card, href)}'
+        f"{_badge(card)}{_price(card)}{sale_badges}</div></article>"
     )
 
 
