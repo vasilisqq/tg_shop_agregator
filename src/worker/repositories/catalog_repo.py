@@ -39,6 +39,7 @@ from worker.schemas.catalog import (
     CatalogPriceEvent,
     CatalogSale,
     Currency,
+    PreviewChannel,
     PreviewStatus,
     Product,
     ProductPage,
@@ -112,18 +113,36 @@ def _sold_lot() -> ColumnElement[bool]:
 
 
 class CatalogRepository:
-    def __init__(self, db: AsyncSession, channel_ids: Collection[int], photo_base: str):
+    def __init__(
+        self,
+        db: AsyncSession,
+        channel_ids: Collection[int],
+        photo_base: str,
+        *,
+        panel: bool = False,
+    ):
         self.db = db
         self.channel_ids = tuple(channel_ids)
         self.photo_base = photo_base.rstrip("/")
+        self._panel = panel
 
-    def _visible_channel(self):
+    def _visible_channel(self, *, include_joined: bool = False) -> ColumnElement[bool]:
+        active = Channel.is_active.is_(True)
+        if self._panel:
+            return active if include_joined else and_(active, Channel.live_enabled)
         # Joining or syncing a channel is not consent to publish its catalog.
-        return and_(
-            Channel.id.in_(self.channel_ids),
-            Channel.is_active,
-            Channel.live_enabled,
+        return and_(active, Channel.live_enabled, Channel.id.in_(self.channel_ids))
+
+    async def list_preview_channels(self) -> list[PreviewChannel]:
+        rows = await self.db.execute(
+            select(Channel.id, Channel.title, Channel.username, Channel.live_enabled)
+            .where(self._visible_channel(include_joined=True))
+            .order_by(func.lower(Channel.title), Channel.id)
         )
+        return [
+            PreviewChannel(id=id_, title=title, username=username, live_enabled=live)
+            for id_, title, username, live in rows
+        ]
 
     def _visible(self, status: PreviewStatus | None = "active"):
         if status is None:
@@ -190,8 +209,11 @@ class CatalogRepository:
         *,
         private_photos: bool = False,
         status: PreviewStatus = "active",
+        channel_id: int | None = None,
     ) -> ProductPage:
         statement, price = self._product_query(status)
+        if channel_id is not None:
+            statement = statement.where(Channel.id == channel_id)
         for term in (query.q or "").split():
             statement = statement.where(
                 or_(

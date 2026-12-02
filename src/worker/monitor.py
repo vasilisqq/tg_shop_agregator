@@ -24,11 +24,13 @@ from worker.monitor_catalog import (
     DEFAULT_CATALOG_ORIGIN,
     PHOTO_SCRIPT,
     local_catalog_origin,
+    read_catalog_channels,
     read_catalog_detail,
     read_catalog_photo,
     read_catalog_preview,
     read_catalog_telegram,
     render_card_detail,
+    render_channels,
     render_gallery,
 )
 from worker.monitoring import (
@@ -46,6 +48,7 @@ from worker.schemas.catalog import (
     PREVIEW_LIMIT,
     PREVIEW_PHOTO_ROUTE,
     PreviewAction,
+    PreviewChannelId,
     PreviewPhotoSize,
     PreviewStatus,
 )
@@ -367,7 +370,7 @@ def _page(
   td {{ font-family: ui-monospace, monospace; }}
 {CARD_STYLES}
 </style></head><body><main>
-<nav aria-label="Панель воркера"><a href="/">Мониторинг</a><a href="/catalog">Карточки</a><a href="/usage">Расходы и лимиты</a></nav>
+<nav aria-label="Панель воркера"><a href="/">Мониторинг</a><a href="/channels">Каналы</a><a href="/catalog">Карточки</a><a href="/usage">Расходы и лимиты</a></nav>
 {content}</main>{script}</body></html>""",
         headers=headers,
         status_code=status_code,
@@ -432,14 +435,18 @@ def create_app(
     async def dashboard_catalog(
         offset: Annotated[int, Query(ge=0, le=10_000)] = 0,
         status: PreviewStatus = "active",
+        channel_id: PreviewChannelId | None = None,
     ) -> HTMLResponse:
-        cards = await read_catalog_preview(origin, PREVIEW_LIMIT, offset, status=status)
+        cards = await read_catalog_preview(
+            origin, PREVIEW_LIMIT, offset, status=status, channel_id=channel_id
+        )
         gallery, image_origins = render_gallery(
             cards,
             configured=origin is not None,
             full=True,
             offset=offset,
             status=status,
+            channel_id=channel_id,
         )
         return _page(
             "Карточки",
@@ -448,12 +455,23 @@ def create_app(
             image_origins=image_origins,
         )
 
+    @app.get("/channels", response_class=HTMLResponse)
+    async def dashboard_channels() -> HTMLResponse:
+        channels = await read_catalog_channels(origin)
+        return _page(
+            "Каналы",
+            render_channels(channels, configured=origin is not None),
+            refresh=False,
+        )
+
     @app.get("/usage", response_class=HTMLResponse)
     def dashboard_usage() -> HTMLResponse:
         return _page("Расходы и лимиты", _usage_content(read_snapshot(path), time()))
 
     @app.get(CARD_DETAIL_ROUTE, response_class=HTMLResponse)
-    async def dashboard_card(post_id: UUID) -> HTMLResponse:
+    async def dashboard_card(
+        post_id: UUID, channel_id: PreviewChannelId | None = None
+    ) -> HTMLResponse:
         detail, status = await read_catalog_detail(origin, post_id)
         if detail is None:
             notice = (
@@ -467,7 +485,7 @@ def create_app(
                 refresh=False,
                 status_code=status,
             )
-        content, image_origins = render_card_detail(detail)
+        content, image_origins = render_card_detail(detail, channel_id=channel_id)
         return _page(
             "Карточка товара", content, refresh=False, image_origins=image_origins
         )

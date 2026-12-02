@@ -3,22 +3,24 @@
 from asyncio import timeout
 from contextlib import asynccontextmanager
 from html import escape
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from uuid import UUID
 
 from httpx import AsyncClient, HTTPError
 
 from worker.catalog_telegram import valid_telegram_redirect
 from worker.schemas.catalog import (
+    ACTIVE_PREVIEW_ROUTE,
     JPEG_START,
     PREVIEW_ACTION_ROUTE,
+    PREVIEW_CHANNELS_ROUTE,
     PREVIEW_DETAIL_ROUTE,
     PREVIEW_LIMIT,
     PREVIEW_PHOTO_MAX_BYTES,
-    PREVIEW_ROUTE,
     SOLD_PREVIEW_ROUTE,
     PreviewAction,
     PreviewCard,
+    PreviewChannels,
     PreviewDetail,
     PreviewPage,
     PreviewPhotoSize,
@@ -41,6 +43,9 @@ CARD_STYLES = """
   .gallery-tabs { margin-block: .65rem 1rem; }
   .gallery-tabs [aria-current="page"] { font-weight: 700; }
   .gallery-note { opacity: .8; }
+  .channel-list { display: grid; gap: .75rem; list-style: none; margin: 1rem 0; padding: 0; }
+  .channel-row { border: 1px solid #7c879a66; border-radius: .75rem; padding: .85rem 1rem; overflow-wrap: anywhere; }
+  .channel-row small { display: block; margin-top: .35rem; opacity: .8; }
   .cards, .lot-detail {
     --card-surface: light-dark(#fff, #202630);
     --card-border: light-dark(#dce2ed, #404b5b);
@@ -214,12 +219,20 @@ async def _read_catalog_body(
 
 
 async def read_catalog_preview(
-    origin: str | None, limit: int, offset: int, *, status: PreviewStatus = "active"
+    origin: str | None,
+    limit: int,
+    offset: int,
+    *,
+    status: PreviewStatus = "active",
+    channel_id: int | None = None,
 ) -> PreviewPage | None:
+    params: dict[str, int | str] = {"limit": limit, "offset": offset}
+    if channel_id is not None:
+        params["channel_id"] = channel_id
     _, body = await _read_catalog_body(
         origin,
-        SOLD_PREVIEW_ROUTE if status == "sold" else PREVIEW_ROUTE,
-        params={"limit": limit, "offset": offset},
+        SOLD_PREVIEW_ROUTE if status == "sold" else ACTIVE_PREVIEW_ROUTE,
+        params=params,
         media_type="application/json",
         max_bytes=_MAX_RESPONSE_BYTES,
         seconds=2,
@@ -233,6 +246,22 @@ async def read_catalog_preview(
     if len(page.items) > limit or any(item.status != status for item in page.items):
         return None
     return page
+
+
+async def read_catalog_channels(origin: str | None) -> PreviewChannels | None:
+    _, body = await _read_catalog_body(
+        origin,
+        PREVIEW_CHANNELS_ROUTE,
+        media_type="application/json",
+        max_bytes=_MAX_RESPONSE_BYTES,
+        seconds=2,
+    )
+    if body is None:
+        return None
+    try:
+        return PreviewChannels.model_validate_json(body)
+    except ValueError:
+        return None
 
 
 async def read_catalog_detail(
@@ -320,9 +349,62 @@ def _photos(card: PreviewCard) -> list[tuple[str, str]]:
     ]
 
 
-def _card(card: PreviewCard, origins: set[str], *, primary: bool) -> str:
+def _catalog_href(
+    status: PreviewStatus = "active",
+    channel_id: int | None = None,
+    *,
+    offset: int | None = None,
+) -> str:
+    params: dict[str, int | str] = {}
+    if status == "sold":
+        params["status"] = status
+    if channel_id is not None:
+        params["channel_id"] = channel_id
+    if offset is not None:
+        params["offset"] = offset
+    return f"/catalog?{escape(urlencode(params))}" if params else "/catalog"
+
+
+def render_channels(channels: PreviewChannels | None, *, configured: bool) -> str:
+    heading = "<h1>Каналы</h1>"
+    if not configured:
+        return heading + "<p>Источник списка каналов не настроен.</p>"
+    if channels is None:
+        return (
+            heading + "<p>Не удалось загрузить каналы. Попробуй обновить страницу.</p>"
+        )
+    if not channels.items:
+        return (
+            heading
+            + "<p>Пока нет подключённых каналов. Добавь канал через <code>/join</code> в боте.</p>"
+        )
+    rows = []
+    for channel in channels.items:
+        link = _catalog_href(channel_id=channel.id)
+        name = escape(channel.title.strip() or str(channel.id))
+        username = channel.username.removeprefix("@")
+        identity = (
+            f"@{escape(username)} · {channel.id}" if username else str(channel.id)
+        )
+        state = "Отслеживается" if channel.live_enabled else "Ожидает /sync"
+        rows.append(
+            f'<li class="channel-row"><a href="{link}">{name}</a>'
+            f"<small>{identity} · {state}</small></li>"
+        )
+    return heading + f'<ul class="channel-list">{"".join(rows)}</ul>'
+
+
+def _card(
+    card: PreviewCard,
+    origins: set[str],
+    *,
+    primary: bool,
+    channel_id: int | None,
+) -> str:
     photos = _photos(card)
     href = CARD_DETAIL_ROUTE.format(post_id=card.id)
+    if channel_id is not None:
+        href += f"?channel_id={channel_id}"
     title = _title(card)
     if photos:
         origins.add(photos[0][1])
@@ -395,11 +477,13 @@ def _detail_gallery(photos: list[tuple[str, str]]) -> str:
     )
 
 
-def render_card_detail(detail: PreviewDetail) -> tuple[str, set[str]]:
+def render_card_detail(
+    detail: PreviewDetail, *, channel_id: int | None = None
+) -> tuple[str, set[str]]:
     card = detail.card
     photos = _photos(card)
     title = _title(card)
-    back = "/catalog?status=sold" if card.status == "sold" else "/catalog"
+    back = _catalog_href(card.status, channel_id)
     sizes = _size_chips(card)
     sales = _sale_chips(card)
     specs = []
@@ -443,6 +527,7 @@ def render_gallery(
     full: bool = False,
     offset: int = 0,
     status: PreviewStatus = "active",
+    channel_id: int | None = None,
 ) -> tuple[str, set[str]]:
     origins: set[str] = set()
     sold = status == "sold"
@@ -453,11 +538,19 @@ def render_gallery(
     )
     if full:
         current = ' aria-current="page"'
+        active_link = _catalog_href(channel_id=channel_id)
+        sold_link = _catalog_href("sold", channel_id)
+        scope = (
+            '<p class="gallery-note">Выбран один канал. '
+            f'<a href="{_catalog_href(status)}">Карточки всех каналов</a></p>'
+            if channel_id is not None
+            else ""
+        )
         heading = (
             '<h2 id="cards-title">Каталог</h2>'
             '<nav class="gallery-tabs" aria-label="Статус карточек">'
-            f'<a href="/catalog"{current if not sold else ""}>Активные</a>'
-            f'<a href="/catalog?status=sold"{current if sold else ""}>Проданные</a></nav>'
+            f'<a href="{active_link}"{current if not sold else ""}>Активные</a>'
+            f'<a href="{sold_link}"{current if sold else ""}>Проданные</a></nav>{scope}'
         )
 
     if not configured:
@@ -470,11 +563,11 @@ def render_gallery(
         elif sold:
             note = "Нет сохранённых проданных карточек."
         else:
-            note = "Нет доступных карточек. Проверь список каналов в CATALOG_CHANNEL_IDS и активность карточек."
+            note = "Нет доступных карточек."
         content = f'<p class="gallery-note">{note}</p>'
     else:
         rows = "".join(
-            _card(item, origins, primary=index == 0)
+            _card(item, origins, primary=index == 0, channel_id=channel_id)
             for index, item in enumerate(page.items)
         )
         label = "Только доступные в каталоге карточки; исходные сообщения и контакты скрыты."
@@ -487,13 +580,14 @@ def render_gallery(
         content = f'<p class="gallery-note">{label}</p><div class="cards">{rows}</div>'
 
     links = []
-    page_url = "/catalog?" + ("status=sold&amp;" if sold else "") + "offset="
     if full and offset:
-        links.append(
-            f'<a href="{page_url}{max(0, offset - PREVIEW_LIMIT)}">← Назад</a>'
+        prev_url = _catalog_href(
+            status, channel_id, offset=max(0, offset - PREVIEW_LIMIT)
         )
+        links.append(f'<a href="{prev_url}">← Назад</a>')
     if full and page is not None and page.has_more and offset + PREVIEW_LIMIT <= 10_000:
-        links.append(f'<a href="{page_url}{offset + PREVIEW_LIMIT}">Дальше →</a>')
+        next_url = _catalog_href(status, channel_id, offset=offset + PREVIEW_LIMIT)
+        links.append(f'<a href="{next_url}">Дальше →</a>')
     pagination = (
         f'<nav class="gallery-pages" aria-label="Страницы каталога">{"".join(links)}</nav>'
         if links

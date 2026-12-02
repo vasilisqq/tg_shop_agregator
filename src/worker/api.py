@@ -25,7 +25,9 @@ from worker.observability import (
 from worker.preview_storage import read_preview_photo
 from worker.repositories.catalog_repo import CatalogRepository
 from worker.schemas.catalog import (
+    ACTIVE_PREVIEW_ROUTE,
     PREVIEW_ACTION_ROUTE,
+    PREVIEW_CHANNELS_ROUTE,
     PREVIEW_DETAIL_ROUTE,
     PREVIEW_LIMIT,
     PREVIEW_PHOTO_ROUTE,
@@ -34,9 +36,12 @@ from worker.schemas.catalog import (
     CatalogCategory,
     PreviewAction,
     PreviewCard,
+    PreviewChannelId,
+    PreviewChannels,
     PreviewDetail,
     PreviewPage,
     PreviewPhotoSize,
+    PreviewStatus,
     Product,
     ProductPage,
     ProductQuery,
@@ -145,7 +150,7 @@ app.add_middleware(CatalogRequestLog)
 
 
 @asynccontextmanager
-async def _catalog_snapshot() -> AsyncIterator[CatalogRepository]:
+async def _catalog_snapshot(*, panel: bool = False) -> AsyncIterator[CatalogRepository]:
     from worker.db import AsyncSessionLocal
 
     settings = catalog_settings()
@@ -158,11 +163,11 @@ async def _catalog_snapshot() -> AsyncIterator[CatalogRepository]:
         log.debug(
             "catalog.snapshot",
             outcome="opened",
-            allowed_channels=len(settings.CATALOG_CHANNEL_IDS),
+            allowed_channels=None if panel else len(settings.CATALOG_CHANNEL_IDS),
             elapsed_ms=elapsed_ms(started),
         )
         yield CatalogRepository(
-            db, settings.CATALOG_CHANNEL_IDS, settings.S3_PUBLIC_BASE_URL
+            db, settings.CATALOG_CHANNEL_IDS, settings.S3_PUBLIC_BASE_URL, panel=panel
         )
 
 
@@ -246,7 +251,7 @@ async def preview_products(
     limit: Annotated[int, Query(ge=1, le=PREVIEW_LIMIT)] = PREVIEW_LIMIT,
     offset: Annotated[int, Query(ge=0, le=10_000)] = 0,
 ) -> PreviewPage:
-    # Apply the same read-only snapshot, channel allowlist, pricing and photo ownership.
+    # Keep this existing endpoint on the buyer-facing allowlist.
     response.headers["Cache-Control"] = "no-store"
     query = ProductQuery.model_validate({"limit": limit, "offset": offset})
     page = await catalog.list_products(
@@ -255,39 +260,73 @@ async def preview_products(
     return PreviewPage.from_products(page)
 
 
+def _preview_not_found() -> HTTPException:
+    return HTTPException(status_code=404, detail="Not found", headers=_PREVIEW_HEADERS)
+
+
+@asynccontextmanager
+async def _panel_snapshot(request: Request) -> AsyncIterator[CatalogRepository]:
+    if not _private_panel_access(request):
+        raise _preview_not_found()
+    async with _catalog_snapshot(panel=True) as catalog:
+        yield catalog
+
+
+async def _panel_products(
+    request: Request,
+    response: Response,
+    status: PreviewStatus,
+    limit: int,
+    offset: int,
+    channel_id: int | None,
+) -> PreviewPage:
+    query = ProductQuery.model_validate({"limit": limit, "offset": offset})
+    async with _panel_snapshot(request) as catalog:
+        page = await catalog.list_products(
+            query,
+            private_photos=_private_preview_enabled(request),
+            status=status,
+            channel_id=channel_id,
+        )
+    response.headers.update(_PREVIEW_HEADERS)
+    return PreviewPage.from_products(page, status=status)
+
+
+@app.get(ACTIVE_PREVIEW_ROUTE, include_in_schema=False)
+async def active_preview_products(
+    request: Request,
+    response: Response,
+    limit: Annotated[int, Query(ge=1, le=PREVIEW_LIMIT)] = PREVIEW_LIMIT,
+    offset: Annotated[int, Query(ge=0, le=10_000)] = 0,
+    channel_id: PreviewChannelId | None = None,
+) -> PreviewPage:
+    return await _panel_products(request, response, "active", limit, offset, channel_id)
+
+
 @app.get(SOLD_PREVIEW_ROUTE, include_in_schema=False)
 async def sold_preview_products(
     request: Request,
     response: Response,
     limit: Annotated[int, Query(ge=1, le=PREVIEW_LIMIT)] = PREVIEW_LIMIT,
     offset: Annotated[int, Query(ge=0, le=10_000)] = 0,
+    channel_id: PreviewChannelId | None = None,
 ) -> PreviewPage:
-    if not _private_panel_access(request):
-        raise HTTPException(
-            status_code=404, detail="Not found", headers={"Cache-Control": "no-store"}
-        )
-    response.headers["Cache-Control"] = "no-store"
-    query = ProductQuery.model_validate({"limit": limit, "offset": offset})
-    async with _catalog_snapshot() as catalog:
-        page = await catalog.list_products(
-            query,
-            private_photos=_private_preview_enabled(request),
-            status="sold",
-        )
-    return PreviewPage.from_products(page, status="sold")
+    return await _panel_products(request, response, "sold", limit, offset, channel_id)
 
 
-def _preview_not_found() -> HTTPException:
-    return HTTPException(status_code=404, detail="Not found", headers=_PREVIEW_HEADERS)
+@app.get(PREVIEW_CHANNELS_ROUTE, include_in_schema=False)
+async def preview_channels(request: Request, response: Response) -> PreviewChannels:
+    async with _panel_snapshot(request) as catalog:
+        items = await catalog.list_preview_channels()
+    response.headers.update(_PREVIEW_HEADERS)
+    return PreviewChannels(items=items)
 
 
 @app.get(PREVIEW_DETAIL_ROUTE, include_in_schema=False)
 async def preview_product(
     post_id: UUID, request: Request, response: Response
 ) -> PreviewDetail:
-    if not _private_panel_access(request):
-        raise _preview_not_found()
-    async with _catalog_snapshot() as catalog:
+    async with _panel_snapshot(request) as catalog:
         found = await catalog.get_preview_product(
             post_id, private_photos=_private_preview_enabled(request)
         )
@@ -307,9 +346,7 @@ async def preview_product(
 async def preview_telegram(
     post_id: UUID, action: PreviewAction, request: Request
 ) -> Response:
-    if not _private_panel_access(request):
-        raise _preview_not_found()
-    async with _catalog_snapshot() as catalog:
+    async with _panel_snapshot(request) as catalog:
         actions = await catalog.get_preview_actions(post_id)
     target = actions.seller if action == "seller" else actions.channel
     if target is None:
@@ -325,7 +362,7 @@ async def preview_photo(
     ref = parse_preview_photo_path(request.url.path)
     if ref is None or not _private_preview_enabled(request):
         return Response(status_code=404, headers=headers)
-    async with _catalog_snapshot() as catalog:
+    async with _catalog_snapshot(panel=True) as catalog:
         key = await catalog.get_preview_photo_key(*ref)
     if key is None:
         return Response(status_code=404, headers=headers)

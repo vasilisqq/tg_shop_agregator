@@ -32,6 +32,7 @@ from worker.database.models import (
     PriceEvent,
     Publication,
 )
+from worker.repositories.channel_repo import ChannelRepository
 from worker.repositories.publication_repo import PublicationRepository
 from worker.schemas.analysis import (
     ClothDescription,
@@ -40,8 +41,11 @@ from worker.schemas.analysis import (
     TextTypeClassification,
 )
 from worker.schemas.catalog import (
+    ACTIVE_PREVIEW_ROUTE,
     JPEG_START,
+    PREVIEW_CHANNELS_ROUTE,
     PREVIEW_DETAIL_ROUTE,
+    PREVIEW_ROUTE,
     SOLD_PREVIEW_ROUTE,
     preview_photo_path,
 )
@@ -315,6 +319,126 @@ def snap(channel, id_, text, *, date=FIRST, reply=None):
     )
 
 
+async def test_private_panel_shows_registered_channels_and_cards_without_allowlist(
+    db, http, monkeypatch
+):
+    api, settings = http
+    assert settings.CATALOG_CHANNEL_IDS == []
+    monitored = Channel(
+        id=-1000000000044, username="private_shop", title="Private Shop"
+    )
+    joined = Channel(id=-1000000000045, username="join_only", title="Join Only")
+    async with db() as session:
+        channels = ChannelRepository(session)
+        for channel in (monitored, joined):
+            await channels.upsert(channel.id, channel.title, channel.username)
+        assert await channels.enable_live(monitored.id, 1)
+        service = PublicationService(session)
+        for message_id, name in ((1, "Active lot"), (2, "Sold lot")):
+            await service.save(
+                [snap(monitored, message_id, "private_source_text")],
+                "cloth_description",
+                cards=[card(name, "2 000 ₽", brand="Sample")],
+                clothes_type=None,
+                photos=[
+                    StoredPhoto(
+                        message_id, 100 + message_id, f"fake/panel-{message_id}.jpg"
+                    )
+                ],
+            )
+        await service.save(
+            [snap(monitored, 3, "Продано", reply=2)],
+            "sold",
+            cards=[],
+            clothes_type=None,
+            photos=[],
+        )
+        ids = dict(
+            (
+                await session.execute(
+                    select(Post.name, Post.id)
+                    .join(Publication, Post.publication_id == Publication.id)
+                    .where(Publication.channel_id == monitored.id)
+                )
+            ).all()
+        )
+
+    monkeypatch.setenv("CATALOG_LOOPBACK_ONLY", "1")
+    monkeypatch.setenv("CATALOG_PRIVATE_PREVIEW_PHOTOS", "1")
+    jpeg = JPEG_START + b"private photo fixture"
+    reader = Mock(return_value=jpeg)
+    monkeypatch.setattr("worker.api.read_preview_photo", reader)
+    asset = preview_photo_path(ids["Active lot"], 1)
+    detail = PREVIEW_DETAIL_ROUTE.format(post_id=ids["Active lot"])
+    selected = {"channel_id": monitored.id}
+
+    async def channel_rows():
+        response = await api.get(PREVIEW_CHANNELS_ROUTE)
+        assert (
+            response.status_code == 200
+            and response.headers["Cache-Control"] == "no-store"
+        )
+        return {row["id"]: row for row in response.json()["items"]}
+
+    async def item_ids(route, params=None):
+        response = await api.get(route, params=params)
+        assert response.status_code == 200
+        assert (
+            "private_source_text" not in response.text
+            and "demo_contact" not in response.text
+        )
+        return [UUID(item["id"]) for item in response.json()["items"]]
+
+    registered = await channel_rows()
+    assert registered[monitored.id] == {
+        "id": monitored.id,
+        "title": monitored.title,
+        "username": monitored.username,
+        "live_enabled": True,
+    }
+    assert registered[joined.id]["live_enabled"] is False
+    assert await item_ids(ACTIVE_PREVIEW_ROUTE, selected) == [ids["Active lot"]]
+    assert ids["Active lot"] in await item_ids(ACTIVE_PREVIEW_ROUTE)
+    assert await item_ids(SOLD_PREVIEW_ROUTE, selected) == [ids["Sold lot"]]
+    assert await item_ids(ACTIVE_PREVIEW_ROUTE, {"channel_id": joined.id}) == []
+    assert await item_ids(PREVIEW_ROUTE) == []
+    assert await item_ids("/api/v1/products") == []
+    assert (await api.get(f"/api/v1/products/{ids['Active lot']}")).status_code == 404
+    assert (await api.get("/api/v1/categories")).json() == []
+    for invalid_id in (0, -(2**63) - 1):
+        assert (
+            await api.get(ACTIVE_PREVIEW_ROUTE, params={"channel_id": invalid_id})
+        ).status_code == 422
+
+    card_response = await api.get(detail)
+    assert card_response.status_code == 200 and card_response.json()["can_contact"]
+    assert card_response.json()["card"]["photos"] == [{"position": 1, "url": asset}]
+    seller = await api.get(f"{detail}/telegram/seller")
+    assert (
+        seller.status_code == 303
+        and urlsplit(seller.headers["Location"]).path == "/demo_contact"
+    )
+    assert (await api.get(f"{detail}/telegram/channel")).headers[
+        "Location"
+    ] == "https://t.me/private_shop/1"
+    assert (await api.get(asset)).content == jpeg
+
+    async with db() as session:
+        await ChannelRepository(session).disactivate_channel(monitored.id)
+
+    assert monitored.id not in await channel_rows()
+    assert await item_ids(ACTIVE_PREVIEW_ROUTE, selected) == []
+    assert await item_ids(SOLD_PREVIEW_ROUTE, selected) == []
+    for route in (
+        detail,
+        f"{detail}/telegram/seller",
+        f"{detail}/telegram/channel",
+        asset,
+    ):
+        assert (await api.get(route)).status_code == 404
+    reader.assert_called_once_with("fake/panel-1.jpg", preview=False)
+
+
 async def test_catalog_visibility_search_prices_sales_pagination_and_photos(db, http):
     api, settings = http
     shop = Channel(
@@ -512,8 +636,11 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
     }
     names = {row["id"]: name for name, row in before.items()}
 
-    async def previews():
-        response = await api.get("/api/v1/preview")
+    async def previews(*, panel=False):
+        response = await api.get(
+            ACTIVE_PREVIEW_ROUTE if panel else PREVIEW_ROUTE,
+            params={"channel_id": shop.id} if panel else None,
+        )
         assert response.status_code == 200
         return {names[row["id"]]: row for row in response.json()["items"]}
 
@@ -534,7 +661,7 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
     monkeypatch.setattr("worker.api.read_preview_photo", reader)
     public_base = settings.S3_PUBLIC_BASE_URL
     settings.S3_PUBLIC_BASE_URL = ""
-    private = await previews()
+    private = await previews(panel=True)
     assert private["Куртка"]["photos"] == [
         {"position": pos, "url": preview_photo_path(jacket, pos)} for pos in (1, 4)
     ]
@@ -556,14 +683,18 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
     assert (await api.get(original_cover, params={"size": "preview"})).content == jpeg
     assert (await api.get(preview_photo_path(jacket, 2))).status_code == 404
     assert (await api.get(preview_photo_path(jacket, 5))).status_code == 404
-    settings.CATALOG_CHANNEL_IDS = []
+    async with db() as session:
+        await session.execute(
+            update(Channel).where(Channel.id == shop.id).values(live_enabled=False)
+        )
     assert (await api.get(original_cover)).status_code == 404
     assert (
         await api.get(original_cover, params={"size": "preview"})
     ).status_code == 404
     assert (await api.get(detail)).status_code == 404
     assert (await api.get(f"{detail}/telegram/channel")).status_code == 404
-    settings.CATALOG_CHANNEL_IDS = [shop.id]
+    async with db() as session:
+        assert await ChannelRepository(session).enable_live(shop.id, 1)
     assert [call.kwargs for call in reader.call_args_list] == [
         {"preview": False},
         {"preview": True},
@@ -606,7 +737,9 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
     }
     assert (await api.get(original_cover)).status_code == 404
     remaining = preview_photo_path(jacket, 3)
-    assert (await previews())["Куртка"]["photos"] == [{"position": 3, "url": remaining}]
+    assert (await previews(panel=True))["Куртка"]["photos"] == [
+        {"position": 3, "url": remaining}
+    ]
     source = await api.get(f"{detail}/telegram/channel")
     assert (
         source.status_code == 303
@@ -746,7 +879,9 @@ async def test_sold_preview_is_private_preserves_lots_and_excludes_full_deletion
     monkeypatch.setenv("CATALOG_TRUST_PANEL_HOST", "1")
     monkeypatch.setenv("CATALOG_PRIVATE_PREVIEW_PHOTOS", "0")
     # The sold tab does not require S3 access or private-photo mode.
-    listing = await api.get(SOLD_PREVIEW_ROUTE, params={"limit": 1})
+    listing = await api.get(
+        SOLD_PREVIEW_ROUTE, params={"limit": 1, "channel_id": shop.id}
+    )
     assert listing.status_code == 200 and listing.headers["Cache-Control"] == "no-store"
     assert listing.json()["has_more"]
     assert [
@@ -766,7 +901,7 @@ async def test_sold_preview_is_private_preserves_lots_and_excludes_full_deletion
         transport=ASGITransport(app, client=("172.30.0.5", 12345)),
         base_url="http://api:8000",
     ) as panel:
-        listing = await panel.get(SOLD_PREVIEW_ROUTE)
+        listing = await panel.get(SOLD_PREVIEW_ROUTE, params={"channel_id": shop.id})
         assert listing.status_code == 200 and "demo_contact" not in listing.text
         sold = listing.json()["items"]
         assert [(UUID(item["id"]), item["status"]) for item in sold] == [

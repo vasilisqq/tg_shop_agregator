@@ -9,7 +9,12 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from worker.api import app, catalog_repository
-from worker.schemas.catalog import ProductPage
+from worker.schemas.catalog import (
+    ACTIVE_PREVIEW_ROUTE,
+    PREVIEW_CHANNELS_ROUTE,
+    SOLD_PREVIEW_ROUTE,
+    ProductPage,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -73,6 +78,37 @@ async def test_unknown_product_is_404_and_bad_id_is_422(repository):
         assert (await client.get("/api/v1/products/bad-id")).status_code == 422
         assert (await client.post("/api/v1/products")).status_code == 405
     repository.get_product.assert_awaited_once_with(product_id)
+
+
+@pytest.mark.parametrize(
+    ("mode", "host", "peer", "trust_panel_host"),
+    [
+        ("0", "127.0.0.1", "127.0.0.1", "1"),
+        ("1", "api", "8.8.8.8", "1"),
+        ("1", "127.0.0.1", "172.30.0.5", "1"),
+        ("1", "api", "172.30.0.5", "0"),
+    ],
+)
+async def test_panel_lists_require_private_access_before_snapshot(
+    monkeypatch, mode, host, peer, trust_panel_host
+):
+    monkeypatch.setenv("CATALOG_LOOPBACK_ONLY", mode)
+    monkeypatch.setenv("CATALOG_TRUST_PANEL_HOST", trust_panel_host)
+
+    def unexpected(**_):
+        raise AssertionError("Denied request must not open a DB snapshot")
+
+    monkeypatch.setattr("worker.api._catalog_snapshot", unexpected)
+    async with AsyncClient(
+        transport=ASGITransport(app, client=(peer, 12345)), base_url=f"http://{host}"
+    ) as client:
+        for route in (ACTIVE_PREVIEW_ROUTE, SOLD_PREVIEW_ROUTE, PREVIEW_CHANNELS_ROUTE):
+            reply = await client.get(route)
+            assert (
+                reply.status_code == 404
+                and reply.headers["Cache-Control"] == "no-store"
+            )
+            assert route not in app.openapi()["paths"]
 
 
 async def test_request_logs_only_templates_validated_metadata_and_server_id(

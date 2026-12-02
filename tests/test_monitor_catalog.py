@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -14,8 +15,10 @@ from worker.api import catalog_repository
 from worker.catalog_telegram import TelegramActions
 from worker.monitor import create_app
 from worker.schemas.catalog import (
+    ACTIVE_PREVIEW_ROUTE,
     JPEG_START,
     PREVIEW_ACTION_ROUTE,
+    PREVIEW_CHANNELS_ROUTE,
     PREVIEW_DETAIL_ROUTE,
     SOLD_PREVIEW_ROUTE,
     PreviewCard,
@@ -92,6 +95,14 @@ def repository(monkeypatch):
     monkeypatch.setitem(
         catalog_api.dependency_overrides, catalog_repository, lambda: repo
     )
+
+    @asynccontextmanager
+    async def snapshot(*, panel=False):
+        assert panel
+        yield repo
+
+    monkeypatch.setattr("worker.api._catalog_snapshot", snapshot)
+    monkeypatch.setenv("CATALOG_LOOPBACK_ONLY", "1")
     return repo
 
 
@@ -215,9 +226,144 @@ async def test_sold_tab_shows_marked_cards_and_preserves_status_in_pagination(
         assert (await client.get("/catalog?status=invalid")).status_code == 422
 
     assert requests == [
-        httpx.URL("http://api:8000/api/v1/preview?limit=12&offset=0"),
+        httpx.URL(f"http://api:8000{ACTIVE_PREVIEW_ROUTE}?limit=12&offset=0"),
         httpx.URL(f"http://api:8000{SOLD_PREVIEW_ROUTE}?limit=12&offset=12"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_channel_list_links_to_filtered_catalog_and_preserves_filter(
+    tmp_path, monkeypatch
+):
+    channel_id = -1000000000042
+    joined_id = -1000000000043
+    card = PreviewCard.from_product(_lot(photos=[]), status="sold")
+    requests = []
+
+    def mock(request):
+        requests.append(request.url)
+        if request.url.path == PREVIEW_CHANNELS_ROUTE:
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": channel_id,
+                            "title": "Канал <винтаж>",
+                            "username": "vintage",
+                            "live_enabled": True,
+                        },
+                        {
+                            "id": joined_id,
+                            "title": "Только добавлен",
+                            "username": "",
+                            "live_enabled": False,
+                        },
+                    ]
+                },
+            )
+        if request.url.path == PREVIEW_DETAIL_ROUTE.format(post_id=card.id):
+            detail = PreviewDetail(card=card, can_contact=False, can_open_source=False)
+            return httpx.Response(200, json=detail.model_dump(mode="json"))
+        page = PreviewPage(
+            items=[card] if request.url.path == SOLD_PREVIEW_ROUTE else [],
+            has_more=True,
+        )
+        return httpx.Response(200, json=page.model_dump(mode="json"))
+
+    monkeypatch.setattr(
+        monitor_catalog,
+        "AsyncClient",
+        partial(AsyncClient, transport=MockTransport(mock)),
+    )
+    panel = create_app(tmp_path / "worker.json", "http://api:8000")
+    async with AsyncClient(
+        transport=ASGITransport(panel), base_url="http://localhost"
+    ) as client:
+        channels = await client.get("/channels")
+        assert (
+            channels.status_code == 200
+            and channels.headers["Cache-Control"] == "no-store"
+        )
+        assert '<a href="/channels">Каналы</a>' in channels.text
+        assert (
+            f'<a href="/catalog?channel_id={channel_id}">Канал &lt;винтаж&gt;</a>'
+            in channels.text
+        )
+        assert "@vintage" in channels.text and "Отслеживается" in channels.text
+        assert str(joined_id) in channels.text and "Ожидает /sync" in channels.text
+        assert "t.me/" not in channels.text and "<винтаж>" not in channels.text
+
+        active = await client.get("/catalog", params={"channel_id": channel_id})
+        assert 'href="/catalog">Карточки всех каналов' in active.text
+        assert (
+            f'href="/catalog?status=sold&amp;channel_id={channel_id}">Проданные'
+            in active.text
+        )
+        assert "CATALOG_CHANNEL_IDS" not in active.text
+
+        sold = await client.get(
+            "/catalog",
+            params={"channel_id": channel_id, "status": "sold", "offset": 12},
+        )
+        assert (
+            f'href="/catalog?status=sold&amp;channel_id={channel_id}&amp;offset=24"'
+            in sold.text
+        )
+        assert f'href="/catalog/{card.id}?channel_id={channel_id}"' in sold.text
+        detail = await client.get(
+            f"/catalog/{card.id}", params={"channel_id": channel_id}
+        )
+        assert (
+            f'href="/catalog?status=sold&amp;channel_id={channel_id}">← К карточкам'
+            in detail.text
+        )
+        assert (
+            await client.get("/catalog", params={"channel_id": "invalid"})
+        ).status_code == 422
+
+    assert requests == [
+        httpx.URL(f"http://api:8000{PREVIEW_CHANNELS_ROUTE}"),
+        httpx.URL(
+            f"http://api:8000{ACTIVE_PREVIEW_ROUTE}?limit=12&offset=0&channel_id={channel_id}"
+        ),
+        httpx.URL(
+            f"http://api:8000{SOLD_PREVIEW_ROUTE}?limit=12&offset=12&channel_id={channel_id}"
+        ),
+        httpx.URL(f"http://api:8000{PREVIEW_DETAIL_ROUTE.format(post_id=card.id)}"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply", "notice"),
+    [
+        (httpx.Response(200, json={"items": []}), "Пока нет подключённых каналов"),
+        (
+            httpx.Response(503, text="private_upstream_marker"),
+            "Не удалось загрузить каналы",
+        ),
+        (
+            httpx.Response(200, json={"items": ["private_invalid_marker"]}),
+            "Не удалось загрузить каналы",
+        ),
+    ],
+)
+async def test_channel_list_distinguishes_empty_from_unavailable(
+    tmp_path, monkeypatch, reply, notice
+):
+    monkeypatch.setattr(
+        monitor_catalog,
+        "AsyncClient",
+        partial(AsyncClient, transport=MockTransport(lambda _: reply)),
+    )
+    panel = create_app(tmp_path / "worker.json", "http://api:8000")
+    async with AsyncClient(
+        transport=ASGITransport(panel), base_url="http://localhost"
+    ) as client:
+        response = await client.get("/channels")
+        assert response.status_code == 200 and notice in response.text
+        assert "private_" not in response.text
 
 
 @pytest.mark.asyncio
@@ -270,7 +416,9 @@ async def test_panel_reports_empty_catalog_separately_from_unavailable_api(
         assert (await client.get("/healthz")).status_code == 204
         assert (await client.get("/usage")).status_code == 200
     (request,) = requests
-    assert request.url == httpx.URL("http://api:8000/api/v1/preview?limit=6&offset=0")
+    assert request.url == httpx.URL(
+        f"http://api:8000{ACTIVE_PREVIEW_ROUTE}?limit=6&offset=0"
+    )
 
 
 @pytest.mark.asyncio
@@ -311,7 +459,7 @@ async def test_panel_relays_private_photos_at_its_own_origin(tmp_path, monkeypat
         assert (await client.get(asset, params={"size": "preview"})).content == jpeg
         assert (await client.get(f"{asset}23456789012")).status_code == 404
     assert requests == [
-        httpx.URL("http://api:8000/api/v1/preview?limit=6&offset=0"),
+        httpx.URL(f"http://api:8000{ACTIVE_PREVIEW_ROUTE}?limit=6&offset=0"),
         httpx.URL(f"http://api:8000{asset}"),
         httpx.URL(f"http://api:8000{asset}?size=preview"),
     ]

@@ -1,7 +1,7 @@
 import re
 from datetime import datetime
 from decimal import Decimal
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -12,6 +12,7 @@ type CatalogSort = Literal["newest", "oldest", "price_asc", "price_desc"]
 type PreviewStatus = Literal["active", "sold"]
 type PreviewAction = Literal["seller", "channel"]
 type PreviewPhotoSize = Literal["original", "preview"]
+PreviewChannelId = Annotated[int, Field(ge=-(2**63), lt=0)]
 
 
 class ProductQuery(BaseModel):
@@ -113,7 +114,9 @@ class ProductPage(BaseModel):
 
 PREVIEW_LIMIT = 12
 PREVIEW_ROUTE = "/api/v1/preview"
+ACTIVE_PREVIEW_ROUTE = f"{PREVIEW_ROUTE}/active"
 SOLD_PREVIEW_ROUTE = f"{PREVIEW_ROUTE}/sold"
+PREVIEW_CHANNELS_ROUTE = f"{PREVIEW_ROUTE}/channels"
 PREVIEW_DETAIL_ROUTE = f"{PREVIEW_ROUTE}/cards/{{post_id}}"
 PREVIEW_ACTION_ROUTE = f"{PREVIEW_DETAIL_ROUTE}/telegram/{{action}}"
 PREVIEW_PHOTO_ROUTE = "/api/v1/preview/photos/{post_id}/{position}"
@@ -257,3 +260,18 @@ class PreviewDetail(BaseModel):
     card: PreviewCard
     can_contact: bool
     can_open_source: bool
+
+
+class PreviewChannel(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    id: PreviewChannelId
+    title: str
+    username: str
+    live_enabled: bool
+
+
+class PreviewChannels(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    items: list[PreviewChannel]
