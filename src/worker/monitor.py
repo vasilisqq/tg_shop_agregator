@@ -10,18 +10,25 @@ from os import getenv
 from pathlib import Path
 from time import time
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import FastAPI, Query, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from worker.monitor_catalog import (
+    CARD_ACTION_ROUTE,
+    CARD_DETAIL_ROUTE,
     CARD_STYLES,
     DASHBOARD_CARDS,
     DEFAULT_CATALOG_ORIGIN,
+    PHOTO_SCRIPT,
     local_catalog_origin,
+    read_catalog_detail,
     read_catalog_photo,
     read_catalog_preview,
+    read_catalog_telegram,
+    render_card_detail,
     render_gallery,
 )
 from worker.monitoring import (
@@ -35,7 +42,13 @@ from worker.monitoring import (
     status_path,
     worker_state,
 )
-from worker.schemas.catalog import PREVIEW_LIMIT, PREVIEW_PHOTO_ROUTE, PreviewStatus
+from worker.schemas.catalog import (
+    PREVIEW_LIMIT,
+    PREVIEW_PHOTO_ROUTE,
+    PreviewAction,
+    PreviewPhotoSize,
+    PreviewStatus,
+)
 from worker.usage import (
     PROXYAPI_BALANCE_SECONDS,
     S3_SCAN_SECONDS,
@@ -85,6 +98,7 @@ async function refreshWorker() {{
 setTimeout(refreshWorker, {HEARTBEAT_SECONDS * 1000});
 """
 _WORKER_POLL_HASH = b64encode(sha256(_WORKER_POLL.encode()).digest()).decode("ascii")
+_PHOTO_SCRIPT_HASH = b64encode(sha256(PHOTO_SCRIPT.encode()).digest()).decode("ascii")
 _PROBE_REASONS = {
     "access_denied": "нет разрешения",
     "invalid_response": "неожиданный ответ провайдера",
@@ -314,17 +328,23 @@ def _page(
     refresh: bool = True,
     poll_worker: bool = False,
     image_origins: set[str] | None = None,
+    status_code: int = 200,
 ) -> HTMLResponse:
     headers = _HEADERS.copy()
+    scripts: dict[str, str] = {}
     if image_origins:
         headers["Content-Security-Policy"] += "; img-src " + " ".join(
             sorted(image_origins)
         )
+        scripts[_PHOTO_SCRIPT_HASH] = PHOTO_SCRIPT
     if poll_worker:
-        headers["Content-Security-Policy"] += (
-            f"; script-src 'sha256-{_WORKER_POLL_HASH}'; connect-src 'self'"
+        scripts[_WORKER_POLL_HASH] = _WORKER_POLL
+        headers["Content-Security-Policy"] += "; connect-src 'self'"
+    if scripts:
+        headers["Content-Security-Policy"] += "; script-src " + " ".join(
+            f"'sha256-{digest}'" for digest in scripts
         )
-    script = f"<script>{_WORKER_POLL}</script>" if poll_worker else ""
+    script = "".join(f"<script>{source}</script>" for source in scripts.values())
     refresh_tag = (
         f'<meta http-equiv="refresh" content="{HEARTBEAT_SECONDS}">' if refresh else ""
     )
@@ -350,6 +370,7 @@ def _page(
 <nav aria-label="Панель воркера"><a href="/">Мониторинг</a><a href="/catalog">Карточки</a><a href="/usage">Расходы и лимиты</a></nav>
 {content}</main>{script}</body></html>""",
         headers=headers,
+        status_code=status_code,
     )
 
 
@@ -431,9 +452,43 @@ def create_app(
     def dashboard_usage() -> HTMLResponse:
         return _page("Расходы и лимиты", _usage_content(read_snapshot(path), time()))
 
+    @app.get(CARD_DETAIL_ROUTE, response_class=HTMLResponse)
+    async def dashboard_card(post_id: UUID) -> HTMLResponse:
+        detail, status = await read_catalog_detail(origin, post_id)
+        if detail is None:
+            notice = (
+                "Карточка больше недоступна."
+                if status == 404
+                else "Не удалось загрузить карточку. Попробуй обновить страницу."
+            )
+            return _page(
+                "Карточка недоступна",
+                f'<h1>{notice}</h1><p><a href="/catalog">К карточкам</a></p>',
+                refresh=False,
+                status_code=status,
+            )
+        content, image_origins = render_card_detail(detail)
+        return _page(
+            "Карточка товара", content, refresh=False, image_origins=image_origins
+        )
+
+    @app.get(CARD_ACTION_ROUTE)
+    async def dashboard_telegram(post_id: UUID, action: PreviewAction) -> Response:
+        target = await read_catalog_telegram(origin, post_id, action)
+        if target is None:
+            return _page(
+                "Переход недоступен",
+                '<h1>Ссылка в Telegram сейчас недоступна.</h1><p><a href="/catalog">К карточкам</a></p>',
+                refresh=False,
+                status_code=404,
+            )
+        return RedirectResponse(target, status_code=303, headers=_HEADERS)
+
     @app.get(PREVIEW_PHOTO_ROUTE)
-    async def dashboard_photo(request: Request) -> Response:
-        image = await read_catalog_photo(origin, request.url.path)
+    async def dashboard_photo(
+        request: Request, size: PreviewPhotoSize = "original"
+    ) -> Response:
+        image = await read_catalog_photo(origin, request.url.path, size=size)
         if image is None:
             return Response(status_code=404, headers=_HEADERS)
         return Response(image, media_type="image/jpeg", headers=_HEADERS)
