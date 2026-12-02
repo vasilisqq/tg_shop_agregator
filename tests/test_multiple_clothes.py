@@ -25,9 +25,11 @@ LOT = {
 def config(monkeypatch):
     settings = SimpleNamespace(
         LLM_MODEL="configured-extractor",
+        LLM_REASONING_EFFORT=None,
         LLM_BASE_URL="https://extractor.invalid/v1",
         LLM_API_KEY=SecretStr("test-key"),
         CATEGORY_MODEL="configured-classifier",
+        CATEGORY_REASONING_EFFORT="minimal",
         CATEGORY_BASE_URL="https://classifier.invalid/v1",
         CATEGORY_API_KEY=SecretStr("test-key"),
     )
@@ -203,6 +205,7 @@ async def test_classifier_uses_its_own_model_and_local_prompt(
     assert str(request.url) == f"{config.CATEGORY_BASE_URL}/chat/completions"
     payload = json.loads(request.content)
     assert payload["model"] == config.CATEGORY_MODEL
+    assert payload["reasoning_effort"] == "minimal"
     assert payload["messages"][0]["content"] == local_prompts.type_instructions()
 
 

@@ -10,6 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 type Currency = Literal["RUB", "EUR", "USD", "BYN", "GBP", "KZT", "UAH"]
 type CatalogSort = Literal["newest", "oldest", "price_asc", "price_desc"]
 type PreviewStatus = Literal["active", "sold"]
+type PreviewAction = Literal["seller", "channel"]
+type PreviewPhotoSize = Literal["original", "preview"]
 
 
 class ProductQuery(BaseModel):
@@ -112,6 +114,8 @@ class ProductPage(BaseModel):
 PREVIEW_LIMIT = 12
 PREVIEW_ROUTE = "/api/v1/preview"
 SOLD_PREVIEW_ROUTE = f"{PREVIEW_ROUTE}/sold"
+PREVIEW_DETAIL_ROUTE = f"{PREVIEW_ROUTE}/cards/{{post_id}}"
+PREVIEW_ACTION_ROUTE = f"{PREVIEW_DETAIL_ROUTE}/telegram/{{action}}"
 PREVIEW_PHOTO_ROUTE = "/api/v1/preview/photos/{post_id}/{position}"
 PREVIEW_PHOTO_MAX_BYTES = 8 * 1024 * 1024
 JPEG_START = b"\xff\xd8\xff"
@@ -169,8 +173,9 @@ class PreviewCard(BaseModel):
 
     model_config = ConfigDict(strict=True)
 
-    name: str | None
+    id: UUID
     brand: str | None
+    category: str | None
     price: str | None
     price_change: str | None
     size: list[str]
@@ -196,8 +201,9 @@ class PreviewCard(BaseModel):
 
         event = card.price_event
         return cls(
-            name=display(card.name),
+            id=card.id,
             brand=display(card.brand),
+            category=display(card.category.name) if card.category else None,
             price=display(card.price),
             price_change=display(event.value)
             if event and event.kind == "delta"
@@ -243,3 +249,11 @@ class PreviewPage(BaseModel):
             ],
             has_more=page.has_more,
         )
+
+
+class PreviewDetail(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    card: PreviewCard
+    can_contact: bool
+    can_open_source: bool

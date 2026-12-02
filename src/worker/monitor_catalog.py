@@ -1,19 +1,27 @@
 """Read and render the private catalog preview without DB or provider credentials."""
 
 from asyncio import timeout
+from contextlib import asynccontextmanager
 from html import escape
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from httpx import AsyncClient, HTTPError
 
+from worker.catalog_telegram import valid_telegram_redirect
 from worker.schemas.catalog import (
     JPEG_START,
+    PREVIEW_ACTION_ROUTE,
+    PREVIEW_DETAIL_ROUTE,
     PREVIEW_LIMIT,
     PREVIEW_PHOTO_MAX_BYTES,
     PREVIEW_ROUTE,
     SOLD_PREVIEW_ROUTE,
+    PreviewAction,
     PreviewCard,
+    PreviewDetail,
     PreviewPage,
+    PreviewPhotoSize,
     PreviewStatus,
     parse_preview_photo_path,
     photo_origin,
@@ -22,6 +30,8 @@ from worker.schemas.catalog import (
 
 DEFAULT_CATALOG_ORIGIN = "http://127.0.0.1:8000"
 DASHBOARD_CARDS = 6
+CARD_DETAIL_ROUTE = "/catalog/{post_id}"
+CARD_ACTION_ROUTE = f"{CARD_DETAIL_ROUTE}/telegram/{{action}}"
 _MAX_RESPONSE_BYTES = 512 * 1024
 
 CARD_STYLES = """
@@ -31,21 +41,107 @@ CARD_STYLES = """
   .gallery-tabs { margin-block: .65rem 1rem; }
   .gallery-tabs [aria-current="page"] { font-weight: 700; }
   .gallery-note { opacity: .8; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); gap: 1rem; }
-  .card { border: 1px solid #7c879a66; border-radius: 1rem; overflow: hidden; min-width: 0; }
-  .card-cover { display: grid; place-items: center; aspect-ratio: 4 / 5; background: #7c879a20; position: relative; }
-  .card-cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
-  .card-thumbs { display: flex; overflow-x: auto; gap: .4rem; padding: .5rem .8rem 0; }
-  .card-thumbs img { display: block; width: 3.3rem; height: 3.3rem; object-fit: cover; border-radius: .4rem; }
-  .card-body { padding: .85rem; overflow-wrap: anywhere; }
+  .cards, .lot-detail {
+    --card-surface: light-dark(#fff, #202630);
+    --card-border: light-dark(#dce2ed, #404b5b);
+    --card-image: light-dark(#eef1f7, #2a3240);
+    --card-muted: light-dark(#505d71, #acbbcf);
+    --action-primary: #1d54c5;
+  }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr)); gap: 1rem; }
+  .card, .lot-info { border: 1px solid var(--card-border); border-radius: 1rem; background: var(--card-surface); min-width: 0; }
+  .card { overflow: hidden; }
+  .card-cover, .detail-cover {
+    display: grid; place-items: center; position: relative; background: var(--card-image);
+    color: var(--card-muted); text-decoration: none; text-align: center;
+  }
+  .card-cover { aspect-ratio: 4 / 5; }
+  .card-cover img, .detail-cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .card-cover:focus-visible { outline-offset: -4px; }
+  .card-body { padding: 1rem; overflow-wrap: anywhere; }
   .card-body h3, .card-body p { margin: 0 0 .55rem; }
-  .card-meta { font-size: .875rem; opacity: .8; }
+  .card-body a { color: inherit; text-underline-offset: .2em; }
+  .card-meta { font-size: .875rem; color: var(--card-muted); }
   .card-price { font-size: 1.25rem; font-weight: 700; white-space: pre-wrap; }
-  .card-chip { display: inline-block; padding: .18rem .55rem; border-radius: 1rem; background: #7c879a22; margin: 0 .25rem .25rem 0; }
-  .card-sale { background: #21865226; }
-  .card-sold { background: #c46c1633; font-weight: 700; }
-  .card-measures { white-space: pre-wrap; font-size: .875rem; }
+  .card-chip { display: inline-block; padding: .2rem .65rem; border-radius: 1rem; background: var(--card-image); margin: 0 .25rem .25rem 0; }
+  .card-sale { background: #21865230; }
+  .card-sold { background: #c46c1644; font-weight: 700; }
   .gallery-pages { margin-top: 1rem; }
+  .lot-detail { max-width: 65rem; margin: 1.6rem auto; }
+  .lot-back { display: inline-block; padding: .5rem 0; margin-bottom: .75rem; text-underline-offset: .2em; }
+  .lot-layout { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 1.15rem; align-items: start; }
+  .detail-gallery { min-width: 0; margin: 0; }
+  .detail-cover { aspect-ratio: 4 / 3; border-radius: 1rem; overflow: hidden; }
+  .detail-cover img { object-fit: contain; }
+  .photo-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: .65rem 0 0; }
+  .photo-step, .photo-original, .photo-retry {
+    color: inherit; font: inherit; background: var(--card-surface); border: 1px solid var(--card-border);
+    border-radius: .7rem; min-width: 2.75rem; padding: .65rem .8rem; text-align: center; text-decoration: none;
+  }
+  .photo-retry { cursor: pointer; }
+  .photo-step[aria-current="true"] { background: var(--action-primary); color: #fff; border-color: var(--action-primary); }
+  .lot-info { padding: clamp(1.15rem, 3vw, 2rem); overflow-wrap: anywhere; }
+  .lot-info h1 { font-size: clamp(1.65rem, 4vw, 2.5rem); line-height: 1.1; margin: .25rem 0 .9rem; }
+  .lot-info .card-price { font-size: clamp(1.5rem, 3vw, 2rem); margin: 1rem 0 .3rem; }
+  .lot-label { margin: 0; }
+  .lot-specs { border-top: 1px solid var(--card-border); margin-top: 1rem; }
+  .lot-specs h2 { font-size: 1rem; margin: 1rem 0 .45rem; }
+  .lot-specs p { margin: 0; white-space: pre-wrap; }
+  .lot-actions { display: grid; gap: .65rem; margin-top: 1.4rem; }
+  .lot-action { padding: .85rem 1rem; text-align: center; text-decoration: none; font-weight: 700; border-radius: .8rem; }
+  .lot-action-primary { background: var(--action-primary); color: #fff; }
+  .lot-action-secondary { color: inherit; border: 1px solid var(--card-border); }
+  .lot-action:hover { text-decoration: underline; }
+  @media (max-width: 44rem) { .lot-layout { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 34rem) {
+    .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .65rem; }
+    .card-body { padding: .7rem; }
+  }
+"""
+
+PHOTO_SCRIPT = """
+(() => {
+  const selector = "img[data-card-photo]";
+  function showError(image, failed) {
+    image.hidden = failed;
+    image.parentElement.querySelector("[data-photo-error]").hidden = !failed;
+    const retry = image.closest(".detail-gallery")?.querySelector(".photo-retry");
+    if (retry) retry.hidden = !failed;
+  }
+  document.addEventListener("error", event => {
+    if (event.target.matches?.(selector)) showError(event.target, true);
+  }, true);
+  document.addEventListener("load", event => {
+    if (event.target.matches?.(selector)) showError(event.target, false);
+  }, true);
+  for (const image of document.querySelectorAll(selector)) {
+    if (image.complete && !image.naturalWidth) showError(image, true);
+  }
+  const gallery = document.querySelector(".detail-gallery");
+  const image = gallery?.querySelector(selector);
+  if (!image) return;
+  const stage = image.parentElement;
+  const original = gallery.querySelector(".photo-original");
+  gallery.addEventListener("click", event => {
+    if (event.target.closest(".photo-retry")) {
+      const src = image.getAttribute("src");
+      image.removeAttribute("src");
+      showError(image, false);
+      image.src = src;
+      return;
+    }
+    const step = event.target.closest(".photo-step");
+    if (!step || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (step.getAttribute("aria-current") === "true") return;
+    gallery.querySelector(".photo-step[aria-current]").removeAttribute("aria-current");
+    step.setAttribute("aria-current", "true");
+    stage.href = original.href = step.href;
+    image.alt = step.getAttribute("aria-label");
+    showError(image, false);
+    image.src = step.dataset.preview;
+  });
+})();
 """
 
 
@@ -60,6 +156,28 @@ def local_catalog_origin(value: str | None) -> str | None:
     )
 
 
+@asynccontextmanager
+async def _catalog_response(
+    origin: str,
+    path: str,
+    *,
+    seconds: int,
+    params: dict[str, int | str] | None = None,
+):
+    async with (
+        timeout(seconds),
+        AsyncClient(trust_env=False, follow_redirects=False) as client,
+        client.stream(
+            "GET",
+            f"{origin}{path}",
+            params=params,
+            headers={"Accept-Encoding": "identity"},
+            timeout=seconds,
+        ) as response,
+    ):
+        yield response
+
+
 async def _read_catalog_body(
     origin: str | None,
     path: str,
@@ -67,44 +185,38 @@ async def _read_catalog_body(
     media_type: str,
     max_bytes: int,
     seconds: int,
-    params: dict[str, int] | None = None,
-) -> bytes | None:
+    params: dict[str, int | str] | None = None,
+) -> tuple[int, bytes | None]:
     if origin is None:
-        return None
+        return 503, None
     try:
-        async with (
-            timeout(seconds),
-            AsyncClient(trust_env=False, follow_redirects=False) as client,
-            client.stream(
-                "GET",
-                f"{origin}{path}",
-                params=params,
-                headers={"Accept-Encoding": "identity"},
-            ) as response,
-        ):
+        async with _catalog_response(
+            origin, path, seconds=seconds, params=params
+        ) as response:
+            if response.status_code != 200:
+                return response.status_code, None
             if (
-                response.status_code != 200
-                or response.headers.get("Content-Type", "").partition(";")[0].lower()
+                response.headers.get("Content-Type", "").partition(";")[0].lower()
                 != media_type
                 or response.headers.get("Content-Encoding", "identity").lower()
                 != "identity"
             ):
-                return None
+                return 502, None
             body = bytearray()
             async for chunk in response.aiter_bytes():
                 if len(body) + len(chunk) > max_bytes:
-                    return None
+                    return 502, None
                 body.extend(chunk)
-        return bytes(body)
+        return 200, bytes(body)
     except (HTTPError, TimeoutError):
         # The rest of the panel remains usable; no raw upstream response is shown or logged.
-        return None
+        return 503, None
 
 
 async def read_catalog_preview(
     origin: str | None, limit: int, offset: int, *, status: PreviewStatus = "active"
 ) -> PreviewPage | None:
-    body = await _read_catalog_body(
+    _, body = await _read_catalog_body(
         origin,
         SOLD_PREVIEW_ROUTE if status == "sold" else PREVIEW_ROUTE,
         params={"limit": limit, "offset": offset},
@@ -123,80 +235,205 @@ async def read_catalog_preview(
     return page
 
 
-async def read_catalog_photo(origin: str | None, path: str) -> bytes | None:
+async def read_catalog_detail(
+    origin: str | None, post_id: UUID
+) -> tuple[PreviewDetail | None, int]:
+    status, body = await _read_catalog_body(
+        origin,
+        PREVIEW_DETAIL_ROUTE.format(post_id=post_id),
+        media_type="application/json",
+        max_bytes=_MAX_RESPONSE_BYTES,
+        seconds=2,
+    )
+    if body is None:
+        return None, 404 if status == 404 else 503
+    try:
+        detail = PreviewDetail.model_validate_json(body)
+    except ValueError:
+        return None, 503
+    return (detail, 200) if detail.card.id == post_id else (None, 503)
+
+
+async def read_catalog_telegram(
+    origin: str | None, post_id: UUID, action: PreviewAction
+) -> str | None:
+    if origin is None:
+        return None
+    path = PREVIEW_ACTION_ROUTE.format(post_id=post_id, action=action)
+    try:
+        async with _catalog_response(origin, path, seconds=2) as response:
+            if response.status_code == 303:
+                target = response.headers.get("Location", "")
+                if valid_telegram_redirect(target, action):
+                    return target
+    except (HTTPError, TimeoutError):
+        pass
+    return None
+
+
+async def read_catalog_photo(
+    origin: str | None, path: str, *, size: PreviewPhotoSize = "original"
+) -> bytes | None:
     if parse_preview_photo_path(path) is None:
         return None
-    body = await _read_catalog_body(
+    _, body = await _read_catalog_body(
         origin,
         path,
+        params={"size": size} if size == "preview" else None,
         media_type="image/jpeg",
         max_bytes=PREVIEW_PHOTO_MAX_BYTES,
-        seconds=7,
+        seconds=14,
     )
     return body if body is not None and body.startswith(JPEG_START) else None
 
 
-def _photo(url: str, number: int, *, cover: bool) -> str:
-    src = escape(url, quote=True)
-    css = ' class="card-cover"' if cover else ""
+def _preview_url(url: str) -> str:
+    return f"{url}?size=preview" if parse_preview_photo_path(url) is not None else url
+
+
+def _photo(url: str, *, primary: bool) -> str:
+    src = escape(_preview_url(url), quote=True)
+    priority = 'loading="eager" fetchpriority="high"' if primary else 'loading="lazy"'
     return (
-        f'<a{css} href="{src}" target="_blank" rel="noopener noreferrer">'
-        f'<img src="{src}" loading="lazy" decoding="async" alt="Фото {number}"></a>'
+        f'<img src="{src}" {priority} decoding="async" alt="Фото 1" data-card-photo>'
+        '<span class="card-meta" data-photo-error hidden>Фото не загрузилось</span>'
     )
 
 
-def _card(card: PreviewCard, origins: set[str], *, full: bool) -> str:
-    photos = [
+def _title(card: PreviewCard) -> str:
+    return escape(card.brand or card.category or "Объявление")
+
+
+def _category(card: PreviewCard) -> str:
+    return (
+        f'<p class="card-meta lot-label">{escape(card.category)}</p>'
+        if card.brand and card.category
+        else ""
+    )
+
+
+def _photos(card: PreviewCard) -> list[tuple[str, str]]:
+    return [
         (photo.url, origin)
         for photo in card.photos
         if (origin := preview_image_origin(photo.url))
     ]
-    shown = photos if full else photos[:1]
-    origins.update(origin for _, origin in shown)
-    cover = (
-        _photo(shown[0][0], 1, cover=True)
-        if shown
-        else '<div class="card-cover card-meta">Нет фото</div>'
-    )
-    thumbs = "".join(
-        _photo(url, n, cover=False) for n, (url, _) in enumerate(shown[1:], 2)
-    )
-    if thumbs:
-        thumbs = (
-            f'<div class="card-thumbs" aria-label="Дополнительные фото">{thumbs}</div>'
-        )
 
-    title = escape(card.name or "Без названия")
-    brand = f'<p class="card-meta">{escape(card.brand)}</p>' if card.brand else ""
-    badge = (
+
+def _card(card: PreviewCard, origins: set[str], *, primary: bool) -> str:
+    photos = _photos(card)
+    href = CARD_DETAIL_ROUTE.format(post_id=card.id)
+    title = _title(card)
+    if photos:
+        origins.add(photos[0][1])
+    cover = (
+        _photo(photos[0][0], primary=primary)
+        if photos
+        else '<span class="card-meta">Нет фото</span>'
+    )
+    count = f'<p class="card-meta">Фото: {len(photos)}</p>' if len(photos) > 1 else ""
+    sizes, sales = _size_chips(card), _sale_chips(card)
+    chips = f"<p>{sizes}{sales}</p>" if sizes or sales else ""
+    return (
+        f'<article class="card"><a class="card-cover" href="{href}" '
+        f'aria-label="Открыть карточку: {title}">{cover}</a>'
+        f'<div class="card-body">{_category(card)}<h3><a href="{href}">{title}</a></h3>'
+        f"{_badge(card)}{_price(card)}{chips}{count}</div></article>"
+    )
+
+
+def _badge(card: PreviewCard) -> str:
+    return (
         '<p><span class="card-chip card-sold">Продано</span></p>'
         if card.status == "sold"
         else ""
     )
+
+
+def _price(card: PreviewCard) -> str:
     price = card.price or "Итоговая цена не указана"
     change = (
         f'<p class="card-meta">Изменение: {escape(card.price_change)}</p>'
         if card.price_change and not card.price
         else ""
     )
-    sizes = "".join(
+    return f'<p class="card-price">{escape(price)}</p>{change}'
+
+
+def _size_chips(card: PreviewCard) -> str:
+    return "".join(
         f'<span class="card-chip">{escape(size)}</span>' for size in card.size
     )
-    sales = "".join(
+
+
+def _sale_chips(card: PreviewCard) -> str:
+    return "".join(
         f'<span class="card-chip card-sale">Акция {escape(sale)}</span>'
         for sale in card.sales
     )
-    measures = (
-        f'<p class="card-measures">{escape(card.measures)}</p>'
-        if full and card.measures
+
+
+def _detail_gallery(photos: list[tuple[str, str]]) -> str:
+    if not photos:
+        return '<div class="detail-cover card-meta">Нет фото</div>'
+    first = escape(photos[0][0], quote=True)
+    steps = []
+    if len(photos) > 1:
+        for n, (url, _) in enumerate(photos, 1):
+            current = ' aria-current="true"' if n == 1 else ""
+            steps.append(
+                f'<a class="photo-step" href="{escape(url, quote=True)}" target="_blank" '
+                f'rel="noopener noreferrer" data-preview="{escape(_preview_url(url), quote=True)}" '
+                f'aria-label="Фото {n}"{current}>{n}</a>'
+            )
+    return (
+        f'<figure class="detail-gallery"><a class="detail-cover" href="{first}" target="_blank" '
+        f'rel="noopener noreferrer" aria-label="Открыть полноразмерное фото">{_photo(photos[0][0], primary=True)}</a>'
+        f'<div class="photo-tools" aria-label="Фотографии">{"".join(steps)}'
+        f'<a class="photo-original" href="{first}" target="_blank" rel="noopener noreferrer">В полном размере</a>'
+        '<button class="photo-retry" type="button" hidden>Повторить загрузку</button></div></figure>'
+    )
+
+
+def render_card_detail(detail: PreviewDetail) -> tuple[str, set[str]]:
+    card = detail.card
+    photos = _photos(card)
+    title = _title(card)
+    back = "/catalog?status=sold" if card.status == "sold" else "/catalog"
+    sizes = _size_chips(card)
+    sales = _sale_chips(card)
+    specs = []
+    if sizes:
+        specs.append(f"<h2>Размеры</h2><p>{sizes}</p>")
+    if card.measures:
+        specs.append(f"<h2>Замеры</h2><p>{escape(card.measures)}</p>")
+    measurements = (
+        f'<section class="lot-specs">{"".join(specs)}</section>' if specs else ""
+    )
+    links = []
+    if detail.can_contact and card.status == "active":
+        seller = CARD_ACTION_ROUTE.format(post_id=card.id, action="seller")
+        links.append(
+            f'<a class="lot-action lot-action-primary" href="{seller}" rel="noreferrer">Написать продавцу</a>'
+        )
+    if detail.can_open_source:
+        channel = CARD_ACTION_ROUTE.format(post_id=card.id, action="channel")
+        links.append(
+            f'<a class="lot-action lot-action-secondary" href="{channel}" rel="noreferrer">Посмотреть в канале</a>'
+        )
+    actions = (
+        f'<nav class="lot-actions" aria-label="Открыть в Telegram">{"".join(links)}</nav>'
+        if links
         else ""
     )
-    count = f'<p class="card-meta">Фото: {len(photos)}</p>' if len(photos) > 1 else ""
-    chips = f"<p>{sizes}{sales}</p>" if sizes or sales else ""
-    return (
-        f'<article class="card">{cover}{thumbs}<div class="card-body">{brand}<h3>{title}</h3>'
-        f'{badge}<p class="card-price">{escape(price)}</p>{change}{chips}{measures}{count}</div></article>'
+    sale_badges = f"<p>{sales}</p>" if sales else ""
+    content = (
+        f'<article class="lot-detail"><a class="lot-back" href="{back}">← К карточкам</a>'
+        f'<div class="lot-layout">{_detail_gallery(photos)}<section class="lot-info">'
+        f"{_category(card)}<h1>{title}</h1>{_badge(card)}{_price(card)}{sale_badges}{actions}{measurements}"
+        "</section></div></article>"
     )
+    return content, {origin for _, origin in photos}
 
 
 def render_gallery(
@@ -236,7 +473,10 @@ def render_gallery(
             note = "Нет доступных карточек. Проверь список каналов в CATALOG_CHANNEL_IDS и активность карточек."
         content = f'<p class="gallery-note">{note}</p>'
     else:
-        rows = "".join(_card(item, origins, full=full) for item in page.items)
+        rows = "".join(
+            _card(item, origins, primary=index == 0)
+            for index, item in enumerate(page.items)
+        )
         label = "Только доступные в каталоге карточки; исходные сообщения и контакты скрыты."
         if sold:
             label = (

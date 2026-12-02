@@ -24,7 +24,7 @@ from worker.schemas.image import ImageSnap, PhotoLotHint
 from worker.usage import UsageKind, record_llm_usage
 
 if TYPE_CHECKING:
-    from worker.config import Settings
+    from worker.config import ReasoningEffort, Settings
 
 log = EventLogger(__name__)
 
@@ -128,6 +128,7 @@ async def request_llm[ResponseT: BaseModel](
     max_attempts: int = 3,
     *,
     max_completion_tokens: int | None = None,
+    reasoning_effort: "ReasoningEffort | None" = None,
     validate_result: Callable[[ResponseT], None] | None = None,
     **client_kwargs,
 ) -> ResponseT:
@@ -152,6 +153,8 @@ async def request_llm[ResponseT: BaseModel](
     }
     if max_completion_tokens is not None:
         payload["max_completion_tokens"] = max_completion_tokens
+    if reasoning_effort is not None:
+        payload["reasoning_effort"] = reasoning_effort
 
     kind: UsageKind = (
         "vision"
@@ -209,6 +212,7 @@ async def request_llm[ResponseT: BaseModel](
                     schema=schema,
                     attempt=attempt,
                     elapsed_ms=elapsed_ms(started),
+                    prompt_tokens=input_tokens,
                     completion_tokens=output_tokens,
                 )
                 return result
@@ -228,6 +232,7 @@ async def analyze_type(text: str) -> TextTypeClassification:
         instructions=type_instructions(),
         user_content=text,
         response_model=TextTypeClassification,
+        reasoning_effort=settings.CATEGORY_REASONING_EFFORT,
         base_url=settings.CATEGORY_BASE_URL,
         headers=_auth_headers(settings.CATEGORY_API_KEY),
         timeout=10,
@@ -287,6 +292,7 @@ async def analyze_text(
         user_content=text,
         response_model=response_model,
         max_completion_tokens=max_completion_tokens,
+        reasoning_effort=settings.LLM_REASONING_EFFORT,
         base_url=settings.LLM_BASE_URL,
         headers=_auth_headers(settings.LLM_API_KEY),
         timeout=60,
@@ -333,6 +339,7 @@ async def analyze_images(images: list[ImageSnap]) -> ImageAnalysis:
         instructions=image_instruction(total_images, categories),
         user_content=user_content,
         response_model=ImageAnalysis,
+        reasoning_effort=settings.VISION_REASONING_EFFORT,
         validate_result=validate_result,
         base_url=settings.VISION_BASE_URL,
         headers=_auth_headers(settings.VISION_API_KEY),
@@ -401,6 +408,7 @@ async def match_album_photos(
         response_model=AlbumPhotoAssignments,
         max_attempts=1,
         max_completion_tokens=1536,
+        reasoning_effort=settings.VISION_REASONING_EFFORT,
         validate_result=validate_result,
         base_url=settings.VISION_BASE_URL,
         headers=_auth_headers(settings.VISION_API_KEY),

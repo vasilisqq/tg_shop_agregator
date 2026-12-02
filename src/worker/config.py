@@ -1,8 +1,11 @@
 from pathlib import Path
+from typing import Literal
 
 from pydantic import SecretStr
 
 from worker.settings import DatabaseSettings, RabbitSettings
+
+type ReasoningEffort = Literal["none", "minimal", "low", "medium", "high"]
 
 
 class Settings(DatabaseSettings, RabbitSettings):
@@ -15,14 +18,17 @@ class Settings(DatabaseSettings, RabbitSettings):
     LLM_API_KEY: SecretStr
     LLM_BASE_URL: str
     LLM_MODEL: str
+    LLM_REASONING_EFFORT: ReasoningEffort | None = None
 
     VISION_API_KEY: SecretStr
     VISION_BASE_URL: str
     VISION_MODEL: str
+    VISION_REASONING_EFFORT: ReasoningEffort | None = None
 
     CATEGORY_API_KEY: SecretStr
     CATEGORY_BASE_URL: str
     CATEGORY_MODEL: str
+    CATEGORY_REASONING_EFFORT: ReasoningEffort | None = None
 
     S3_ACCESS_KEY_ID: str
     S3_SECRET_ACCESS_KEY: str

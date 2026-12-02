@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, selectinload
 from sqlalchemy.sql import ColumnElement
 
+from worker.catalog_telegram import TelegramActions
 from worker.database.models import (
     Category,
     Channel,
@@ -124,12 +125,16 @@ class CatalogRepository:
             Channel.live_enabled,
         )
 
-    def _visible(self, status: PreviewStatus = "active"):
-        return and_(
-            self._visible_channel(), _sold_lot() if status == "sold" else Post.active
-        )
+    def _visible(self, status: PreviewStatus | None = "active"):
+        if status is None:
+            lots = or_(Post.active, _sold_lot())
+        elif status == "sold":
+            lots = _sold_lot()
+        else:
+            lots = Post.active
+        return and_(self._visible_channel(), lots)
 
-    def _product_query(self, status: PreviewStatus = "active"):
+    def _product_query(self, status: PreviewStatus | None = "active"):
         source = aliased(Publication)
         # A lateral join picks one surviving event for this lot, without replacing the base price.
         latest = (
@@ -270,6 +275,45 @@ class CatalogRepository:
         products = await self._products(rows)
         return products[0] if products else None
 
+    async def get_preview_product(
+        self, post_id: UUID, *, private_photos: bool
+    ) -> tuple[Product, PreviewStatus] | None:
+        statement, _ = self._product_query(None)
+        row = (await self.db.execute(statement.where(Post.id == post_id))).one_or_none()
+        if row is None:
+            return None
+        (product,) = await self._products([row], private_photos=private_photos)
+        return product, "active" if row[0].active else "sold"
+
+    async def get_preview_actions(self, post_id: UUID) -> TelegramActions:
+        # An album's original first message can be gone while the lot survives.
+        message_id = (
+            select(func.min(Message.id))
+            .where(Message.publication_id == Publication.id, Message.deleted.is_(False))
+            .correlate(Publication)
+            .scalar_subquery()
+        )
+        row = (
+            await self.db.execute(
+                select(
+                    Post.active, Post.seller, Channel.id, Channel.username, message_id
+                )
+                .select_from(Post)
+                .join(Publication, Post.publication_id == Publication.id)
+                .join(Channel, Channel.id == Publication.channel_id)
+                .where(Post.id == post_id, self._visible(None))
+            )
+        ).one_or_none()
+        if row is None:
+            return TelegramActions(channel=None, seller=None)
+        active, contact, channel_id, username, surviving_id = row
+        return TelegramActions.from_listing(
+            peer_id=channel_id,
+            channel=username,
+            message_id=surviving_id,
+            contact=contact if active else None,
+        )
+
     async def get_preview_photo_key(self, post_id: UUID, position: int) -> str | None:
         # Recheck visibility and lot ownership at read time, not just when rendering HTML.
         key = await self.db.scalar(
@@ -286,8 +330,7 @@ class CatalogRepository:
                 ),
             )
             .where(
-                self._visible_channel(),
-                or_(Post.active, _sold_lot()),
+                self._visible(None),
                 Post.id == post_id,
                 PublicationPhoto.position == position,
                 Message.deleted.is_(False),

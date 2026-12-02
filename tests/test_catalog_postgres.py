@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 import pytest
@@ -38,7 +39,12 @@ from worker.schemas.analysis import (
     Sale,
     TextTypeClassification,
 )
-from worker.schemas.catalog import JPEG_START, SOLD_PREVIEW_ROUTE, preview_photo_path
+from worker.schemas.catalog import (
+    JPEG_START,
+    PREVIEW_DETAIL_ROUTE,
+    SOLD_PREVIEW_ROUTE,
+    preview_photo_path,
+)
 from worker.schemas.image import StoredPhoto
 from worker.schemas.messages import MessageSnap
 from worker.scripts import backfill_price_events
@@ -409,8 +415,9 @@ async def test_catalog_visibility_search_prices_sales_pagination_and_photos(db, 
         "Куртка",
     ]
     preview = (await api.get("/api/v1/preview")).json()["items"]
-    assert [row["name"] for row in preview] == [row["name"] for row in products]
-    assert all("seller" not in row and "source_url" not in row for row in preview)
+    assert [row["id"] for row in preview] == [row["id"] for row in products]
+    assert all(not row.keys() & {"name", "seller", "source_url"} for row in preview)
+    assert preview[-1]["category"] == "Верхняя одежда"
     products = await items(
         {
             "q": "КУРТКА test",
@@ -483,8 +490,8 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
             messages, "multiple_clothes", cards=items, clothes_type=None, photos=photos
         )
 
-    async def products(path="/api/v1/products"):
-        response = await api.get(path)
+    async def products():
+        response = await api.get("/api/v1/products")
         assert response.status_code == 200
         return {row["name"]: row for row in response.json()["items"]}
 
@@ -503,13 +510,23 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
         "Пальто": [],
         "Сумка": [(2, "31.jpg"), (6, "35.jpg")],
     }
-    assert album_photos(await products("/api/v1/preview")) == album_photos(before)
+    names = {row["id"]: name for name, row in before.items()}
+
+    async def previews():
+        response = await api.get("/api/v1/preview")
+        assert response.status_code == 200
+        return {names[row["id"]]: row for row in response.json()["items"]}
+
+    assert album_photos(await previews()) == album_photos(before)
 
     jacket = UUID(before["Куртка"]["id"])
+    detail = PREVIEW_DETAIL_ROUTE.format(post_id=jacket)
     original_cover = preview_photo_path(jacket, 1)
     monkeypatch.setenv("CATALOG_PRIVATE_PREVIEW_PHOTOS", "1")
     monkeypatch.delenv("CATALOG_LOOPBACK_ONLY", raising=False)
     assert (await api.get(original_cover)).status_code == 404
+    assert (await api.get(detail)).status_code == 404
+    assert (await api.get(f"{detail}/telegram/seller")).status_code == 404
 
     monkeypatch.setenv("CATALOG_LOOPBACK_ONLY", "1")
     jpeg = JPEG_START + b"demo"
@@ -517,22 +534,40 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
     monkeypatch.setattr("worker.api.read_preview_photo", reader)
     public_base = settings.S3_PUBLIC_BASE_URL
     settings.S3_PUBLIC_BASE_URL = ""
-    private = await products("/api/v1/preview")
+    private = await previews()
     assert private["Куртка"]["photos"] == [
         {"position": pos, "url": preview_photo_path(jacket, pos)} for pos in (1, 4)
     ]
     assert (await products())["Куртка"]["photos"] == []
+    card_detail = await api.get(detail)
+    assert card_detail.status_code == 200 and "demo_contact" not in card_detail.text
+    card_json = card_detail.json()
+    assert card_json["card"] == private["Куртка"]
+    assert card_json["can_contact"] and card_json["can_open_source"]
+    seller = await api.get(f"{detail}/telegram/seller")
+    draft = urlsplit(seller.headers["Location"])
+    assert seller.status_code == 303 and draft.path == "/demo_contact"
+    assert parse_qs(draft.query)["text"][0].endswith("https://t.me/photos/30")
     settings.S3_PUBLIC_BASE_URL = public_base
     response = await api.get(original_cover)
     assert response.status_code == 200 and response.content == jpeg
     assert response.headers["Content-Type"] == "image/jpeg"
     assert response.headers["Cache-Control"] == "no-store"
+    assert (await api.get(original_cover, params={"size": "preview"})).content == jpeg
     assert (await api.get(preview_photo_path(jacket, 2))).status_code == 404
     assert (await api.get(preview_photo_path(jacket, 5))).status_code == 404
     settings.CATALOG_CHANNEL_IDS = []
     assert (await api.get(original_cover)).status_code == 404
+    assert (
+        await api.get(original_cover, params={"size": "preview"})
+    ).status_code == 404
+    assert (await api.get(detail)).status_code == 404
+    assert (await api.get(f"{detail}/telegram/channel")).status_code == 404
     settings.CATALOG_CHANNEL_IDS = [shop.id]
-    reader.assert_called_once_with("fake/30.jpg")
+    assert [call.kwargs for call in reader.call_args_list] == [
+        {"preview": False},
+        {"preview": True},
+    ]
 
     # Compose's panel uses the private service hostname. A direct remote request does not.
     monkeypatch.setenv("CATALOG_TRUST_PANEL_HOST", "1")
@@ -542,7 +577,7 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
     ) as panel:
         assert (await panel.get(f"http://127.0.0.1{original_cover}")).status_code == 404
         assert (await panel.get(original_cover)).status_code == 200
-    reader.assert_called_with("fake/30.jpg")
+    reader.assert_called_with("fake/30.jpg", preview=False)
 
     async with db() as session:
         saved = await PublicationRepository(session).find(shop.id, [30], None)
@@ -571,11 +606,14 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
     }
     assert (await api.get(original_cover)).status_code == 404
     remaining = preview_photo_path(jacket, 3)
-    assert (await products("/api/v1/preview"))["Куртка"]["photos"] == [
-        {"position": 3, "url": remaining}
-    ]
+    assert (await previews())["Куртка"]["photos"] == [{"position": 3, "url": remaining}]
+    source = await api.get(f"{detail}/telegram/channel")
+    assert (
+        source.status_code == 303
+        and source.headers["Location"] == "https://t.me/photos/31"
+    )
     assert (await api.get(remaining)).status_code == 200
-    reader.assert_called_with("fake/33.jpg")
+    reader.assert_called_with("fake/33.jpg", preview=False)
     async with db() as session:
         saved = await PublicationRepository(session).find(shop.id, [31], None)
         assert saved is not None
@@ -589,7 +627,9 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
             photos=None,
         )
     assert (await api.get(remaining)).status_code == 404
-    assert reader.call_count == 3
+    assert (await api.get(detail)).status_code == 404
+    assert (await api.get(f"{detail}/telegram/channel")).status_code == 404
+    assert reader.call_count == 4
 
 
 async def test_sold_preview_is_private_preserves_lots_and_excludes_full_deletions(
@@ -693,8 +733,8 @@ async def test_sold_preview_is_private_preserves_lots_and_excludes_full_deletion
     monkeypatch.delenv("CATALOG_LOOPBACK_ONLY", raising=False)
     assert (await api.get(SOLD_PREVIEW_ROUTE)).status_code == 404
     assert [
-        row["name"] for row in (await api.get("/api/v1/preview")).json()["items"]
-    ] == ["Шарф"]
+        UUID(row["id"]) for row in (await api.get("/api/v1/preview")).json()["items"]
+    ] == [before["Шарф"]]
     products = (await api.get("/api/v1/products")).json()["items"]
     assert [(row["name"], UUID(row["id"])) for row in products] == [
         ("Шарф", before["Шарф"])
@@ -710,10 +750,10 @@ async def test_sold_preview_is_private_preserves_lots_and_excludes_full_deletion
     assert listing.status_code == 200 and listing.headers["Cache-Control"] == "no-store"
     assert listing.json()["has_more"]
     assert [
-        (item["name"], item["status"], item["photos"])
+        (UUID(item["id"]), item["status"], item["photos"])
         for item in listing.json()["items"]
     ] == [
-        ("Куртка", "sold", []),
+        (before["Куртка"], "sold", []),
     ]
 
     monkeypatch.setenv("CATALOG_PRIVATE_PREVIEW_PHOTOS", "1")
@@ -721,6 +761,7 @@ async def test_sold_preview_is_private_preserves_lots_and_excludes_full_deletion
     reader = Mock(return_value=jpeg)
     monkeypatch.setattr("worker.api.read_preview_photo", reader)
     asset = preview_photo_path(before["Куртка"], 1)
+    detail = PREVIEW_DETAIL_ROUTE.format(post_id=before["Куртка"])
     async with AsyncClient(
         transport=ASGITransport(app, client=("172.30.0.5", 12345)),
         base_url="http://api:8000",
@@ -728,10 +769,21 @@ async def test_sold_preview_is_private_preserves_lots_and_excludes_full_deletion
         listing = await panel.get(SOLD_PREVIEW_ROUTE)
         assert listing.status_code == 200 and "demo_contact" not in listing.text
         sold = listing.json()["items"]
-        assert [(item["name"], item["status"]) for item in sold] == [
-            ("Куртка", "sold"),
-            ("Пальто", "sold"),
+        assert [(UUID(item["id"]), item["status"]) for item in sold] == [
+            (before["Куртка"], "sold"),
+            (before["Пальто"], "sold"),
         ]
+        sold_detail = await panel.get(detail)
+        assert sold_detail.status_code == 200
+        assert sold_detail.json() == {
+            "card": sold[0],
+            "can_contact": False,
+            "can_open_source": True,
+        }
+        assert (await panel.get(f"{detail}/telegram/seller")).status_code == 404
+        assert (await panel.get(f"{detail}/telegram/channel")).headers[
+            "Location"
+        ] == "https://t.me/stock/3"
         assert sold[0]["photos"] == [{"position": 1, "url": asset}]
         assert (await panel.get(asset)).content == jpeg
         assert (
@@ -746,7 +798,9 @@ async def test_sold_preview_is_private_preserves_lots_and_excludes_full_deletion
     ) as remote:
         assert (await remote.get(SOLD_PREVIEW_ROUTE)).status_code == 404
         assert (await remote.get(asset)).status_code == 404
-    reader.assert_called_once_with("fake/3.jpg")
+        assert (await remote.get(detail)).status_code == 404
+        assert (await remote.get(f"{detail}/telegram/channel")).status_code == 404
+    reader.assert_called_once_with("fake/3.jpg", preview=False)
 
 
 async def test_price_event_on_a_multi_lot_publication_changes_only_named_lot(db, http):

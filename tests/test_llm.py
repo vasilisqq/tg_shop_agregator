@@ -74,6 +74,15 @@ async def classify(**kwargs):
     )
 
 
+async def test_reasoning_effort_is_only_sent_when_configured(mock_api):
+    replies = [completion({"text_type": "price"}) for _ in range(2)]
+    requests, _ = mock_api(*replies)
+    await classify()
+    await classify(reasoning_effort="minimal")
+    assert "reasoning_effort" not in json.loads(requests[0].content)
+    assert json.loads(requests[1].content)["reasoning_effort"] == "minimal"
+
+
 @pytest.mark.parametrize(
     ("failure", "delay"),
     [
@@ -227,6 +236,7 @@ def vision(monkeypatch):
         "_get_settings",
         lambda: SimpleNamespace(
             VISION_MODEL="test-vision",
+            VISION_REASONING_EFFORT="minimal",
             VISION_BASE_URL="https://vision.invalid/v1",
             VISION_API_KEY=SecretStr("test-vision-key"),
         ),
@@ -260,6 +270,7 @@ async def test_vision_retries_invalid_numbers_and_ids_and_preserves_photo_order(
     assert request.headers["Authorization"] == "Bearer test-vision-key"
     payload = json.loads(request.content)
     assert payload["model"] == "test-vision"
+    assert payload["reasoning_effort"] == "minimal"
     assert payload["response_format"]["json_schema"] == {
         "name": "ImageAnalysis",
         "strict": True,
@@ -323,6 +334,7 @@ async def test_album_vision_uses_fixed_anchor_and_only_visual_hints(mock_api, vi
     (request,) = requests
     payload = json.loads(request.content)
     assert payload["model"] == "test-vision"
+    assert payload["reasoning_effort"] == "minimal"
     assert payload["response_format"]["json_schema"] == {
         "name": "AlbumPhotoAssignments",
         "strict": True,

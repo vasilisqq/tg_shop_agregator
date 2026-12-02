@@ -134,6 +134,7 @@ async def test_price_and_sale_use_distinct_prompts_and_strict_http_schemas(
 ):
     settings = SimpleNamespace(
         LLM_MODEL="configured-extractor",
+        LLM_REASONING_EFFORT=None,
         LLM_BASE_URL="https://extractor.invalid/v1",
         LLM_API_KEY=SecretStr("test-key"),
     )

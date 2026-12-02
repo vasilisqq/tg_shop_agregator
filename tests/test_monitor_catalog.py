@@ -1,6 +1,7 @@
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -10,11 +11,15 @@ from httpx import ASGITransport, AsyncClient, MockTransport
 from worker import monitor_catalog
 from worker.api import app as catalog_api
 from worker.api import catalog_repository
+from worker.catalog_telegram import TelegramActions
 from worker.monitor import create_app
 from worker.schemas.catalog import (
     JPEG_START,
+    PREVIEW_ACTION_ROUTE,
+    PREVIEW_DETAIL_ROUTE,
     SOLD_PREVIEW_ROUTE,
     PreviewCard,
+    PreviewDetail,
     PreviewPage,
     Product,
     ProductPage,
@@ -28,13 +33,13 @@ def _lot(**changes):
     return Product.model_validate(
         {
             "id": uuid4(),
-            "name": "Куртка <модель>",
-            "brand": "Марка",
+            "name": "private_parsed_name_marker",
+            "brand": "Марка <ателье>",
             "description": "private_description_marker",
             "size": ["M", "L"],
             "measures": "Плечи 42 см\nРукав 60 см",
             "seller": "@private_seller_marker",
-            "category": None,
+            "category": {"id": 17, "name": "Куртки", "parent_id": None},
             "base_price": "4.500₽",
             "price": "2.990₽",
             "price_event": {"kind": "absolute", "value": "2.990₽"},
@@ -71,6 +76,7 @@ def repository(monkeypatch):
         _lot(
             name="Рубашка",
             brand="контакт @private_handle_marker",
+            category=None,
             price=None,
             price_event={"kind": "delta", "value": "-300₽"},
             photos=[],
@@ -100,6 +106,7 @@ async def test_preview_api_preserves_display_values_but_omits_private_fields(
         assert reply.status_code == 200 and reply.headers["Cache-Control"] == "no-store"
         assert "private_" not in reply.text
         first, second = reply.json()["items"]
+        assert first["category"] == "Куртки" and "name" not in first
         assert first["price"] == "2.990₽" and first["sales"] == ["-10%"]
         assert first["measures"] == "Плечи 42 см\nРукав 60 см"
         assert [p["position"] for p in first["photos"]] == [1, 4]
@@ -111,7 +118,7 @@ async def test_preview_api_preserves_display_values_but_omits_private_fields(
 
 
 @pytest.mark.asyncio
-async def test_main_panel_shows_latest_cards_without_worker_and_full_catalog_shows_all_lot_photos(
+async def test_main_and_catalog_show_brand_category_and_only_one_cover_per_lot(
     repository, monkeypatch, tmp_path
 ):
     monkeypatch.setattr(
@@ -130,7 +137,7 @@ async def test_main_panel_shows_latest_cards_without_worker_and_full_catalog_sho
         )
         assert '<a href="/catalog">Карточки</a>' in main.text
         assert 'class="card-price">2.990₽' in main.text
-        assert "Куртка &lt;модель&gt;" in main.text and "<модель>" not in main.text
+        assert "Марка &lt;ателье&gt;" in main.text and "Куртки" in main.text
         assert f'src="{_TEST_PHOTOS}/cover.jpg"' in main.text
         assert "back.jpg" not in main.text and "Фото: 2" in main.text
         assert (
@@ -139,8 +146,9 @@ async def test_main_panel_shows_latest_cards_without_worker_and_full_catalog_sho
 
         full = await client.get("/catalog", params={"offset": 12})
         assert full.status_code == 200
-        assert f'src="{_TEST_PHOTOS}/back.jpg"' in full.text
-        assert "Плечи 42 см\nРукав 60 см" in full.text
+        assert full.text.count("<img ") == 1 and "back.jpg" not in full.text
+        assert "Плечи 42 см" not in full.text
+        assert 'class="card-cover" href="/catalog/' in full.text
         assert (
             "Итоговая цена не указана" in full.text and "Изменение: -300₽" in full.text
         )
@@ -177,7 +185,7 @@ async def test_sold_tab_shows_marked_cards_and_preserves_status_in_pagination(
             if request.url.path == SOLD_PREVIEW_ROUTE
             else PreviewPage(items=[], has_more=False)
         )
-        return httpx.Response(200, json=page.model_dump())
+        return httpx.Response(200, json=page.model_dump(mode="json"))
 
     monkeypatch.setattr(
         monitor_catalog,
@@ -191,15 +199,15 @@ async def test_sold_tab_shows_marked_cards_and_preserves_status_in_pagination(
         active = await client.get("/catalog")
         assert '<a href="/catalog" aria-current="page">Активные</a>' in active.text
         assert '<a href="/catalog?status=sold">Проданные</a>' in active.text
-        assert "Куртка" not in active.text
+        assert "Куртки" not in active.text
 
         page = await client.get("/catalog", params={"status": "sold", "offset": 12})
         assert page.status_code == 200
         assert 'href="/catalog?status=sold" aria-current="page"' in page.text
         assert 'class="card-chip card-sold">Продано</span>' in page.text
-        assert "Куртка &lt;модель&gt;" in page.text
+        assert "Марка &lt;ателье&gt;" in page.text and "Куртки" in page.text
         assert 'class="card-price">2.990₽' in page.text
-        assert f'src="{photo}"' in page.text
+        assert f'src="{photo}?size=preview"' in page.text
         assert "img-src 'self'" in page.headers["Content-Security-Policy"]
         assert "Акция" not in page.text and "private_" not in page.text
         assert 'href="/catalog?status=sold&amp;offset=0"' in page.text
@@ -281,7 +289,7 @@ async def test_panel_relays_private_photos_at_its_own_origin(tmp_path, monkeypat
             return httpx.Response(
                 200, content=jpeg, headers={"Content-Type": "image/jpeg"}
             )
-        return httpx.Response(200, json=page.model_dump())
+        return httpx.Response(200, json=page.model_dump(mode="json"))
 
     monkeypatch.setattr(
         monitor_catalog,
@@ -293,18 +301,141 @@ async def test_panel_relays_private_photos_at_its_own_origin(tmp_path, monkeypat
         transport=ASGITransport(panel), base_url="http://127.0.0.1"
     ) as client:
         main = await client.get("/")
-        assert f'src="{asset}"' in main.text
+        assert f'src="{asset}?size=preview"' in main.text
         assert "img-src 'self'" in main.headers["Content-Security-Policy"]
         assert 'http-equiv="refresh"' not in main.text
         image = await client.get(asset, params={"ignored": "demo"})
         assert image.status_code == 200 and image.content == jpeg
         assert image.headers["Content-Type"] == "image/jpeg"
         assert image.headers["Cache-Control"] == "no-store"
+        assert (await client.get(asset, params={"size": "preview"})).content == jpeg
         assert (await client.get(f"{asset}23456789012")).status_code == 404
     assert requests == [
         httpx.URL("http://api:8000/api/v1/preview?limit=6&offset=0"),
         httpx.URL(f"http://api:8000{asset}"),
+        httpx.URL(f"http://api:8000{asset}?size=preview"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_card_has_full_details_one_initial_photo_and_only_private_telegram_actions(
+    tmp_path, monkeypatch
+):
+    post_id = uuid4()
+    asset = preview_photo_path(post_id, 1)
+    other = preview_photo_path(post_id, 3)
+    lot = _lot(
+        id=post_id,
+        photos=[{"position": 1, "url": asset}, {"position": 3, "url": other}],
+    )
+    targets = TelegramActions.from_listing(
+        peer_id=-1000000000042,
+        channel="private_source_marker",
+        message_id=41,
+        contact=lot.seller,
+    )
+    detail = PreviewDetail(
+        card=PreviewCard.from_product(lot), can_contact=True, can_open_source=True
+    )
+    requests = []
+
+    def mock(request):
+        requests.append(request.url)
+        if request.url.path == PREVIEW_DETAIL_ROUTE.format(post_id=post_id):
+            return httpx.Response(200, json=detail.model_dump(mode="json"))
+        for action, target in (
+            ("seller", targets.seller),
+            ("channel", targets.channel),
+        ):
+            if request.url.path == PREVIEW_ACTION_ROUTE.format(
+                post_id=post_id, action=action
+            ):
+                return httpx.Response(303, headers={"Location": target})
+        return httpx.Response(404, text="private_upstream_error")
+
+    monkeypatch.setattr(
+        monitor_catalog,
+        "AsyncClient",
+        partial(AsyncClient, transport=MockTransport(mock)),
+    )
+    panel = create_app(tmp_path / "worker.json", "http://api:8000")
+    route = f"/catalog/{post_id}"
+    async with AsyncClient(
+        transport=ASGITransport(panel), base_url="http://localhost"
+    ) as client:
+        reply = await client.get(route)
+        assert reply.status_code == 200 and "private_" not in reply.text
+        assert "Куртки" in reply.text and "<h1>Марка &lt;ателье&gt;</h1>" in reply.text
+        assert "Плечи 42 см\nРукав 60 см" in reply.text
+        assert "2.990₽" in reply.text and "Акция -10%" in reply.text
+        assert reply.text.count("<img ") == 1
+        assert f'src="{asset}?size=preview"' in reply.text
+        assert f'data-preview="{other}?size=preview"' in reply.text
+        assert (
+            f'href="{route}/telegram/seller"' in reply.text
+            and "Написать продавцу" in reply.text
+        )
+        assert (
+            f'href="{route}/telegram/channel"' in reply.text
+            and "Посмотреть в канале" in reply.text
+        )
+        assert "img-src 'self'" in reply.headers["Content-Security-Policy"]
+
+        seller = await client.get(f"{route}/telegram/seller")
+        draft = urlsplit(seller.headers["Location"])
+        assert (
+            seller.status_code == 303
+            and seller.headers["Referrer-Policy"] == "no-referrer"
+        )
+        assert draft.netloc == "t.me" and draft.path == "/private_seller_marker"
+        assert parse_qs(draft.query) == {
+            "text": [
+                "Здравствуйте! Объявление ещё актуально?\nhttps://t.me/private_source_marker/41"
+            ]
+        }
+        channel = await client.get(f"{route}/telegram/channel")
+        assert (
+            channel.status_code == 303
+            and channel.headers["Location"] == targets.channel
+        )
+        assert (await client.get(f"/catalog/{uuid4()}")).status_code == 404
+    assert all(request.host == "api" for request in requests)
+
+
+@pytest.mark.asyncio
+async def test_sold_detail_hides_seller_and_panel_rechecks_the_redirect(
+    tmp_path, monkeypatch
+):
+    card = PreviewCard.from_product(_lot(photos=[]), status="sold")
+    detail = PreviewDetail(card=card, can_contact=False, can_open_source=True)
+
+    def mock(request):
+        if request.url.path == PREVIEW_DETAIL_ROUTE.format(post_id=card.id):
+            return httpx.Response(200, json=detail.model_dump(mode="json"))
+        return httpx.Response(
+            303, headers={"Location": "https://t.me.evil.invalid/shop/42"}
+        )
+
+    monkeypatch.setattr(
+        monitor_catalog,
+        "AsyncClient",
+        partial(AsyncClient, transport=MockTransport(mock)),
+    )
+    panel = create_app(tmp_path / "worker.json", "http://api:8000")
+    async with AsyncClient(
+        transport=ASGITransport(panel), base_url="http://localhost"
+    ) as client:
+        route = f"/catalog/{card.id}"
+        reply = await client.get(route)
+        assert (
+            reply.status_code == 200
+            and "Продано" in reply.text
+            and "Нет фото" in reply.text
+        )
+        assert "Написать продавцу" not in reply.text
+        redirect = await client.get(f"{route}/telegram/channel")
+        assert redirect.status_code == 404 and "Location" not in redirect.headers
+        assert "evil.invalid" not in redirect.text
 
 
 @pytest.mark.asyncio

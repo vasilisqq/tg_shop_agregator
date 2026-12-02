@@ -3,6 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 from botocore.exceptions import ClientError
+from PIL import Image
 
 from worker import preview_storage
 from worker.schemas.catalog import JPEG_START, PREVIEW_PHOTO_MAX_BYTES
@@ -12,6 +13,7 @@ from worker.schemas.catalog import JPEG_START, PREVIEW_PHOTO_MAX_BYTES
 def s3(monkeypatch):
     client = Mock()
     monkeypatch.setattr(preview_storage, "_reader", lambda: (client, "demo-bucket"))
+    monkeypatch.setattr(preview_storage, "_PHOTOS", preview_storage._PhotoCache())
     return client
 
 
@@ -46,4 +48,63 @@ def test_s3_error_result_and_logs_do_not_include_raw_provider_message(s3, caplog
     with caplog.at_level("WARNING", logger="worker.preview_storage"):
         assert preview_storage.read_preview_photo("private_object_marker/1.jpg") is None
     assert "error_type=ClientError" in caplog.text
+    assert "reason=not_found" in caplog.text
     assert "private_" not in caplog.text
+
+
+def test_private_preview_jpeg_is_smaller_oriented_and_reuses_the_original(s3):
+    exif = Image.Exif()
+    exif[274] = 6  # Rotate clockwise.
+    with Image.effect_noise((2400, 1200), 50) as image, BytesIO() as output:
+        image.save(output, "JPEG", exif=exif)
+        original = output.getvalue()
+    s3.get_object.return_value = {
+        "Body": BytesIO(original),
+        "ContentLength": len(original),
+    }
+
+    key = "example/2.jpg"
+    preview = preview_storage.read_preview_photo(key, preview=True)
+    assert preview is not None and len(preview) < len(original) / 4
+    with Image.open(BytesIO(preview)) as thumb:
+        assert thumb.format == "JPEG" and thumb.size == (384, 768)
+        assert 274 not in thumb.getexif()
+    assert preview_storage.read_preview_photo(key, preview=True) == preview
+    assert preview_storage.read_preview_photo(key) == original
+    s3.get_object.assert_called_once_with(Bucket="demo-bucket", Key=key)
+
+
+def test_corrupt_preview_and_access_errors_are_not_cached(s3, caplog):
+    corrupt = JPEG_START + b"not a decodable JPEG"
+    s3.get_object.side_effect = [
+        {"Body": BytesIO(corrupt), "ContentLength": len(corrupt)},
+        ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "private_marker"}},
+            "GetObject",
+        ),
+    ]
+    with caplog.at_level("WARNING", logger="worker.preview_storage"):
+        for _ in range(2):
+            assert (
+                preview_storage.read_preview_photo("example/3.jpg", preview=True)
+                is None
+            )
+    assert s3.get_object.call_count == 2
+    assert (
+        "reason=invalid_jpeg" in caplog.text and "reason=access_denied" in caplog.text
+    )
+    assert "private_marker" not in caplog.text
+
+
+def test_photo_cache_is_bounded_and_entries_expire(monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(preview_storage, "monotonic", lambda: now)
+    cache = preview_storage._PhotoCache(max_bytes=8, ttl=2)
+    cache.put(("one", False), b"1234")
+    cache.put(("two", False), b"5678")
+    assert cache.get(("one", False)) == b"1234"
+    cache.put(("three", True), b"abcd")
+    assert cache.get(("two", False)) is None
+    assert cache.get(("three", True)) == b"abcd"
+    now = 103.0
+    assert cache.get(("one", False)) is None and cache.get(("three", True)) is None

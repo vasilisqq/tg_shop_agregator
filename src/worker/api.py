@@ -8,7 +8,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
@@ -25,12 +25,18 @@ from worker.observability import (
 from worker.preview_storage import read_preview_photo
 from worker.repositories.catalog_repo import CatalogRepository
 from worker.schemas.catalog import (
+    PREVIEW_ACTION_ROUTE,
+    PREVIEW_DETAIL_ROUTE,
     PREVIEW_LIMIT,
     PREVIEW_PHOTO_ROUTE,
     PREVIEW_ROUTE,
     SOLD_PREVIEW_ROUTE,
     CatalogCategory,
+    PreviewAction,
+    PreviewCard,
+    PreviewDetail,
     PreviewPage,
+    PreviewPhotoSize,
     Product,
     ProductPage,
     ProductQuery,
@@ -40,6 +46,7 @@ from worker.settings import catalog_settings
 
 log = EventLogger(__name__)
 _HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"})
+_PREVIEW_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 
 
 class CatalogRequestLog:
@@ -270,8 +277,50 @@ async def sold_preview_products(
     return PreviewPage.from_products(page, status="sold")
 
 
+def _preview_not_found() -> HTTPException:
+    return HTTPException(status_code=404, detail="Not found", headers=_PREVIEW_HEADERS)
+
+
+@app.get(PREVIEW_DETAIL_ROUTE, include_in_schema=False)
+async def preview_product(
+    post_id: UUID, request: Request, response: Response
+) -> PreviewDetail:
+    if not _private_panel_access(request):
+        raise _preview_not_found()
+    async with _catalog_snapshot() as catalog:
+        found = await catalog.get_preview_product(
+            post_id, private_photos=_private_preview_enabled(request)
+        )
+        if found is None:
+            raise _preview_not_found()
+        product, status = found
+        actions = await catalog.get_preview_actions(post_id)
+    response.headers.update(_PREVIEW_HEADERS)
+    return PreviewDetail(
+        card=PreviewCard.from_product(product, status=status),
+        can_contact=actions.seller is not None,
+        can_open_source=actions.channel is not None,
+    )
+
+
+@app.get(PREVIEW_ACTION_ROUTE, include_in_schema=False)
+async def preview_telegram(
+    post_id: UUID, action: PreviewAction, request: Request
+) -> Response:
+    if not _private_panel_access(request):
+        raise _preview_not_found()
+    async with _catalog_snapshot() as catalog:
+        actions = await catalog.get_preview_actions(post_id)
+    target = actions.seller if action == "seller" else actions.channel
+    if target is None:
+        raise _preview_not_found()
+    return RedirectResponse(target, status_code=303, headers=_PREVIEW_HEADERS)
+
+
 @app.get(PREVIEW_PHOTO_ROUTE, include_in_schema=False)
-async def preview_photo(request: Request) -> Response:
+async def preview_photo(
+    request: Request, size: PreviewPhotoSize = "original"
+) -> Response:
     headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
     ref = parse_preview_photo_path(request.url.path)
     if ref is None or not _private_preview_enabled(request):
@@ -281,7 +330,7 @@ async def preview_photo(request: Request) -> Response:
     if key is None:
         return Response(status_code=404, headers=headers)
     # Release the read-only DB snapshot before the bounded network call to S3.
-    image = await run_in_threadpool(read_preview_photo, key)
+    image = await run_in_threadpool(read_preview_photo, key, preview=size == "preview")
     if image is None:
         return Response(status_code=502, headers=headers)
     return Response(image, media_type="image/jpeg", headers=headers)
