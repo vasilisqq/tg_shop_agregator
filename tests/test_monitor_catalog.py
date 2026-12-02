@@ -82,6 +82,8 @@ def repository(monkeypatch):
             category=None,
             price=None,
             price_event={"kind": "delta", "value": "-300₽"},
+            size=None,
+            sales=[],
             photos=[],
         ),
     ]
@@ -149,6 +151,9 @@ async def test_main_and_catalog_show_brand_category_and_only_one_cover_per_lot(
         assert '<a href="/catalog">Карточки</a>' in main.text
         assert 'class="card-price">2.990₽' in main.text
         assert "Марка &lt;ателье&gt;" in main.text and "Куртки" in main.text
+        assert main.text.count('<p class="card-chips">') == 1
+        assert '<p class="card-chips"><span class="card-chip">M</span>' in main.text
+        assert '<span class="card-chip card-sale">Акция -10%</span>' in main.text
         assert f'src="{_TEST_PHOTOS}/cover.jpg"' in main.text
         assert "back.jpg" not in main.text and "Фото:" not in main.text
         assert (
@@ -193,7 +198,13 @@ async def test_main_and_catalog_show_brand_category_and_only_one_cover_per_lot(
 def test_category_keeps_its_style_with_or_without_brand(brand, has_category, title):
     category = {"id": 17, "name": "Тип <одежды>", "parent_id": None}
     card = PreviewCard.from_product(
-        _lot(brand=brand, category=category if has_category else None, photos=[])
+        _lot(
+            brand=brand,
+            category=category if has_category else None,
+            size=None,
+            sales=[],
+            photos=[],
+        )
     )
     gallery, _ = monitor_catalog.render_gallery(
         PreviewPage(items=[card], has_more=False), configured=True
@@ -210,6 +221,7 @@ def test_category_keeps_its_style_with_or_without_brand(brand, has_category, tit
     if title:
         heading += f'<span class="lot-title">{title}</span>'
     assert f'<a class="card-heading" href="/catalog/{card.id}">{heading}</a>' in gallery
+    assert '</h3><p class="card-price">2.990₽</p></div></article>' in gallery
     assert f"<h1>{heading}</h1>" in detail
     assert "private_" not in gallery + detail
 

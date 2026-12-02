@@ -53,7 +53,7 @@ CARD_STYLES = """
     --card-muted: light-dark(#505d71, #acbbcf);
     --action-primary: #1d54c5;
   }
-  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr)); gap: 1rem; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr)); gap: 1rem; align-items: start; }
   .card, .lot-info { border: 1px solid var(--card-border); border-radius: 1rem; background: var(--card-surface); min-width: 0; }
   .card { overflow: hidden; }
   .card-cover, .detail-cover {
@@ -63,20 +63,21 @@ CARD_STYLES = """
   .card-cover { aspect-ratio: 4 / 5; }
   .card-cover img, .detail-cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
   .card-cover:focus-visible { outline-offset: -4px; }
-  .card-body { padding: 1rem; overflow-wrap: anywhere; }
-  .card-body h3, .card-body p { margin: 0 0 .55rem; }
+  .card-body { display: grid; gap: .35rem; padding: 1rem; overflow-wrap: anywhere; }
+  .card-body h3, .card-body p { margin: 0; }
   .card-heading {
-    display: grid; grid-template-rows: minmax(1.25rem, auto) minmax(1lh, auto); gap: .25rem;
+    display: grid; gap: .2rem;
     color: inherit; text-decoration: none; text-underline-offset: .2em;
   }
-  .card-heading .lot-label { grid-row: 1; }
-  .card-heading .lot-title { grid-row: 2; text-decoration: underline; }
+  .card-heading .lot-title { text-decoration: underline; }
   .card-heading:is(:hover, :focus-visible) .lot-label { text-decoration: underline; }
   .card-meta { font-size: .875rem; color: var(--card-muted); }
   .lot-label { display: block; font-weight: 400; line-height: 1.4; }
   .lot-title { display: block; }
   .card-price { font-size: 1.25rem; font-weight: 700; white-space: pre-wrap; }
   .card-chip { display: inline-block; padding: .2rem .65rem; border-radius: 1rem; background: var(--card-image); margin: 0 .25rem .25rem 0; }
+  .card-chips { display: flex; flex-wrap: wrap; gap: .25rem; }
+  .card-body .card-chip { margin: 0; }
   .card-sale { background: #21865230; }
   .card-sold { background: #c46c1644; font-weight: 700; }
   .gallery-pages { margin-top: 1rem; }
@@ -427,7 +428,7 @@ def _card(
         else '<span class="card-meta">Нет фото</span>'
     )
     sizes, sales = _size_chips(card), _sale_chips(card)
-    chips = f"<p>{sizes}{sales}</p>" if sizes or sales else ""
+    chips = f'<p class="card-chips">{sizes}{sales}</p>' if sizes or sales else ""
     return (
         f'<article class="card"><a class="card-cover" href="{href}" '
         f'aria-label="Открыть карточку: {_title(card)}">{cover}</a>'
