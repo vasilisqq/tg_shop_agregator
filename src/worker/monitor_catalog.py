@@ -65,8 +65,16 @@ CARD_STYLES = """
   .card-cover:focus-visible { outline-offset: -4px; }
   .card-body { padding: 1rem; overflow-wrap: anywhere; }
   .card-body h3, .card-body p { margin: 0 0 .55rem; }
-  .card-body a { color: inherit; text-underline-offset: .2em; }
+  .card-heading {
+    display: grid; grid-template-rows: minmax(1.25rem, auto) minmax(1lh, auto); gap: .25rem;
+    color: inherit; text-decoration: none; text-underline-offset: .2em;
+  }
+  .card-heading .lot-label { grid-row: 1; }
+  .card-heading .lot-title { grid-row: 2; text-decoration: underline; }
+  .card-heading:is(:hover, :focus-visible) .lot-label { text-decoration: underline; }
   .card-meta { font-size: .875rem; color: var(--card-muted); }
+  .lot-label { display: block; font-weight: 400; line-height: 1.4; }
+  .lot-title { display: block; }
   .card-price { font-size: 1.25rem; font-weight: 700; white-space: pre-wrap; }
   .card-chip { display: inline-block; padding: .2rem .65rem; border-radius: 1rem; background: var(--card-image); margin: 0 .25rem .25rem 0; }
   .card-sale { background: #21865230; }
@@ -87,8 +95,8 @@ CARD_STYLES = """
   .photo-step[aria-current="true"] { background: var(--action-primary); color: #fff; border-color: var(--action-primary); }
   .lot-info { padding: clamp(1.15rem, 3vw, 2rem); overflow-wrap: anywhere; }
   .lot-info h1 { font-size: clamp(1.65rem, 4vw, 2.5rem); line-height: 1.1; margin: .25rem 0 .9rem; }
+  .lot-info .lot-label + .lot-title { margin-top: .25rem; }
   .lot-info .card-price { font-size: clamp(1.5rem, 3vw, 2rem); margin: 1rem 0 .3rem; }
-  .lot-label { margin: 0; }
   .lot-specs { border-top: 1px solid var(--card-border); margin-top: 1rem; }
   .lot-specs h2 { font-size: 1rem; margin: 1rem 0 .45rem; }
   .lot-specs p { margin: 0; white-space: pre-wrap; }
@@ -333,12 +341,18 @@ def _title(card: PreviewCard) -> str:
     return escape(card.brand or card.category or "Объявление")
 
 
-def _category(card: PreviewCard) -> str:
-    return (
-        f'<p class="card-meta lot-label">{escape(card.category)}</p>'
-        if card.brand and card.category
+def _lot_heading(card: PreviewCard) -> str:
+    category = (
+        f'<span class="card-meta lot-label">{escape(card.category)}</span>'
+        if card.category
         else ""
     )
+    title = (
+        f'<span class="lot-title">{_title(card)}</span>'
+        if card.brand or not card.category
+        else ""
+    )
+    return category + title
 
 
 def _photos(card: PreviewCard) -> list[tuple[str, str]]:
@@ -405,7 +419,6 @@ def _card(
     href = CARD_DETAIL_ROUTE.format(post_id=card.id)
     if channel_id is not None:
         href += f"?channel_id={channel_id}"
-    title = _title(card)
     if photos:
         origins.add(photos[0][1])
     cover = (
@@ -413,14 +426,13 @@ def _card(
         if photos
         else '<span class="card-meta">Нет фото</span>'
     )
-    count = f'<p class="card-meta">Фото: {len(photos)}</p>' if len(photos) > 1 else ""
     sizes, sales = _size_chips(card), _sale_chips(card)
     chips = f"<p>{sizes}{sales}</p>" if sizes or sales else ""
     return (
         f'<article class="card"><a class="card-cover" href="{href}" '
-        f'aria-label="Открыть карточку: {title}">{cover}</a>'
-        f'<div class="card-body">{_category(card)}<h3><a href="{href}">{title}</a></h3>'
-        f"{_badge(card)}{_price(card)}{chips}{count}</div></article>"
+        f'aria-label="Открыть карточку: {_title(card)}">{cover}</a>'
+        f'<div class="card-body"><h3><a class="card-heading" href="{href}">{_lot_heading(card)}</a></h3>'
+        f"{_badge(card)}{_price(card)}{chips}</div></article>"
     )
 
 
@@ -482,7 +494,6 @@ def render_card_detail(
 ) -> tuple[str, set[str]]:
     card = detail.card
     photos = _photos(card)
-    title = _title(card)
     back = _catalog_href(card.status, channel_id)
     sizes = _size_chips(card)
     sales = _sale_chips(card)
@@ -514,7 +525,7 @@ def render_card_detail(
     content = (
         f'<article class="lot-detail"><a class="lot-back" href="{back}">← К карточкам</a>'
         f'<div class="lot-layout">{_detail_gallery(photos)}<section class="lot-info">'
-        f"{_category(card)}<h1>{title}</h1>{_badge(card)}{_price(card)}{sale_badges}{actions}{measurements}"
+        f"<h1>{_lot_heading(card)}</h1>{_badge(card)}{_price(card)}{sale_badges}{actions}{measurements}"
         "</section></div></article>"
     )
     return content, {origin for _, origin in photos}

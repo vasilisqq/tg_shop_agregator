@@ -150,7 +150,7 @@ async def test_main_and_catalog_show_brand_category_and_only_one_cover_per_lot(
         assert 'class="card-price">2.990₽' in main.text
         assert "Марка &lt;ателье&gt;" in main.text and "Куртки" in main.text
         assert f'src="{_TEST_PHOTOS}/cover.jpg"' in main.text
-        assert "back.jpg" not in main.text and "Фото: 2" in main.text
+        assert "back.jpg" not in main.text and "Фото:" not in main.text
         assert (
             "img-src https://photos.invalid" in main.headers["Content-Security-Policy"]
         )
@@ -158,6 +158,7 @@ async def test_main_and_catalog_show_brand_category_and_only_one_cover_per_lot(
         full = await client.get("/catalog", params={"offset": 12})
         assert full.status_code == 200
         assert full.text.count("<img ") == 1 and "back.jpg" not in full.text
+        assert "Фото:" not in full.text
         assert "Плечи 42 см" not in full.text
         assert 'class="card-cover" href="/catalog/' in full.text
         assert (
@@ -177,6 +178,40 @@ async def test_main_and_catalog_show_brand_category_and_only_one_cover_per_lot(
         (call.args[0].limit, call.args[0].offset)
         for call in repository.list_products.await_args_list
     ] == [(6, 0), (12, 12)]
+
+
+@pytest.mark.parametrize(
+    ("brand", "has_category", "title"),
+    [
+        ("Марка <ателье>", True, "Марка &lt;ателье&gt;"),
+        (None, True, None),
+        ("@private_handle_marker", True, None),
+        ("Марка <ателье>", False, "Марка &lt;ателье&gt;"),
+        (None, False, "Объявление"),
+    ],
+)
+def test_category_keeps_its_style_with_or_without_brand(brand, has_category, title):
+    category = {"id": 17, "name": "Тип <одежды>", "parent_id": None}
+    card = PreviewCard.from_product(
+        _lot(brand=brand, category=category if has_category else None, photos=[])
+    )
+    gallery, _ = monitor_catalog.render_gallery(
+        PreviewPage(items=[card], has_more=False), configured=True
+    )
+    detail, _ = monitor_catalog.render_card_detail(
+        PreviewDetail(card=card, can_contact=False, can_open_source=False)
+    )
+
+    heading = (
+        '<span class="card-meta lot-label">Тип &lt;одежды&gt;</span>'
+        if has_category
+        else ""
+    )
+    if title:
+        heading += f'<span class="lot-title">{title}</span>'
+    assert f'<a class="card-heading" href="/catalog/{card.id}">{heading}</a>' in gallery
+    assert f"<h1>{heading}</h1>" in detail
+    assert "private_" not in gallery + detail
 
 
 @pytest.mark.asyncio
@@ -513,12 +548,13 @@ async def test_card_has_full_details_one_initial_photo_and_only_private_telegram
     ) as client:
         reply = await client.get(route)
         assert reply.status_code == 200 and "private_" not in reply.text
-        assert "Куртки" in reply.text and "<h1>Марка &lt;ателье&gt;</h1>" in reply.text
+        assert "Куртки" in reply.text and "Марка &lt;ателье&gt;" in reply.text
         assert "Плечи 42 см\nРукав 60 см" in reply.text
         assert "2.990₽" in reply.text and "Акция -10%" in reply.text
         assert reply.text.count("<img ") == 1
         assert f'src="{asset}?size=preview"' in reply.text
         assert f'data-preview="{other}?size=preview"' in reply.text
+        assert 'aria-label="Фото 2"' in reply.text
         assert (
             f'href="{route}/telegram/seller"' in reply.text
             and "Написать продавцу" in reply.text
