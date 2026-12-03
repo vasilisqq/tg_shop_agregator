@@ -103,7 +103,7 @@ CARD_STYLES = """
   button.detail-cover { inline-size: 100%; border: 0; padding: 0; font: inherit; cursor: zoom-in; }
   button.detail-cover:focus-visible { outline-offset: -3px; }
   [data-photo-swipe] { touch-action: pan-y pinch-zoom; user-select: none; }
-  [data-photo-swipe] img { pointer-events: none; }
+  .photo-frame { position: absolute; inset: 0; pointer-events: none; }
   .photo-control, .photo-expand, .photo-count {
     position: absolute; color: #fff; background: #101622ed; border-radius: .7rem;
   }
@@ -133,6 +133,7 @@ CARD_STYLES = """
     position: absolute; inset: 0; display: grid; place-items: center; text-align: center; touch-action: pinch-zoom;
   }
   .photo-viewer-stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  .photo-viewer-stage [data-photo-error] { position: relative; padding: .3rem .65rem; border-radius: .6rem; background: #101622ed; }
   .lot-info { padding: clamp(1.15rem, 3vw, 2rem); overflow-wrap: anywhere; }
   .lot-info h1 { font-size: clamp(1.65rem, 4vw, 2.5rem); line-height: 1.1; margin: .25rem 0 .9rem; }
   .lot-info .lot-label + .lot-title { margin-top: .25rem; }
@@ -154,28 +155,19 @@ CARD_STYLES = """
 
 PHOTO_SCRIPT = """
 (() => {
-  const selector = "img[data-card-photo]";
-  function setPhotoState(image, state) {
-    const stage = image.parentElement;
-    image.hidden = state !== "ready";
-    stage.querySelector("[data-photo-error]").hidden = state !== "error";
-    const loading = stage.querySelector("[data-photo-loading]");
-    if (loading) loading.hidden = state !== "loading";
-    const retry = stage.parentElement.querySelector("[data-photo-retry]");
-    if (retry) retry.hidden = state !== "error";
+  const coverSelector = ".card-cover img[data-card-photo]";
+  function setCoverError(image, failed) {
+    image.hidden = failed;
+    image.parentElement.querySelector("[data-photo-error]").hidden = !failed;
   }
   document.addEventListener("error", event => {
-    if (event.target.matches?.(selector) && event.target.hasAttribute("src")) {
-      setPhotoState(event.target, "error");
-    }
+    if (event.target.matches?.(coverSelector)) setCoverError(event.target, true);
   }, true);
   document.addEventListener("load", event => {
-    if (event.target.matches?.(selector)) setPhotoState(event.target, "ready");
+    if (event.target.matches?.(coverSelector)) setCoverError(event.target, false);
   }, true);
-  for (const image of document.querySelectorAll(selector)) {
-    if (image.hasAttribute("src") && image.complete && !image.naturalWidth) {
-      setPhotoState(image, "error");
-    }
+  for (const image of document.querySelectorAll(coverSelector)) {
+    if (image.complete && !image.naturalWidth) setCoverError(image, true);
   }
 
   function bindSwipe(stage, move) {
@@ -212,61 +204,149 @@ PHOTO_SCRIPT = """
   const carousel = gallery.querySelector(".photo-carousel");
   const dialog = gallery.querySelector(".photo-viewer");
   const entries = gallery.querySelector("template").content.querySelectorAll("[data-original]");
-  const open = carousel.querySelector("[data-photo-swipe]");
-  const close = dialog.querySelector(".photo-close");
+  const photos = Array.from(entries, (entry, n) => ({
+    original: entry.dataset.original,
+    preview: entry.dataset.preview,
+    alt: `Фото ${n + 1} из ${entries.length}`,
+    image: null,
+  }));
+  const [inline, fullscreen] = [carousel, dialog].map(container => ({
+    container,
+    stage: container.querySelector("[data-photo-swipe]"),
+    frame: container.querySelector(".photo-frame"),
+    count: container.querySelector(".photo-count"),
+    error: container.querySelector("[data-photo-error]"),
+    loading: container.querySelector("[data-photo-loading]"),
+    retry: container.querySelector("[data-photo-retry]"),
+  }));
+  const opener = inline.stage;
+  const closer = dialog.querySelector(".photo-close");
+  const maxPendingPreviews = 3;
   let index = 0;
+  let pending = 0;
+  let originalImage = null;
 
-  function showPhoto(view, retry = false) {
-    const photo = entries[index].dataset;
-    const url = view === dialog ? photo.original : photo.preview;
-    const count = view.querySelector(".photo-count");
-    if (count) count.textContent = `${index + 1} / ${entries.length}`;
-    const alt = `Фото ${index + 1} из ${entries.length}`;
-    const previous = view.querySelector(selector);
-    if (!retry && previous.getAttribute("src") === url) {
-      previous.alt = alt;
-      return;
-    }
-    // Replace the node so a slow response for the previous slide cannot appear in this one.
+  function requestImage(url, alt, priority) {
     const image = new Image();
-    image.dataset.cardPhoto = "";
     image.decoding = "async";
+    image.fetchPriority = priority;
     image.alt = alt;
-    previous.replaceWith(image);
-    setPhotoState(image, "loading");
     image.src = url;
+    return image;
+  }
+
+  function whenSettled(image) {
+    if (image.complete) return Promise.resolve();
+    return new Promise(resolve => {
+      image.onload = image.onerror = () => {
+        image.onload = image.onerror = null;
+        resolve();
+      };
+    });
+  }
+
+  function photoState(image) {
+    if (!image?.complete) return "loading";
+    return image.naturalWidth ? "ready" : "error";
+  }
+
+  function paint() {
+    const view = dialog.open ? fullscreen : inline;
+    const preview = photos[index].image;
+    const original = dialog.open ? originalImage : null;
+    const previewState = photoState(preview);
+    const originalState = original ? photoState(original) : null;
+    const useOriginal = originalState === "ready";
+    const shown = useOriginal ? original : preview;
+    const state = originalState ?? previewState;
+    if (shown) shown.hidden = !useOriginal && previewState !== "ready";
+    if (view.frame.firstElementChild !== shown) {
+      if (shown) view.frame.replaceChildren(shown);
+      else view.frame.replaceChildren();
+    }
+    const count = `${index + 1} / ${photos.length}`;
+    if (view.count && view.count.textContent !== count) view.count.textContent = count;
+    view.loading.hidden = state !== "loading" || previewState === "ready";
+    view.error.hidden = view.retry.hidden = state !== "error";
+    if (!view.error.hidden && view === fullscreen) {
+      view.error.textContent = original ? "Оригинал не загрузился" : "Фото не загрузилось";
+    }
+  }
+
+  async function retainPreview(photo, image) {
+    // Keep the actual image for this page; assigning its URL again may refetch a no-store JPEG.
+    photo.image = image;
+    pending += 1;
+    await whenSettled(image);
+    pending -= 1;
+    if (photo === photos[index]) paint();
+    preload();
+  }
+
+  function preload() {
+    const current = photos[index];
+    while (pending < maxPendingPreviews) {
+      const next = current.image ? photos.find(photo => !photo.image) : current;
+      if (!next) return;
+      const priority = next === current ? "high" : "low";
+      retainPreview(next, requestImage(next.preview, next.alt, priority));
+    }
+  }
+
+  function discardOriginal() {
+    originalImage?.removeAttribute("src");
+    originalImage = null;
+  }
+
+  function showSelection(retry = false) {
+    const photo = photos[index];
+    discardOriginal();
+    if (dialog.open && photo.original !== photo.preview) {
+      const image = originalImage = requestImage(photo.original, photo.alt, "high");
+      whenSettled(image).then(() => {
+        if (originalImage === image && dialog.open) paint();
+      });
+    } else if (retry && photoState(photo.image) === "error") {
+      photo.image = null;
+    }
+    preload();
+    paint();
   }
 
   function move(step) {
-    if (entries.length < 2) return;
-    index = (index + step + entries.length) % entries.length;
-    showPhoto(dialog.open ? dialog : carousel);
+    if (photos.length < 2) return;
+    index = (index + step + photos.length) % photos.length;
+    showSelection();
   }
 
-  const initial = carousel.querySelector(selector);
-  if (!initial.complete) setPhotoState(initial, "loading");
-  open.addEventListener("click", () => {
+  const initial = inline.frame.querySelector("img");
+  initial.alt = photos[0].alt;
+  retainPreview(photos[0], initial);
+  preload();
+  paint();
+  opener.addEventListener("click", () => {
     dialog.showModal();
-    showPhoto(dialog);
+    showSelection();
   });
-  close.addEventListener("click", () => dialog.close());
+  closer.addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => {
     if (dialog.open) return;
-    dialog.querySelector(selector).removeAttribute("src");
-    showPhoto(carousel);
-    open.focus({preventScroll: true});
+    discardOriginal();
+    fullscreen.frame.replaceChildren();
+    paint();
+    opener.focus({preventScroll: true});
   });
-  for (const view of [carousel, dialog]) {
-    view.querySelector(".photo-prev")?.addEventListener("click", () => move(-1));
-    view.querySelector(".photo-next")?.addEventListener("click", () => move(1));
-    view.querySelector("[data-photo-retry]").addEventListener("click", () => {
-      (view === dialog ? close : open).focus({preventScroll: true});
-      showPhoto(view, true);
+  for (const view of [inline, fullscreen]) {
+    view.container.querySelector(".photo-prev")?.addEventListener("click", () => move(-1));
+    view.container.querySelector(".photo-next")?.addEventListener("click", () => move(1));
+    view.retry.addEventListener("click", () => {
+      (view === fullscreen ? closer : opener).focus({preventScroll: true});
+      showSelection(true);
     });
-    bindSwipe(view.querySelector("[data-photo-swipe]"), move);
+    bindSwipe(view.stage, move);
   }
   gallery.addEventListener("keydown", event => {
-    if (entries.length < 2 || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (photos.length < 2 || event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       event.preventDefault();
       move(event.key === "ArrowLeft" ? -1 : 1);
@@ -457,10 +537,7 @@ _PHOTO_LOADING = (
 def _photo(url: str, *, primary: bool) -> str:
     src = escape(_preview_url(url), quote=True)
     priority = 'loading="eager" fetchpriority="high"' if primary else 'loading="lazy"'
-    return (
-        f'<img src="{src}" {priority} decoding="async" alt="Фото 1" data-card-photo>'
-        f"{_PHOTO_ERROR}"
-    )
+    return f'<img src="{src}" {priority} decoding="async" alt="Фото 1" data-card-photo>'
 
 
 def _title(card: PreviewCard) -> str:
@@ -565,7 +642,7 @@ def _card(
     if photos:
         origins.add(photos[0][1])
     cover = (
-        _photo(photos[0][0], primary=primary)
+        f"{_photo(photos[0][0], primary=primary)}{_PHOTO_ERROR}"
         if photos
         else '<span class="card-meta">Нет фото</span>'
     )
@@ -641,9 +718,10 @@ def _detail_gallery(photos: list[tuple[str, str]]) -> str:
         '<figure class="detail-gallery" aria-label="Фотографии товара">'
         '<div class="photo-carousel"><button class="detail-cover" type="button" data-photo-swipe '
         'aria-haspopup="dialog" aria-controls="photo-viewer" aria-label="Открыть фото на весь экран">'
-        f'{first}{_PHOTO_LOADING}<span class="photo-expand" aria-hidden="true">⛶</span></button>{controls}</div>'
+        f'<span class="photo-frame">{first}</span>{_PHOTO_ERROR}{_PHOTO_LOADING}'
+        f'<span class="photo-expand" aria-hidden="true">⛶</span></button>{controls}</div>'
         '<dialog class="photo-viewer" id="photo-viewer" aria-label="Полноэкранный просмотр фото">'
-        '<div class="photo-viewer-stage" data-photo-swipe><img alt="" data-card-photo hidden>'
+        '<div class="photo-viewer-stage" data-photo-swipe><span class="photo-frame"></span>'
         f'{_PHOTO_ERROR}{_PHOTO_LOADING}</div>{controls}<button class="photo-control photo-close" '
         'type="button" aria-label="Закрыть фото" autofocus>×</button></dialog>'
         f"<template>{entries}</template></figure>"

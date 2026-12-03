@@ -551,7 +551,7 @@ async def test_panel_relays_private_photos_at_its_own_origin(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_card_has_full_details_one_initial_photo_and_only_private_telegram_actions(
+async def test_card_has_full_details_preview_urls_and_only_private_telegram_actions(
     tmp_path, monkeypatch
 ):
     post_id = uuid4()
@@ -602,11 +602,19 @@ async def test_card_has_full_details_one_initial_photo_and_only_private_telegram
         assert "Плечи 42 см\nРукав 60 см" in reply.text
         assert "2.990₽" in reply.text and "Акция -10%" in reply.text
         assert reply.text.count("<img src=") == 1
-        assert f'src="{asset}?size=preview"' in reply.text
         assert (
-            f'<span data-original="{other}" data-preview="{other}?size=preview"></span>'
-            in reply.text
+            f'<span class="photo-frame"><img src="{asset}?size=preview"' in reply.text
         )
+        for photo in (asset, other):
+            assert (
+                f'<span data-original="{photo}" data-preview="{photo}?size=preview"></span>'
+                in reply.text
+            )
+            assert f'src="{photo}"' not in reply.text
+        assert 'data-photo-swipe><span class="photo-frame"></span>' in reply.text
+        assert requests == [
+            httpx.URL(f"http://api:8000{PREVIEW_DETAIL_ROUTE.format(post_id=post_id)}")
+        ]
         assert 'aria-haspopup="dialog" aria-controls="photo-viewer"' in reply.text
         assert '<dialog class="photo-viewer" id="photo-viewer"' in reply.text
         assert 'aria-label="Закрыть фото"' in reply.text
@@ -646,7 +654,8 @@ async def test_card_has_full_details_one_initial_photo_and_only_private_telegram
 
 
 def test_single_photo_has_fullscreen_viewer_without_navigation():
-    lot = _lot(photos=[{"position": 1, "url": f"{_TEST_PHOTOS}/cover.jpg"}])
+    photo = f"{_TEST_PHOTOS}/cover.jpg"
+    lot = _lot(photos=[{"position": 1, "url": photo}])
     detail = PreviewDetail(
         card=PreviewCard.from_product(lot), can_contact=False, can_open_source=False
     )
@@ -654,7 +663,8 @@ def test_single_photo_has_fullscreen_viewer_without_navigation():
     assert origins == {_TEST_PHOTOS}
     assert 'aria-label="Открыть фото на весь экран"' in content
     assert '<dialog class="photo-viewer"' in content
-    assert content.count("<img src=") == 1
+    assert content.count(f'<img src="{photo}"') == 1
+    assert f'<span data-original="{photo}" data-preview="{photo}"></span>' in content
     assert 'class="photo-count"' not in content
     assert 'aria-label="Предыдущее фото"' not in content
     assert 'aria-label="Следующее фото"' not in content
