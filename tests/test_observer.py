@@ -15,7 +15,13 @@ from telethon.tl.patched import Message as TelegramMessage
 from telethon.utils import get_peer_id
 
 from worker import broker, observer
-from worker.database.models import Message, Post, Publication, PublicationPhoto
+from worker.database.models import (
+    Category,
+    Message,
+    Post,
+    Publication,
+    PublicationPhoto,
+)
 from worker.repositories.publication_repo import PublicationSource
 from worker.schemas.analysis import (
     ClothDescription,
@@ -146,6 +152,7 @@ def repo(monkeypatch):
         find=AsyncMock(return_value=None),
         save=AsyncMock(return_value=uuid4()),
         revise=AsyncMock(),
+        leaf_categories=AsyncMock(return_value=[]),
     )
     monkeypatch.setitem(sys.modules, "worker.db", SimpleNamespace(get_db=get_db))
     monkeypatch.setattr(observer, "ChannelRepository", Mock(return_value=repository))
@@ -153,6 +160,7 @@ def repo(monkeypatch):
         observer, "PublicationRepository", Mock(return_value=repository)
     )
     monkeypatch.setattr(observer, "PublicationService", Mock(return_value=repository))
+    monkeypatch.setattr(observer, "load_leaf_categories", repository.leaf_categories)
     return repository
 
 
@@ -358,17 +366,44 @@ async def test_ignored_album_marks_the_last_id_processed(repo, history, monkeypa
 
 
 @pytest.mark.parametrize(
-    ("text_type", "vision_error"),
+    ("first_name", "second_name", "match_error", "category_photo_ids", "kinds"),
     [
-        ("cloth_description", False),
-        ("multiple_clothes", False),
-        ("multiple_clothes", True),
+        pytest.param("Куртка", None, False, [], {1: 7}, id="single-text"),
+        pytest.param(
+            "Модель A", None, False, [101, 102, 103], {1: 8}, id="single-photo"
+        ),
+        pytest.param("Куртка", "Рубашка", False, [], {1: 7, 2: 9}, id="album-text"),
+        pytest.param(
+            "Куртка", "Модель B", False, [103], {1: 7, 2: 8}, id="album-mixed"
+        ),
+        pytest.param(
+            "Модель A", "Рубашка", False, [101], {1: 8, 2: 9}, id="album-cover"
+        ),
+        pytest.param("Куртка", "Модель B", True, [], {1: 7}, id="album-match-failed"),
     ],
 )
 async def test_import_saves_cards_and_photos_before_watermark(
-    text_type, vision_error, repo, history, monkeypatch, caplog
+    first_name,
+    second_name,
+    match_error,
+    category_photo_ids,
+    kinds,
+    repo,
+    history,
+    monkeypatch,
+    caplog,
 ):
     subject, _ = history()
+    is_single = second_name is None
+    text_type = "cloth_description" if is_single else "multiple_clothes"
+    caption = f"{first_name} — 2 000 ₽"
+    if second_name:
+        caption += f"\n{second_name} — €90"
+    categories = [
+        Category(id=id_, name=name)
+        for id_, name in enumerate(("Куртка", "Худи", "Рубашка"), 7)
+    ]
+    repo.leaf_categories.return_value = categories
     messages = [
         MessageSnap(
             id=msg_id,
@@ -379,7 +414,7 @@ async def test_import_saves_cards_and_photos_before_watermark(
             published_at=PUBLISHED_AT,
         )
         for msg_id, text, photos in [
-            (5, "Куртка", [101, 102]),
+            (5, caption, [101, 102]),
             (6, None, []),
             (7, "Размер M", [103]),
         ]
@@ -392,7 +427,7 @@ async def test_import_saves_cards_and_photos_before_watermark(
     subject.client_service.download_image = downloads
     classify = AsyncMock(return_value=TextTypeClassification(text_type=text_type))
     card = ClothDescription(
-        name=None,
+        name=first_name,
         description=None,
         measures="Плечи 40 см",
         size=["M"],
@@ -400,19 +435,18 @@ async def test_import_saves_cards_and_photos_before_watermark(
         sailer="@demo_contact",
         brand=None,
     )
-    is_single = text_type == "cloth_description"
     cards = (
         [card]
         if is_single
-        else [card, card.model_copy(update={"name": "Рубашка", "price": "€90"})]
+        else [card, card.model_copy(update={"name": second_name, "price": "€90"})]
     )
     analyze_text = AsyncMock(return_value=card if is_single else cards)
     analyze_images = AsyncMock(
-        return_value=ImageAnalysis(clothes_type=7, image_numbers=[1])
+        return_value=ImageAnalysis(clothes_type=8, image_numbers=[1])
     )
     match = AsyncMock(
         return_value={3: 2},
-        side_effect=RuntimeError("private provider response") if vision_error else None,
+        side_effect=RuntimeError("private provider response") if match_error else None,
     )
     monkeypatch.setattr(observer, "analyze_type", classify)
     monkeypatch.setattr(observer, "analyze_text", analyze_text)
@@ -432,23 +466,33 @@ async def test_import_saves_cards_and_photos_before_watermark(
         CHANNEL_ID, None, messages, set(), 7, lambda: False
     )
 
-    classify.assert_awaited_once_with("Куртка\nРазмер M")
-    analyze_text.assert_awaited_once_with("Куртка\nРазмер M", text_type)
+    classify.assert_awaited_once_with(f"{caption}\nРазмер M")
+    analyze_text.assert_awaited_once_with(f"{caption}\nРазмер M", text_type)
+    repo.leaf_categories.assert_awaited_once_with()
     assert downloads.await_args_list == [
         call(img) for msg in messages for img in msg.images
     ]
-    if is_single:
-        analyze_images.assert_awaited_once_with(images)
-        match.assert_not_awaited()
+    if category_photo_ids:
+        analyze_images.assert_awaited_once_with(
+            [im for im in images if im.image_id in category_photo_ids],
+            categories=categories,
+            max_attempts=1,
+        )
     else:
         analyze_images.assert_not_awaited()
+    if is_single:
+        match.assert_not_awaited()
+    else:
         match.assert_awaited_once_with(
             images,
-            [PhotoLotHint(1, None, None, None), PhotoLotHint(2, "Рубашка", None, None)],
+            [
+                PhotoLotHint(1, first_name, None, None),
+                PhotoLotHint(2, second_name, None, None),
+            ],
             {1: 1},
             [2, 3],
         )
-    if vision_error:
+    if match_error:
         assert "reason=vision_unavailable error_type=RuntimeError" in caplog.text
         assert "private provider response" not in caplog.text
     upload.assert_has_calls(
@@ -460,13 +504,13 @@ async def test_import_saves_cards_and_photos_before_watermark(
             messages,
             text_type,
             cards=cards,
-            clothes_type=7 if is_single else None,
+            category_ids=kinds,
             photos=[
                 StoredPhoto(
                     msg_id,
                     img_id,
                     f"{CHANNEL_ID}/5/{img_id}.jpg",
-                    2 if img_id == 103 and not is_single and not vision_error else None,
+                    2 if img_id == 103 and not is_single and not match_error else None,
                 )
                 for msg_id, img_id in [(5, 101), (5, 102), (7, 103)]
             ],
@@ -474,6 +518,222 @@ async def test_import_saves_cards_and_photos_before_watermark(
         ),
         call.change_watermark(CHANNEL_ID, 7),
     ]
+
+
+async def test_text_category_is_saved_without_photos(repo, history, monkeypatch):
+    subject, _ = history(message(10, text="Продам куртку Demo — 2 000 ₽"))
+    repo.leaf_categories.return_value = [Category(id=7, name="Куртка")]
+    vision = AsyncMock(side_effect=AssertionError)
+    monkeypatch.setattr(observer, "analyze_images", vision)
+    monkeypatch.setattr(
+        observer,
+        "analyze_type",
+        AsyncMock(return_value=TextTypeClassification(text_type="cloth_description")),
+    )
+    monkeypatch.setattr(
+        observer,
+        "analyze_text",
+        AsyncMock(
+            return_value=ClothDescription(
+                name="Demo",
+                brand="Demo",
+                price="2 000 ₽",
+                size=None,
+                measures=None,
+                description=None,
+                sailer="@demo_contact",
+            )
+        ),
+    )
+
+    await subject.synchronize_channel(CHANNEL, from_message_id=10)
+
+    assert repo.save.await_args.kwargs["category_ids"] == {1: 7}
+    assert repo.save.await_args.kwargs["photos"] == []
+    vision.assert_not_awaited()
+    subject.client_service.download_image.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("with_taxonomy", "vision_result", "kinds"),
+    [
+        pytest.param(
+            True, ImageAnalysis(clothes_type=8, image_numbers=[1]), {1: 8}, id="valid"
+        ),
+        pytest.param(
+            True, ImageAnalysis(clothes_type=0, image_numbers=[1]), {}, id="unknown"
+        ),
+        pytest.param(
+            True, ImageAnalysis(clothes_type=8, image_numbers=[]), {}, id="no-evidence"
+        ),
+        pytest.param(
+            True, ImageAnalysis(clothes_type=99, image_numbers=[1]), {}, id="not-a-leaf"
+        ),
+        pytest.param(True, TimeoutError("private timeout"), {}, id="timeout"),
+        pytest.param(False, None, {}, id="empty-taxonomy"),
+    ],
+)
+async def test_new_lot_can_use_a_previously_stored_photo_without_reuploading(
+    with_taxonomy,
+    vision_result,
+    kinds,
+    repo,
+    history,
+    monkeypatch,
+    caplog,
+):
+    subject, _ = history()
+    original = message(10, text="Скоро в продаже", picture=photo(101))
+    saved = archived(
+        original,
+        photos=[
+            PublicationPhoto(
+                message_id=10, telegram_photo_id=101, s3_key="existing/101"
+            )
+        ],
+    )
+    updated = message(
+        10, text="Модель A — 2 000 ₽", picture=photo(101), edited=EDITED_AT
+    )
+    snap = await subject._snapshot(updated, CHANNEL_ID, PEER)
+    categories = [Category(id=8, name="Худи")] if with_taxonomy else []
+    repo.leaf_categories.return_value = categories
+    vision = AsyncMock(
+        return_value=vision_result,
+        side_effect=vision_result if isinstance(vision_result, Exception) else None,
+    )
+    monkeypatch.setattr(observer, "analyze_images", vision)
+    monkeypatch.setattr(
+        observer,
+        "analyze_type",
+        AsyncMock(return_value=TextTypeClassification(text_type="cloth_description")),
+    )
+    card = ClothDescription(
+        name="Модель A",
+        brand=None,
+        price="2 000 ₽",
+        size=None,
+        measures=None,
+        description=None,
+        sailer="@demo_contact",
+    )
+    monkeypatch.setattr(observer, "analyze_text", AsyncMock(return_value=card))
+    image = ImageSnap(b"test", "data:image/jpeg;base64,dGVzdA==", 101)
+    subject.client_service.download_image.return_value = image
+    upload = Mock(side_effect=AssertionError)
+    monkeypatch.setitem(sys.modules, "worker.s3", SimpleNamespace(s3_put_image=upload))
+
+    await subject._persist_publication(
+        CHANNEL_ID, saved, [snap], set(), None, lambda: False
+    )
+
+    repo.revise.assert_awaited_once_with(
+        saved,
+        [snap],
+        set(),
+        "cloth_description",
+        cards=[card],
+        category_ids=kinds,
+        photos=None,
+        pricing=None,
+    )
+    upload.assert_not_called()
+    if with_taxonomy:
+        subject.client_service.download_image.assert_awaited_once_with(snap.images[0])
+        vision.assert_awaited_once_with([image], categories=categories, max_attempts=1)
+    else:
+        subject.client_service.download_image.assert_not_awaited()
+        vision.assert_not_awaited()
+    if isinstance(vision_result, TimeoutError):
+        assert "reason=vision_unavailable error_type=TimeoutError" in caplog.text
+        assert "private timeout" not in caplog.text
+
+
+async def test_category_vision_skips_a_revision_that_changed_during_photo_download(
+    history, monkeypatch
+):
+    subject, _ = history()
+    media = photo(101)
+    stale = asyncio.Event()
+
+    async def download(_media):
+        stale.set()
+        return ImageSnap(b"test", "test", 101)
+
+    subject.client_service.download_image.side_effect = download
+    vision = AsyncMock()
+    monkeypatch.setattr(observer, "analyze_images", vision)
+
+    assert (
+        await subject._categories_from_photos(
+            observer._ListingMedia([(10, 101, media)]),
+            [Category(id=8, name="Худи")],
+            {1},
+            multiple=False,
+            has_saved_lots=False,
+            stale=stale.is_set,
+        )
+        == {}
+    )
+    subject.client_service.download_image.assert_awaited_once_with(media)
+    vision.assert_not_awaited()
+
+
+@pytest.mark.parametrize("cause", ["no-photo", "no-evidence", "timeout", "unreadable"])
+async def test_history_skips_uncategorized_listing_and_keeps_importing(
+    cause, repo, history, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger="worker.observer")
+    subject, _ = history(
+        message(
+            10,
+            text="Модель A — 2 000 ₽",
+            picture=None if cause == "no-photo" else photo(101),
+        ),
+        message(11, text="Куртка — 3 000 ₽"),
+    )
+    repo.leaf_categories.return_value = [Category(id=7, name="Куртка")]
+    monkeypatch.setattr(
+        observer,
+        "analyze_type",
+        AsyncMock(return_value=TextTypeClassification(text_type="cloth_description")),
+    )
+    first = ClothDescription(
+        name="Модель A",
+        brand=None,
+        price="2 000 ₽",
+        size=None,
+        measures=None,
+        description=None,
+        sailer="@demo_contact",
+    )
+    second = first.model_copy(update={"name": "Куртка", "price": "3 000 ₽"})
+    monkeypatch.setattr(
+        observer, "analyze_text", AsyncMock(side_effect=[first, second])
+    )
+    vision = AsyncMock(
+        return_value=None, side_effect=TimeoutError if cause == "timeout" else None
+    )
+    monkeypatch.setattr(observer, "analyze_images", vision)
+    subject.client_service.download_image.return_value = ImageSnap(b"test", "test", 101)
+    if cause == "unreadable":
+        subject.client_service.download_image.side_effect = ValueError
+    upload = Mock(side_effect=AssertionError)
+    monkeypatch.setitem(sys.modules, "worker.s3", SimpleNamespace(s3_put_image=upload))
+
+    await subject.synchronize_channel(CHANNEL, from_message_id=10)
+
+    assert [s.args[0][0].id for s in repo.save.await_args_list] == [10, 11]
+    assert [s.kwargs["category_ids"] for s in repo.save.await_args_list] == [{}, {1: 7}]
+    assert all(s.kwargs["photos"] == [] for s in repo.save.await_args_list)
+    assert repo.change_watermark.await_args_list == [
+        call(CHANNEL_ID, 10),
+        call(CHANNEL_ID, 11),
+    ]
+    assert "listing_reason=category_unavailable" in caplog.text
+    assert "lots_skipped_without_category=1" in caplog.text
+    assert vision.await_count == int(cause in {"no-evidence", "timeout"})
+    upload.assert_not_called()
 
 
 @pytest.mark.parametrize("text_type", ["price", "sale", "sold", "multiple_clothes"])
@@ -511,7 +771,7 @@ async def test_saves_source_for_updates_and_empty_lot_lists(
     is_price = text_type in ("price", "sale")
     assert saved.kwargs == {
         "cards": [],
-        "clothes_type": None,
+        "category_ids": {},
         "photos": [],
         "pricing": PricingAnalysis(None) if is_price else None,
     }
@@ -987,7 +1247,7 @@ async def test_partial_live_album_deletion_keeps_cards_and_surviving_photo(
         assert deleted == {1} and text_type == "cloth_description"
         assert repo.revise.await_args.kwargs == {
             "cards": None,
-            "clothes_type": None,
+            "category_ids": {},
             "photos": [StoredPhoto(2, 92, "existing/92")],
             "pricing": None,
         }

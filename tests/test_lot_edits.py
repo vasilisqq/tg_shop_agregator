@@ -2,7 +2,7 @@ from uuid import uuid4
 
 from worker.database.models import Post
 from worker.schemas.analysis import ClothDescription
-from worker.services.lot_edits import apply_lot_edit
+from worker.services.lot_edits import apply_lot_edit, preview_lot_additions
 
 
 def card(name, price, *, brand=None, size=None, measures=None, description=None):
@@ -155,6 +155,12 @@ def test_reordered_and_new_lots_preserve_existing_uuids():
     before = "Джинсы — 1500\nКуртка — 3000\nШарф — цена позже"
     after = "Куртка — 3000\nШарф — 500\nДжинсы — 1500"
 
+    pending = preview_lot_additions(
+        [first, second], [jeans, jacket, scarf], before, after, multiple=True
+    )
+    assert pending == [(2, scarf)]
+    assert (first.position, second.position) == (1, 2)
+
     additions = apply_lot_edit(
         [first, second],
         [jeans, jacket, scarf],
@@ -164,6 +170,6 @@ def test_reordered_and_new_lots_preserve_existing_uuids():
         sold=False,
     )
 
-    assert additions == [(2, scarf)]
+    assert additions == pending
     assert (first.position, second.position) == (3, 1)
     assert (first.price, second.price) == ("1500", "3000")

@@ -142,11 +142,38 @@ def apply_lot_edit(
     sold: bool,
 ) -> list[tuple[int, ClothDescription]]:
     """Update named lots in place; an ambiguous or omitted extraction isn't a removal."""
+    return _reconcile_lots(posts, cards, before, after, multiple=multiple, sold=sold)
+
+
+def preview_lot_additions(
+    posts: list[Post],
+    cards: list[ClothDescription],
+    before: str,
+    after: str,
+    *,
+    multiple: bool,
+) -> list[tuple[int, ClothDescription]]:
+    """Find the new lots and their final positions without mutating the DB snapshot."""
+    return _reconcile_lots(posts, cards, before, after, multiple=multiple, preview=True)
+
+
+def _reconcile_lots(
+    posts: list[Post],
+    cards: list[ClothDescription],
+    before: str,
+    after: str,
+    *,
+    multiple: bool,
+    sold: bool = False,
+    preview: bool = False,
+) -> list[tuple[int, ClothDescription]]:
     if not posts:
         return list(enumerate(cards, start=1))
     old_lines = [_fold(line) for line in before.splitlines()]
     new_lines = [_fold(line) for line in after.splitlines()]
     if len(posts) == 1 and not multiple:
+        if preview:
+            return []
         post = posts[0]
         if sold or _marked_sold(new_lines):
             if post.active:
@@ -190,28 +217,70 @@ def apply_lot_edit(
     saved = {_identity(post, variants): post for post in posts}
     current = {_identity(card, variants): card for card in cards}
     if len(saved) != len(posts) or len(current) != len(cards):
-        log.debug(
-            "lot.edit",
-            outcome="skipped",
-            reason="duplicate_lot_identity",
-            lots=len(posts),
-            candidates=len(cards),
-        )
+        if not preview:
+            log.debug(
+                "lot.edit",
+                outcome="skipped",
+                reason="duplicate_lot_identity",
+                lots=len(posts),
+                candidates=len(cards),
+            )
         return []
     old_heads = _headings(old_lines, saved.keys() | current.keys())
     new_heads = _headings(new_lines, saved.keys() | current.keys())
     if not (saved.keys() <= old_heads.keys() and saved.keys() <= new_heads.keys()):
-        log.debug(
-            "lot.edit",
-            outcome="skipped",
-            reason="ambiguous_lot_headings",
-            lots=len(posts),
-            candidates=len(cards),
-        )
+        if not preview:
+            log.debug(
+                "lot.edit",
+                outcome="skipped",
+                reason="ambiguous_lot_headings",
+                lots=len(posts),
+                candidates=len(cards),
+            )
         return []
 
     old_sections = _sections(old_lines, old_heads)
     new_sections = _sections(new_lines, new_heads)
+    if not preview:
+        _update_matched_lots(saved, current, old_sections, new_sections)
+
+    # Add genuinely new, anchored lots; never replace an old UUID by list position.
+    added_lots = {}
+    for key, card in current.items():
+        if key in saved or key not in new_sections or _marked_sold(new_sections[key]):
+            continue
+        old = " ".join(old_sections.get(key, []))
+        new = " ".join(new_sections[key])
+        if not any(_mentions(line, key[0]) for line in old_lines) or any(
+            _has_value(new, value) and not _has_value(old, value)
+            for value in (card.price, card.sailer)
+            if old
+        ):
+            added_lots[key] = card
+    additions = []
+    order = sorted(saved.keys() | added_lots.keys(), key=new_heads.__getitem__)
+    for position, key in enumerate(order, start=1):
+        if key in saved:
+            if not preview and saved[key].position != position:
+                log.debug(
+                    "lot.write",
+                    outcome="staged",
+                    action="reorder",
+                    post_id=saved[key].id,
+                    position=position,
+                )
+                saved[key].position = position
+        else:
+            additions.append((position, added_lots[key]))
+    return additions
+
+
+def _update_matched_lots(
+    saved: dict[_Identity, Post],
+    current: dict[_Identity, ClothDescription],
+    old_sections: dict[_Identity, list[str]],
+    new_sections: dict[_Identity, list[str]],
+) -> None:
     for key, post in saved.items():
         old, new = old_sections[key], new_sections[key]
         if old == new:
@@ -250,33 +319,3 @@ def apply_lot_edit(
                 reason="extraction_omission",
                 post_id=post.id,
             )
-
-    # Add genuinely new, anchored lots; never replace an old UUID by list position.
-    added_lots = {}
-    for key, card in current.items():
-        if key in saved or key not in new_sections or _marked_sold(new_sections[key]):
-            continue
-        old = " ".join(old_sections.get(key, []))
-        new = " ".join(new_sections[key])
-        if not any(_mentions(line, key[0]) for line in old_lines) or any(
-            _has_value(new, value) and not _has_value(old, value)
-            for value in (card.price, card.sailer)
-            if old
-        ):
-            added_lots[key] = card
-    additions = []
-    order = sorted(saved.keys() | added_lots.keys(), key=new_heads.__getitem__)
-    for position, key in enumerate(order, start=1):
-        if key in saved:
-            if saved[key].position != position:
-                log.debug(
-                    "lot.write",
-                    outcome="staged",
-                    action="reorder",
-                    post_id=saved[key].id,
-                    position=position,
-                )
-            saved[key].position = position
-        else:
-            additions.append((position, added_lots[key]))
-    return additions

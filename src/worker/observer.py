@@ -1,6 +1,7 @@
 import asyncio
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Sequence
+from dataclasses import dataclass, field
 from itertools import batched
 from time import perf_counter
 
@@ -11,7 +12,7 @@ from telethon.tl.functions.messages import GetRichMessageRequest
 from telethon.tl.patched import Message as TelegramMessage
 from telethon.utils import get_peer_id
 
-from worker.database.models import Publication
+from worker.database.models import Category, Publication
 from worker.exceptions import SyncStartError
 from worker.live_updates import ChannelUpdates
 from worker.llm import analyze_images, analyze_text, analyze_type, match_album_photos
@@ -21,12 +22,19 @@ from worker.repositories.publication_repo import PublicationRepository
 from worker.schemas.analysis import ClothDescription
 from worker.schemas.image import ImageSnap, PhotoLotHint, StoredPhoto
 from worker.schemas.messages import MessageSnap
+from worker.services.category_service import load_leaf_categories
+from worker.services.lot_edits import preview_lot_additions
 from worker.services.pricing import PricingAnalysis, analyze_pricing
-from worker.services.publication_service import PublicationService, should_anchor_cover
+from worker.services.publication_service import (
+    PublicationService,
+    saved_source_text,
+    should_anchor_cover,
+)
 from worker.services.telegram_client_service import (
     ChannelMessages,
     TelegramClientService,
 )
+from worker.services.text_categories import categories_from_text
 
 CHANNEL_MESSAGES_BATCH = 100
 log = EventLogger(__name__)
@@ -40,6 +48,18 @@ type TelegramUpdate = (
 
 class _ChangedWhileProcessing(Exception):
     pass
+
+
+type _PhotoSource = tuple[int, int, tl.MessageMediaPhoto]
+
+
+@dataclass(slots=True)
+class _ListingMedia:
+    sources: list[_PhotoSource]
+    downloaded: dict[int, ImageSnap] = field(default_factory=dict)
+    assignments: dict[int, int] = field(default_factory=dict)
+    anchor_cover: bool = False
+    changed: bool = False
 
 
 class Observer:
@@ -967,10 +987,12 @@ class Observer:
 
         if stale():
             raise _ChangedWhileProcessing
-        clothes_type, photos = None, None
-        if messages and (
-            cards or (saved is not None and (saved.posts or saved.photos))
-        ):
+        category_ids: dict[int, int] = {}
+        text_categories = 0
+        uncategorized_lots = 0
+        photos = None
+        has_saved_media_or_lots = bool(saved and (saved.posts or saved.photos))
+        if messages and (cards or has_saved_media_or_lots):
             multiple = text_type == "multiple_clothes" or (
                 saved is not None and saved.text_type == "multiple_clothes"
             )
@@ -978,16 +1000,70 @@ class Observer:
                 first_message_id=(saved.first_message_id if saved else None)
                 or messages[0].id
             ):
-                clothes_type, photos = await self._store_listing_photos(
-                    messages,
-                    saved,
-                    classify=not multiple
-                    and text_type == "cloth_description"
-                    and (saved is None or not saved.posts),
-                    album_lots=_album_lot_hints(saved, cards) if multiple else None,
-                    refresh_assignments=cards is not None,
-                    deleted=deleted,
+                additions = (
+                    preview_lot_additions(
+                        saved.posts if saved else [],
+                        cards,
+                        saved_source_text(saved) if saved else "",
+                        text,
+                        multiple=multiple,
+                    )
+                    if cards
+                    else []
                 )
+                categories = await load_leaf_categories() if additions else ()
+                category_ids = categories_from_text(
+                    text, additions, categories, multiple=multiple
+                )
+                text_categories = len(category_ids)
+                for position, kind in category_ids.items():
+                    log.debug(
+                        "lot.category",
+                        outcome="resolved",
+                        source="text",
+                        lot_position=position,
+                        category_id=kind,
+                    )
+                if stale():
+                    raise _ChangedWhileProcessing
+
+                if categories or has_saved_media_or_lots:
+                    listing_media = await self._prepare_listing_photos(
+                        messages,
+                        saved,
+                        album_lots=_album_lot_hints(saved, cards) if multiple else None,
+                        refresh_assignments=cards is not None,
+                        deleted=deleted,
+                    )
+                    if stale():
+                        raise _ChangedWhileProcessing
+                    unresolved = {
+                        position for position, _ in additions
+                    } - category_ids.keys()
+                    if categories and unresolved:
+                        category_ids.update(
+                            await self._categories_from_photos(
+                                listing_media,
+                                categories,
+                                unresolved,
+                                multiple=multiple,
+                                has_saved_lots=bool(saved and saved.posts),
+                                stale=stale,
+                            )
+                        )
+                    if stale():
+                        raise _ChangedWhileProcessing
+                    if category_ids or has_saved_media_or_lots:
+                        photos = await self._store_listing_photos(
+                            listing_media, saved, messages[0]
+                        )
+                uncategorized_lots = len(additions) - len(category_ids)
+                if (
+                    uncategorized_lots
+                    and not category_ids
+                    and not (saved and saved.posts)
+                ):
+                    listing_reason = "category_unavailable"
         if stale():
             raise _ChangedWhileProcessing
 
@@ -1042,7 +1118,7 @@ class Observer:
                             deleted,
                             text_type,
                             cards=cards,
-                            clothes_type=clothes_type,
+                            category_ids=category_ids,
                             photos=photos,
                             pricing=pricing,
                         )
@@ -1052,7 +1128,7 @@ class Observer:
                             messages,
                             text_type,
                             cards=cards or [],
-                            clothes_type=clothes_type,
+                            category_ids=category_ids,
                             photos=photos or [],
                             pricing=pricing,
                         )
@@ -1084,6 +1160,9 @@ class Observer:
                     message_count=len(messages),
                     newly_deleted=len(newly_deleted),
                     listing_reason=listing_reason,
+                    categories_from_text=text_categories,
+                    categories_from_photos=len(category_ids) - text_categories,
+                    lots_skipped_without_category=uncategorized_lots,
                     elapsed_ms=elapsed_ms(started),
                 )
 
@@ -1116,16 +1195,15 @@ class Observer:
                 listing_reason=listing_reason,
             )
 
-    async def _store_listing_photos(
+    async def _prepare_listing_photos(
         self,
         messages: list[MessageSnap],
         saved: Publication | None,
         *,
-        classify: bool,
         album_lots: list[PhotoLotHint] | None,
         refresh_assignments: bool,
         deleted: set[int],
-    ) -> tuple[int | None, list[StoredPhoto] | None]:
+    ) -> _ListingMedia:
         sources = [
             (msg.id, media.photo.id, media)
             for msg in messages
@@ -1162,6 +1240,7 @@ class Observer:
             candidates
             and (refresh_assignments or set(source_order) - set(previous_order))
         )
+        listing = _ListingMedia(sources, anchor_cover=anchor_cover)
         if source_order == previous_order and not needs_match and not anchor_cover:
             log.debug(
                 "telegram.media",
@@ -1169,38 +1248,76 @@ class Observer:
                 reason="unchanged_photo_order",
                 photos=len(sources),
             )
-            return None, None
+            return listing
+        listing.changed = True
+
+        if needs_match and album_lots:
+            # A failed match must not remove the cover or block text-classified lots.
+            try:
+                async with asyncio.timeout(20):
+                    context = {photo_id: media for _, photo_id, media in sources}
+                    await asyncio.gather(
+                        *(
+                            self._listing_image(listing, photo_id, media)
+                            for photo_id, media in context.items()
+                        )
+                    )
+                    listing.assignments = await match_album_photos(
+                        [listing.downloaded[photo_id] for _, photo_id, _ in sources],
+                        album_lots,
+                        fixed,
+                        candidates,
+                    )
+            except Exception as error:  # noqa: BLE001 - album matching is optional
+                log.warning(
+                    "telegram.photo_assignment",
+                    outcome="skipped",
+                    reason="vision_unavailable",
+                    error_type=type(error).__name__,
+                )
+            else:
+                log.info(
+                    "telegram.photo_assignment",
+                    outcome="analyzed",
+                    lots=len(album_lots),
+                    fixed=len(fixed),
+                    matched=len(listing.assignments),
+                    unassigned=len(candidates) - len(listing.assignments),
+                )
+        return listing
+
+    async def _listing_image(
+        self, listing: _ListingMedia, photo_id: int, media: tl.MessageMediaPhoto
+    ) -> ImageSnap:
+        if (image := listing.downloaded.get(photo_id)) is None:
+            image = await self.client_service.download_image(media)
+            listing.downloaded[photo_id] = image
+        return image
+
+    async def _store_listing_photos(
+        self, listing: _ListingMedia, saved: Publication | None, first: MessageSnap
+    ) -> list[StoredPhoto] | None:
+        if not listing.changed:
+            return None
         keys = {
             photo.telegram_photo_id: photo.s3_key
-            for photo in previous
+            for photo in (saved.photos if saved else ())
             if photo.telegram_photo_id is not None
         }
         missing = {
-            photo_id: media for _, photo_id, media in sources if photo_id not in keys
+            photo_id: media
+            for _, photo_id, media in listing.sources
+            if photo_id not in keys
         }
-        log.debug(
-            "telegram.media",
-            outcome="preparing",
-            photos=len(sources),
-            uploads_needed=len(missing),
-            vision_requested=needs_match or bool(missing and classify),
-        )
-        clothes_type = None
-        images_by_id: dict[int, ImageSnap] = {}
         if missing:
             from worker.s3 import s3_put_image
 
             images = await asyncio.gather(
                 *(
-                    self.client_service.download_image(media)
-                    for media in missing.values()
+                    self._listing_image(listing, photo_id, media)
+                    for photo_id, media in missing.items()
                 )
             )
-            images_by_id.update(zip(missing, images, strict=True))
-            # A multi-lot publication's photos don't imply a category for each card.
-            if classify:
-                clothes_type = (await analyze_images(images)).clothes_type or None
-            first = messages[0]
             first_id = (
                 min(first.id, saved.first_message_id or first.id) if saved else first.id
             )
@@ -1217,57 +1334,97 @@ class Observer:
                 )
             )
             keys.update(zip(missing, uploaded, strict=True))
-
-        assignments: dict[int, int] = {}
-        if needs_match and album_lots:
-            # A failed optional vision request must not block persistence or remove the cover.
-            try:
-                async with asyncio.timeout(20):
-                    for_context = {
-                        photo_id: media
-                        for _, photo_id, media in sources
-                        if photo_id not in images_by_id
-                    }
-                    context_images = await asyncio.gather(
-                        *(
-                            self.client_service.download_image(media)
-                            for media in for_context.values()
-                        )
-                    )
-                    images_by_id.update(zip(for_context, context_images, strict=True))
-                    assignments = await match_album_photos(
-                        [images_by_id[photo_id] for _, photo_id, _ in sources],
-                        album_lots,
-                        fixed,
-                        candidates,
-                    )
-            except Exception as error:  # noqa: BLE001 - optional vision must not drop listings
-                log.warning(
-                    "telegram.photo_assignment",
-                    outcome="skipped",
-                    reason="vision_unavailable",
-                    error_type=type(error).__name__,
-                )
-            else:
-                log.info(
-                    "telegram.photo_assignment",
-                    outcome="analyzed",
-                    lots=len(album_lots),
-                    fixed=len(fixed),
-                    matched=len(assignments),
-                    unassigned=len(candidates) - len(assignments),
-                )
         log.debug(
             "telegram.media",
             outcome="prepared",
-            photos=len(sources),
+            photos=len(listing.sources),
             uploaded=len(missing),
-            category_id=clothes_type,
         )
-        return clothes_type, [
-            StoredPhoto(message_id, photo_id, keys[photo_id], assignments.get(number))
-            for number, (message_id, photo_id, _) in enumerate(sources, start=1)
+        return [
+            StoredPhoto(
+                message_id, photo_id, keys[photo_id], listing.assignments.get(number)
+            )
+            for number, (message_id, photo_id, _) in enumerate(listing.sources, start=1)
         ]
+
+    async def _categories_from_photos(
+        self,
+        listing: _ListingMedia,
+        categories: Sequence[Category],
+        unresolved: set[int],
+        *,
+        multiple: bool,
+        has_saved_lots: bool,
+        stale: Callable[[], bool],
+    ) -> dict[int, int]:
+        owned: dict[int, dict[int, tl.MessageMediaPhoto]] = {}
+        if multiple:
+            for number, (_, photo_id, media) in enumerate(listing.sources, start=1):
+                # The cover pin applies to the first lot. Other new associations
+                # reference *old* UUIDs during revisions, not reused positions.
+                position = None if has_saved_lots else listing.assignments.get(number)
+                if number == 1 and listing.anchor_cover:
+                    position = 1
+                if position is not None and position in unresolved:
+                    owned.setdefault(position, {})[photo_id] = media
+        elif 1 in unresolved and listing.sources:
+            owned[1] = {photo_id: media for _, photo_id, media in listing.sources}
+
+        allowed = {category.id for category in categories}
+
+        async def classify(
+            position: int, sources: dict[int, tl.MessageMediaPhoto]
+        ) -> tuple[int, int | None]:
+            with log_context(lot_position=position):
+                try:
+                    async with asyncio.timeout(15):
+                        images = await asyncio.gather(
+                            *(
+                                self._listing_image(listing, photo_id, media)
+                                for photo_id, media in sources.items()
+                            )
+                        )
+                        if stale():
+                            return position, None
+                        result = await analyze_images(
+                            images,
+                            categories=categories,
+                            max_attempts=1,
+                        )
+                except Exception as error:  # noqa: BLE001 - keep the rest of the import running
+                    log.warning(
+                        "lot.category",
+                        outcome="skipped",
+                        source="photo",
+                        reason="vision_unavailable",
+                        error_type=type(error).__name__,
+                    )
+                    return position, None
+                kind = (
+                    result.clothes_type
+                    if result is not None
+                    and result.image_numbers
+                    and result.clothes_type in allowed
+                    else None
+                )
+                log.debug(
+                    "lot.category",
+                    outcome="resolved" if kind is not None else "unknown",
+                    source="photo",
+                    category_id=kind,
+                )
+                return position, kind
+
+        resolved = {}
+        for batch in batched(owned.items(), 3):
+            if stale():
+                raise _ChangedWhileProcessing
+            for position, kind in await asyncio.gather(
+                *(classify(*lot) for lot in batch)
+            ):
+                if kind is not None:
+                    resolved[position] = kind
+        return resolved
 
 
 def _album_lot_hints(
@@ -1340,8 +1497,8 @@ def _parse_rich(rich: tl.RichMessage) -> tuple[str, list[tl.MessageMediaPhoto]]:
         elif isinstance(block, tl.PageBlockCover):
             walk(block.cover)
 
-        for field in ("blocks", "items"):
-            for child in getattr(block, field, ()):
+        for child_field in ("blocks", "items"):
+            for child in getattr(block, child_field, ()):
                 walk(child)
 
         caption = getattr(block, "caption", None)

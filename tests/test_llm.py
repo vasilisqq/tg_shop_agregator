@@ -1,7 +1,6 @@
 import asyncio
 import json
 import sys
-from contextlib import asynccontextmanager
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
@@ -196,33 +195,30 @@ async def test_terminal_completion_is_not_retried(mock_api, reply, reason):
     sleep.assert_not_awaited()
 
 
-async def test_no_photos_returns_unknown_without_external_calls(monkeypatch):
+async def test_no_photos_returns_none_without_external_calls(monkeypatch):
     unexpected = Mock(side_effect=AssertionError("Unexpected external call"))
-    monkeypatch.setitem(sys.modules, "worker.db", SimpleNamespace(get_db=unexpected))
+    monkeypatch.setattr(llm, "load_leaf_categories", unexpected)
     monkeypatch.setattr(llm, "_get_settings", unexpected)
     monkeypatch.setattr(llm, "request_llm", unexpected)
 
-    assert await llm.analyze_images([]) == ImageAnalysis(
-        clothes_type=0, image_numbers=[]
-    )
+    assert await llm.analyze_images([]) is None
     unexpected.assert_not_called()
+
+
+async def test_category_vision_skips_an_empty_dictionary(monkeypatch):
+    load = AsyncMock(return_value=[])
+    monkeypatch.setattr(llm, "load_leaf_categories", load)
+    monkeypatch.setattr(llm, "request_llm", Mock(side_effect=AssertionError))
+
+    assert await llm.analyze_images([ImageSnap(b"test", "test", 101)]) is None
+    load.assert_awaited_once_with()
 
 
 @pytest.fixture
 def vision(monkeypatch):
-    @asynccontextmanager
-    async def get_db():
-        yield object()
-
     categories = [SimpleNamespace(id=17, name="Худи")]
     prompt = Mock(return_value="local vision prompt")
-    service = SimpleNamespace(get_leaf_categories=AsyncMock(return_value=categories))
-    monkeypatch.setitem(sys.modules, "worker.db", SimpleNamespace(get_db=get_db))
-    monkeypatch.setitem(
-        sys.modules,
-        "worker.services.category_service",
-        SimpleNamespace(Category_service=lambda session: service),
-    )
+    monkeypatch.setattr(llm, "load_leaf_categories", AsyncMock(return_value=categories))
     monkeypatch.setitem(
         sys.modules,
         "worker.utils.ai.imstructions",
@@ -248,19 +244,18 @@ def vision(monkeypatch):
     return photos, categories, prompt
 
 
-@pytest.mark.parametrize("category_id", [17, 0], ids=["known", "unknown"])
 async def test_vision_retries_invalid_numbers_and_ids_and_preserves_photo_order(
-    mock_api, vision, category_id
+    mock_api, vision
 ):
     photos, categories, prompt = vision
     requests, sleep = mock_api(
         completion({"clothes_type": 17, "image_numbers": [0, 3]}),
         completion({"clothes_type": 99, "image_numbers": [1]}),
-        completion({"clothes_type": category_id, "image_numbers": [2]}),
+        completion({"clothes_type": 17, "image_numbers": [2]}),
     )
 
     assert await llm.analyze_images(photos) == ImageAnalysis(
-        clothes_type=category_id, image_numbers=[2]
+        clothes_type=17, image_numbers=[2]
     )
     assert len(requests) == 3
     assert sleep.await_args_list == [call(1), call(1)]
@@ -271,10 +266,12 @@ async def test_vision_retries_invalid_numbers_and_ids_and_preserves_photo_order(
     payload = json.loads(request.content)
     assert payload["model"] == "test-vision"
     assert payload["reasoning_effort"] == "minimal"
+    schema = ImageAnalysis.model_json_schema()
+    schema["properties"]["clothes_type"]["enum"] = [17]
     assert payload["response_format"]["json_schema"] == {
         "name": "ImageAnalysis",
         "strict": True,
-        "schema": ImageAnalysis.model_json_schema(),
+        "schema": schema,
     }
     assert payload["messages"][0]["content"] == "local vision prompt"
     content = payload["messages"][1]["content"]
@@ -304,6 +301,33 @@ async def test_vision_validation_and_http_errors_share_one_attempt_limit(
     assert error.value.response.status_code == 503
     assert len(requests) == 3
     assert sleep.await_args_list == [call(1), call(4)]
+
+
+@pytest.mark.parametrize("category_id", [0, 99])
+async def test_ingestion_category_fallback_has_one_attempt_and_uses_provided_leaves(
+    mock_api, vision, category_id
+):
+    photos, categories, _ = vision
+    requests, sleep = mock_api(
+        completion({"clothes_type": category_id, "image_numbers": [1]})
+    )
+
+    with pytest.raises(ValueError, match="неизвестный ID"):
+        await llm.analyze_images(photos, categories=categories, max_attempts=1)
+    assert len(requests) == 1
+    llm.load_leaf_categories.assert_not_awaited()
+    sleep.assert_not_awaited()
+
+
+async def test_valid_id_without_a_suitable_frame_is_not_a_category(mock_api, vision):
+    photos, categories, _ = vision
+    requests, sleep = mock_api(completion({"clothes_type": 17, "image_numbers": []}))
+
+    assert (
+        await llm.analyze_images(photos, categories=categories, max_attempts=1) is None
+    )
+    assert len(requests) == 1
+    sleep.assert_not_awaited()
 
 
 async def test_album_vision_uses_fixed_anchor_and_only_visual_hints(mock_api, vision):

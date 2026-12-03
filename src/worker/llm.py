@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING, Literal, overload
 import httpx
 from pydantic import BaseModel, SecretStr, ValidationError
 
-from worker.observability import EventLogger, elapsed_ms, log_context
+from worker.database.models import Category
+from worker.observability import EventLogger, elapsed_ms
 from worker.schemas.analysis import (
     AlbumPhotoAssignments,
     ClothDescription,
@@ -21,6 +22,7 @@ from worker.schemas.analysis import (
     TextTypeClassification,
 )
 from worker.schemas.image import ImageSnap, PhotoLotHint
+from worker.services.category_service import load_leaf_categories
 from worker.usage import UsageKind, record_llm_usage
 
 if TYPE_CHECKING:
@@ -127,6 +129,7 @@ async def request_llm[ResponseT: BaseModel](
     response_model: type[ResponseT],
     max_attempts: int = 3,
     *,
+    response_schema: dict | None = None,
     max_completion_tokens: int | None = None,
     reasoning_effort: "ReasoningEffort | None" = None,
     validate_result: Callable[[ResponseT], None] | None = None,
@@ -147,7 +150,11 @@ async def request_llm[ResponseT: BaseModel](
             "json_schema": {
                 "name": response_model.__name__,
                 "strict": True,
-                "schema": response_model.model_json_schema(),
+                "schema": (
+                    response_model.model_json_schema()
+                    if response_schema is None
+                    else response_schema
+                ),
             },
         },
     }
@@ -300,23 +307,29 @@ async def analyze_text(
     return result.items if isinstance(result, MultipleClothesDescription) else result
 
 
-async def analyze_images(images: list[ImageSnap]) -> ImageAnalysis:
+async def analyze_images(
+    images: Sequence[ImageSnap],
+    *,
+    categories: Sequence[Category] | None = None,
+    max_attempts: int = 3,
+) -> ImageAnalysis | None:
     if not images:
-        return ImageAnalysis(clothes_type=0, image_numbers=[])
+        return None
 
-    from worker.db import get_db
-    from worker.services.category_service import Category_service
+    if categories is None:
+        categories = await load_leaf_categories()
+    category_ids = {category.id for category in categories if category.id > 0}
+    if not category_ids:
+        return None
+
     from worker.utils.ai.imstructions import image_instruction
 
-    with log_context(db_operation="vision.categories"):
-        async with get_db() as session:
-            categories = await Category_service(session).get_leaf_categories()
-
     total_images = len(images)
-    category_ids = {category.id for category in categories}
+    schema = ImageAnalysis.model_json_schema()
+    schema["properties"]["clothes_type"]["enum"] = sorted(category_ids)
 
     def validate_result(result: ImageAnalysis) -> None:
-        if result.clothes_type != 0 and result.clothes_type not in category_ids:
+        if result.clothes_type not in category_ids:
             raise _InvalidResponse("LLM вернула неизвестный ID категории")
         if any(not 1 <= number <= total_images for number in result.image_numbers):
             raise _InvalidResponse("LLM вернула номер отсутствующей фотографии")
@@ -334,17 +347,20 @@ async def analyze_images(images: list[ImageSnap]) -> ImageAnalysis:
     user_content.extend(_numbered_images(images))
 
     settings = _get_settings()
-    return await request_llm(
+    result = await request_llm(
         settings.VISION_MODEL,
         instructions=image_instruction(total_images, categories),
         user_content=user_content,
         response_model=ImageAnalysis,
+        response_schema=schema,
+        max_attempts=max_attempts,
         reasoning_effort=settings.VISION_REASONING_EFFORT,
         validate_result=validate_result,
         base_url=settings.VISION_BASE_URL,
         headers=_auth_headers(settings.VISION_API_KEY),
         timeout=10,
     )
+    return result if result.image_numbers else None
 
 
 def _numbered_images(images: Sequence[ImageSnap]) -> _ImageContent:

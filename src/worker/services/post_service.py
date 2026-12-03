@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,21 +18,24 @@ class PostService:
     def add_posts(
         self,
         publication_id: UUID,
-        clothes_type: int | None,
         cards: list[ClothDescription],
+        *,
+        category_ids: Mapping[int, int] | None = None,
     ) -> list[Post]:
         return self.add_positioned(
-            publication_id, clothes_type, list(enumerate(cards, start=1))
+            publication_id, list(enumerate(cards, start=1)), category_ids=category_ids
         )
 
     def add_positioned(
         self,
         publication_id: UUID,
-        clothes_type: int | None,
         cards: list[tuple[int, ClothDescription]],
+        *,
+        category_ids: Mapping[int, int] | None = None,
     ) -> list[Post]:
-        if not cards:
-            return []
+        # Incoming listings supply a category plan, even when no lot qualified.
+        # Keep the original positions so an omitted lot can't donate its photos.
+        kinds = category_ids or {}
         posts = [
             Post(
                 id=uuid4(),
@@ -42,13 +46,15 @@ class PostService:
                 price=card.price,
                 size=card.size,
                 measures=card.measures,
-                kind=clothes_type or None,
+                kind=kinds.get(position) or None,
                 seller=card.sailer,
                 brand=card.brand,
             )
             for position, card in cards
+            if category_ids is None or kinds.get(position, 0) > 0
         ]
-        self.post_repo.add_many(posts)
+        if posts:
+            self.post_repo.add_many(posts)
         for post in posts:
             log.debug(
                 "lot.write",

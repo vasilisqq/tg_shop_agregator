@@ -1,4 +1,4 @@
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,8 +44,8 @@ class PublicationService:
         text_type: str,
         *,
         cards: list[ClothDescription],
-        clothes_type: int | None,
         photos: list[StoredPhoto],
+        category_ids: Mapping[int, int] | None = None,
         pricing: PricingAnalysis | None = None,
     ) -> UUID | None:
         first = messages[0]
@@ -62,7 +62,7 @@ class PublicationService:
             return None
 
         self.messages.add_messages(publication_id, messages)
-        posts = self.posts.add_posts(publication_id, clothes_type, cards)
+        posts = self.posts.add_posts(publication_id, cards, category_ids=category_ids)
         if photos:
             # A photo references both the publication and a message within it.
             await self.db.flush()
@@ -91,7 +91,7 @@ class PublicationService:
             await self.prices.replace(
                 publication_id, first.channel_id, pricing.event, _source_text(messages)
             )
-        if cards:
+        if posts:
             await self.prices.bind_waiting(
                 publication_id, first.channel_id, {m.id for m in messages}, text_type
             )
@@ -104,7 +104,7 @@ class PublicationService:
             first_message_id=first.id,
             text_type=text_type,
             message_count=len(messages),
-            new_lots=len(cards),
+            new_lots=len(posts),
             photos=len(photos),
         )
         return publication_id
@@ -117,15 +117,13 @@ class PublicationService:
         text_type: str,
         *,
         cards: list[ClothDescription] | None,
-        clothes_type: int | None,
         photos: list[StoredPhoto] | None,
+        category_ids: Mapping[int, int] | None = None,
         pricing: PricingAnalysis | None = None,
     ) -> None:
         self.db.add(publication)
         known = {m.id: m for m in publication.messages}
-        before = "\n".join(
-            m.text for m in publication.messages if m.text and not m.deleted
-        )
+        before = saved_source_text(publication)
         removed = {id_ for id_ in deleted_ids & known.keys() if not known[id_].deleted}
         for id_ in removed:
             known[id_].deleted = True
@@ -223,15 +221,16 @@ class PublicationService:
                             action="supersede_older_events",
                             post_id=post.id,
                         )
+            # Positions refer to the reconciled additions, never to existing UUIDs.
             new_posts = self.posts.add_positioned(
-                publication.id, clothes_type, additions
+                publication.id, additions, category_ids=category_ids
             )
             # A generic future reply must not disable all cards from a multi-lot source.
             revised_type = "multiple_clothes" if multiple else text_type
             publication.text_type = revised_type
             if text_type == "sold" and not publication.posts:
                 await self._apply_sold_reply(messages)
-            if cards:
+            if cards and (publication.posts or new_posts):
                 await self.prices.bind_waiting(
                     publication.id,
                     first.channel_id,
@@ -255,16 +254,15 @@ class PublicationService:
                 for photo in publication.photos
             }
             lot_ids = prior_lots or {post.position: post.id for post in new_posts}
-            first_lot = min(
-                [*publication.posts, *new_posts],
-                key=lambda post: post.position,
-                default=None,
+            cover_owner = next(
+                (p.id for p in [*publication.posts, *new_posts] if p.position == 1),
+                None,
             )
             for position, photo in enumerate(photos, start=1):
                 post_id = None
                 if publication.text_type == "multiple_clothes":
-                    if position == 1 and anchor_cover and first_lot is not None:
-                        post_id = first_lot.id
+                    if position == 1 and anchor_cover:
+                        post_id = cover_owner
                     else:
                         post_id = existing_links.get(
                             (photo.message_id, photo.telegram_photo_id)
@@ -327,3 +325,7 @@ class PublicationService:
 
 def _source_text(messages: list[MessageSnap]) -> str:
     return "\n".join(m.text for m in messages if m.text and m.text.strip())
+
+
+def saved_source_text(publication: Publication) -> str:
+    return "\n".join(m.text for m in publication.messages if m.text and not m.deleted)

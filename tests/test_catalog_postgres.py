@@ -36,6 +36,7 @@ from worker.repositories.channel_repo import ChannelRepository
 from worker.repositories.publication_repo import PublicationRepository
 from worker.schemas.analysis import (
     ClothDescription,
+    ImageAnalysis,
     Price,
     Sale,
     TextTypeClassification,
@@ -49,7 +50,7 @@ from worker.schemas.catalog import (
     SOLD_PREVIEW_ROUTE,
     preview_photo_path,
 )
-from worker.schemas.image import StoredPhoto
+from worker.schemas.image import ImageSnap, StoredPhoto
 from worker.schemas.messages import MessageSnap
 from worker.scripts import backfill_price_events
 from worker.services import pricing
@@ -182,7 +183,12 @@ async def test_deleted_post_restores_previous_price_and_base_via_real_queries(
     peer = tl.InputPeerChannel(channel.id, 123)
 
     async with db() as session:
-        session.add(Channel(id=channel_id, title="Shop", username="shop"))
+        session.add_all(
+            [
+                Channel(id=channel_id, title="Shop", username="shop"),
+                Category(id=401, name="Кардиган"),
+            ]
+        )
 
     def msg(id_, text, *, at=FIRST, edited=None, reply=None):
         return TelegramMessage(
@@ -197,7 +203,7 @@ async def test_deleted_post_restores_previous_price_and_base_via_real_queries(
     first_event_time = FIRST + timedelta(minutes=1)
     change = msg(11, "3 500 ₽", at=first_event_time, reply=10)
     latest = msg(12, "3 000 ₽", at=first_event_time, reply=10)
-    messages = {10: msg(10, "Куртка 4 500 ₽"), 11: change, 12: latest}
+    messages = {10: msg(10, "Кардиган 4 500 ₽"), 11: change, 12: latest}
 
     async def history(_, *, reverse, offset_id, limit=None):
         for id_ in sorted(messages, reverse=not reverse):
@@ -211,7 +217,7 @@ async def test_deleted_post_restores_previous_price_and_base_via_real_queries(
 
     async def classify(text):
         return TextTypeClassification(
-            text_type="cloth_description" if text.startswith("Куртка ") else "price"
+            text_type="cloth_description" if text.startswith("Кардиган ") else "price"
         )
 
     async def parse_price(text, kind):
@@ -222,7 +228,8 @@ async def test_deleted_post_restores_previous_price_and_base_via_real_queries(
         assert kind == "cloth_description"
         # An unrelated edit must not advance the base price even if extraction drifts.
         return card(
-            "Куртка", "500 ₽" if text.endswith("!") else text.removeprefix("Куртка ")
+            "Кардиган",
+            "500 ₽" if text.endswith("!") else text.removeprefix("Кардиган "),
         )
 
     monkeypatch.setattr(observer, "analyze_type", classify)
@@ -265,7 +272,7 @@ async def test_deleted_post_restores_previous_price_and_base_via_real_queries(
         await update_(tl.UpdateEditChannelMessage(messages[12], 1, 1))
         assert (await shown())["price"] == "2 900 ₽"
         # An unrelated source edit does not advance the listing's price timestamp.
-        messages[10] = msg(10, "Куртка 4 500 ₽!", edited=FIRST + timedelta(minutes=3))
+        messages[10] = msg(10, "Кардиган 4 500 ₽!", edited=FIRST + timedelta(minutes=3))
         await update_(tl.UpdateEditChannelMessage(messages[10], 2, 1))
         current = await shown()
         assert (current["price"], current["base_price"]) == ("2 900 ₽", "4 500 ₽")
@@ -295,7 +302,7 @@ async def test_deleted_post_restores_previous_price_and_base_via_real_queries(
             "value": "-500 ₽",
         }
 
-        messages[10] = msg(10, "Куртка 4 100 ₽", edited=FIRST + timedelta(minutes=5))
+        messages[10] = msg(10, "Кардиган 4 100 ₽", edited=FIRST + timedelta(minutes=5))
         await update_(tl.UpdateEditChannelMessage(messages[10], 5, 1))
         current = await shown()
         assert (current["id"], current["price"], current["base_price"]) == (
@@ -339,7 +346,6 @@ async def test_private_panel_shows_registered_channels_and_cards_without_allowli
                 [snap(monitored, message_id, "private_source_text")],
                 "cloth_description",
                 cards=[card(name, "2 000 ₽", brand="Sample")],
-                clothes_type=None,
                 photos=[
                     StoredPhoto(
                         message_id, 100 + message_id, f"fake/panel-{message_id}.jpg"
@@ -350,7 +356,6 @@ async def test_private_panel_shows_registered_channels_and_cards_without_allowli
             [snap(monitored, 3, "Продано", reply=2)],
             "sold",
             cards=[],
-            clothes_type=None,
             photos=[],
         )
         ids = dict(
@@ -487,7 +492,7 @@ async def test_catalog_visibility_search_prices_sales_pagination_and_photos(db, 
                 [snap(channel, id_, item.name, date=FIRST + timedelta(minutes=id_))],
                 "cloth_description",
                 cards=[item],
-                clothes_type=511,
+                category_ids={1: 511},
                 photos=[StoredPhoto(1, n, f"fake/{n} sample.jpg") for n in (2, 1)]
                 if channel is shop and id_ == 1
                 else [],
@@ -516,7 +521,6 @@ async def test_catalog_visibility_search_prices_sales_pagination_and_photos(db, 
                 [snap(shop, id_, text, reply=reply)],
                 "sale",
                 cards=[],
-                clothes_type=None,
                 photos=[],
                 pricing=PricingAnalysis(event),
             )
@@ -611,7 +615,7 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
     async with db() as session:
         session.add(shop)
         await PublicationService(session).save(
-            messages, "multiple_clothes", cards=items, clothes_type=None, photos=photos
+            messages, "multiple_clothes", cards=items, photos=photos
         )
 
     async def products():
@@ -721,7 +725,6 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
             {30},
             "multiple_clothes",
             cards=None,
-            clothes_type=None,
             photos=[StoredPhoto(31, 131, "fake/31.jpg", 1), *photos[2:]],
         )
 
@@ -756,13 +759,121 @@ async def test_multi_lot_album_pins_cover_and_keeps_photo_owners_after_deletion(
             set(range(31, 36)),
             "multiple_clothes",
             cards=None,
-            clothes_type=None,
             photos=None,
         )
     assert (await api.get(remaining)).status_code == 404
     assert (await api.get(detail)).status_code == 404
     assert (await api.get(f"{detail}/telegram/channel")).status_code == 404
     assert reader.call_count == 4
+
+
+async def test_album_categories_use_text_then_owned_photos_and_only_write_new_lots(
+    db, monkeypatch
+):
+    shop = Channel(id=-1000000000098, username="category_test", title="Category test")
+    async with db() as session:
+        session.add_all(
+            [
+                shop,
+                Category(id=601, name="Верх"),
+                Category(id=602, name="Куртка", parent_id=601),
+                Category(id=603, name="Худи", parent_id=601),
+                Category(id=604, name="Шапка"),
+            ]
+        )
+
+    jacket = card("Куртка", "4\u202f500 ₽").model_copy(
+        update={"measures": "Плечи 42.5 см"}
+    )
+    model, unknown = card("Модель A", "€80"), card("Верх", "900 ₽")
+    original_text = "Куртка — 4\u202f500 ₽\nМодель A — €80\nВерх — 900 ₽\n@demo_contact"
+    messages = [
+        snap(shop, id_, original_text if id_ == 10 else None).model_copy(
+            update={
+                "grouped_id": 40,
+                "images": [
+                    tl.MessageMediaPhoto(
+                        photo=tl.Photo(id_ + 100, 0, b"", FIRST, [], 1)
+                    )
+                ],
+            }
+        )
+        for id_ in (10, 11, 12, 13)
+    ]
+    service = Mock(
+        get_client=Mock(),
+        download_image=AsyncMock(
+            side_effect=lambda media: ImageSnap(b"test", "test", media.photo.id)
+        ),
+    )
+    watcher = observer.Observer(service)
+    monkeypatch.setattr(
+        observer,
+        "analyze_type",
+        AsyncMock(return_value=TextTypeClassification(text_type="multiple_clothes")),
+    )
+    extract = AsyncMock(return_value=[jacket, model, unknown])
+    assign = AsyncMock(return_value={3: 2, 4: 1})
+    vision = AsyncMock(return_value=ImageAnalysis(clothes_type=603, image_numbers=[1]))
+    upload = Mock(side_effect=lambda _, _channel, _message, id_: f"fake/{id_}.jpg")
+    monkeypatch.setattr(observer, "analyze_text", extract)
+    monkeypatch.setattr(observer, "match_album_photos", assign)
+    monkeypatch.setattr(observer, "analyze_images", vision)
+    monkeypatch.setitem(sys.modules, "worker.s3", SimpleNamespace(s3_put_image=upload))
+
+    async def get_album() -> Publication:
+        async with db() as session:
+            saved = await PublicationRepository(session).find(shop.id, [10], 40)
+            assert saved is not None
+            return saved
+
+    await watcher._persist_publication(
+        shop.id, None, messages, set(), None, lambda: False
+    )
+    first = await get_album()
+    assert [(lot.name, lot.kind) for lot in first.posts] == [
+        ("Куртка", 602),
+        ("Модель A", 603),
+    ]
+    ids = {lot.name: lot.id for lot in first.posts}
+    owners = [ids["Куртка"], None, ids["Модель A"], ids["Куртка"]]
+    assert [photo.post_id for photo in first.photos] == owners
+    (photos,) = vision.await_args.args
+    assert [image.image_id for image in photos] == [112]
+    assert 601 not in {
+        category.id for category in vision.await_args.kwargs["categories"]
+    }
+
+    hat = card("Шапка", "400 ₽")
+    revised_model = model.model_copy(update={"price": "€75"})
+    new_unknown = card("Модель B", "120 ₽")
+    # The model order differs from source order, and both captures include unknown lots.
+    extract.return_value = [jacket, revised_model, unknown, new_unknown, hat]
+    revised_text = (
+        "Шапка — 400 ₽\nМодель B — 120 ₽\nВерх — 900 ₽\n"
+        "Куртка — 4\u202f500 ₽\nМодель A — €75\n@demo_contact"
+    )
+    revised = [
+        messages[0].model_copy(update={"text": revised_text, "edit_date": NOW}),
+        *messages[1:],
+    ]
+    await watcher._persist_publication(
+        shop.id, first, revised, set(), None, lambda: False
+    )
+    after = await get_album()
+
+    assert [(lot.name, lot.kind, lot.price) for lot in after.posts] == [
+        ("Шапка", 604, "400 ₽"),
+        ("Куртка", 602, "4\u202f500 ₽"),
+        ("Модель A", 603, "€75"),
+    ]
+    assert {lot.name: lot.id for lot in after.posts if lot.name != "Шапка"} == ids
+    assert [lot.position for lot in after.posts] == [1, 3, 4]
+    assert after.posts[1].measures == "Плечи 42.5 см"
+    assert [photo.post_id for photo in after.photos] == owners
+    assert service.download_image.await_count == upload.call_count == 4
+    assign.assert_awaited_once()
+    vision.assert_awaited_once()
 
 
 async def test_sold_preview_is_private_preserves_lots_and_excludes_full_deletions(
@@ -802,7 +913,6 @@ async def test_sold_preview_is_private_preserves_lots_and_excludes_full_deletion
                 [snap(channel, id_, name)],
                 "cloth_description",
                 cards=[card(name, "4 500 ₽")],
-                clothes_type=None,
                 photos=[StoredPhoto(id_, id_ + 100, f"fake/{id_}.jpg")],
             )
         await service.save(
@@ -817,7 +927,6 @@ async def test_sold_preview_is_private_preserves_lots_and_excludes_full_deletion
             ],
             "multiple_clothes",
             cards=[card("Куртка", "4 500 ₽"), scarf],
-            clothes_type=None,
             photos=[
                 StoredPhoto(3, 103, "fake/3.jpg", 1),
                 StoredPhoto(4, 104, "fake/4.jpg", 2),
@@ -838,7 +947,6 @@ async def test_sold_preview_is_private_preserves_lots_and_excludes_full_deletion
                 [snap(channel, 5, "Продано", reply=1)],
                 "sold",
                 cards=[],
-                clothes_type=None,
                 photos=[],
             )
         album = await repo.find(shop.id, [3], None)
@@ -850,7 +958,6 @@ async def test_sold_preview_is_private_preserves_lots_and_excludes_full_deletion
             set(),
             "multiple_clothes",
             cards=[scarf],
-            clothes_type=None,
             photos=None,
         )
         await service.revise(
@@ -859,7 +966,6 @@ async def test_sold_preview_is_private_preserves_lots_and_excludes_full_deletion
             {2},
             "cloth_description",
             cards=None,
-            clothes_type=None,
             photos=None,
         )
 
@@ -954,7 +1060,6 @@ async def test_price_event_on_a_multi_lot_publication_changes_only_named_lot(db,
                 card("Худи", "4 000 ₽", size="S"),
                 card("Худи", "4 500 ₽", size="L"),
             ],
-            clothes_type=None,
             photos=[],
         )
         for id_, text, value, reply in [
@@ -978,7 +1083,6 @@ async def test_price_event_on_a_multi_lot_publication_changes_only_named_lot(db,
                 [snap(shop, id_, text, reply=reply)],
                 "price",
                 cards=[],
-                clothes_type=None,
                 photos=[],
                 pricing=PricingAnalysis(event),
             )
@@ -1027,7 +1131,6 @@ async def test_late_listing_and_bounded_backfill_without_telegram(
             [snap(shop, 11, "3000", reply=10)],
             "price",
             cards=[],
-            clothes_type=None,
             photos=[],
             pricing=PricingAnalysis(event),
         )
@@ -1035,21 +1138,18 @@ async def test_late_listing_and_bounded_backfill_without_telegram(
             [snap(shop, 10, "Куртка")],
             "cloth_description",
             cards=[card("Куртка", "4000")],
-            clothes_type=None,
             photos=[],
         )
         await service.save(
             [snap(shop, 12, "2500", date=FIRST + timedelta(minutes=1), reply=10)],
             "price",
             cards=[],
-            clothes_type=None,
             photos=[],
         )
         await service.save(
             [snap(shop, 13, "Цена завтра", reply=10)],
             "price",
             cards=[],
-            clothes_type=None,
             photos=[],
         )
 
