@@ -97,15 +97,42 @@ CARD_STYLES = """
   .lot-back { display: inline-block; padding: .5rem 0; margin-bottom: .75rem; text-underline-offset: .2em; }
   .lot-layout { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 1.15rem; align-items: start; }
   .detail-gallery { min-width: 0; margin: 0; }
+  .photo-carousel { position: relative; }
   .detail-cover { aspect-ratio: 4 / 3; border-radius: 1rem; overflow: hidden; }
   .detail-cover img { object-fit: contain; }
-  .photo-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: .65rem 0 0; }
-  .photo-step, .photo-original, .photo-retry {
-    color: inherit; font: inherit; background: var(--card-surface); border: 1px solid var(--card-border);
-    border-radius: .7rem; min-width: 2.75rem; padding: .65rem .8rem; text-align: center; text-decoration: none;
+  button.detail-cover { inline-size: 100%; border: 0; padding: 0; font: inherit; cursor: zoom-in; }
+  button.detail-cover:focus-visible { outline-offset: -3px; }
+  [data-photo-swipe] { touch-action: pan-y pinch-zoom; user-select: none; }
+  [data-photo-swipe] img { pointer-events: none; }
+  .photo-control, .photo-expand, .photo-count {
+    position: absolute; color: #fff; background: #101622ed; border-radius: .7rem;
   }
-  .photo-retry { cursor: pointer; }
-  .photo-step[aria-current="true"] { background: var(--action-primary); color: #fff; border-color: var(--action-primary); }
+  .photo-control {
+    min-inline-size: 2.75rem; min-block-size: 2.75rem; padding: .35rem .7rem;
+    border: 1px solid #ffffff60; font: inherit; cursor: pointer; touch-action: manipulation;
+  }
+  .photo-control:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+  .photo-prev, .photo-next, .photo-close { font-size: 1.65rem; line-height: 1; }
+  .photo-prev, .photo-next { inset-block-start: 50%; transform: translateY(-50%); }
+  .photo-prev { inset-inline-start: .55rem; }
+  .photo-next { inset-inline-end: .55rem; }
+  .photo-close, .photo-expand { inset-block-start: .55rem; inset-inline-end: .55rem; }
+  .photo-expand { padding: .3rem .55rem; font-size: 1.1rem; line-height: 1; }
+  .photo-count, .photo-retry { inset-inline-start: 50%; transform: translateX(-50%); }
+  .photo-count { inset-block-end: .55rem; padding: .3rem .65rem; font-size: .8125rem; pointer-events: none; }
+  .photo-retry { inset-block-start: calc(50% + 1rem); white-space: nowrap; }
+  .photo-viewer {
+    position: fixed; inset: 0; box-sizing: border-box; margin: 0; padding: 0; border: 0;
+    width: 100%; height: 100%; height: 100dvh; max-width: none; max-height: none; overflow: hidden;
+    background: #0b0e13; color: #fff; --card-muted: #d1d8e4;
+  }
+  .photo-viewer:not([open]) { display: none; }
+  .photo-viewer::backdrop { background: #0b0e13; }
+  :root:has(.photo-viewer[open]) { overflow: hidden; }
+  .photo-viewer-stage {
+    position: absolute; inset: 0; display: grid; place-items: center; text-align: center; touch-action: pinch-zoom;
+  }
+  .photo-viewer-stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
   .lot-info { padding: clamp(1.15rem, 3vw, 2rem); overflow-wrap: anywhere; }
   .lot-info h1 { font-size: clamp(1.65rem, 4vw, 2.5rem); line-height: 1.1; margin: .25rem 0 .9rem; }
   .lot-info .lot-label + .lot-title { margin-top: .25rem; }
@@ -128,44 +155,122 @@ CARD_STYLES = """
 PHOTO_SCRIPT = """
 (() => {
   const selector = "img[data-card-photo]";
-  function showError(image, failed) {
-    image.hidden = failed;
-    image.parentElement.querySelector("[data-photo-error]").hidden = !failed;
-    const retry = image.closest(".detail-gallery")?.querySelector(".photo-retry");
-    if (retry) retry.hidden = !failed;
+  function setPhotoState(image, state) {
+    const stage = image.parentElement;
+    image.hidden = state !== "ready";
+    stage.querySelector("[data-photo-error]").hidden = state !== "error";
+    const loading = stage.querySelector("[data-photo-loading]");
+    if (loading) loading.hidden = state !== "loading";
+    const retry = stage.parentElement.querySelector("[data-photo-retry]");
+    if (retry) retry.hidden = state !== "error";
   }
   document.addEventListener("error", event => {
-    if (event.target.matches?.(selector)) showError(event.target, true);
+    if (event.target.matches?.(selector) && event.target.hasAttribute("src")) {
+      setPhotoState(event.target, "error");
+    }
   }, true);
   document.addEventListener("load", event => {
-    if (event.target.matches?.(selector)) showError(event.target, false);
+    if (event.target.matches?.(selector)) setPhotoState(event.target, "ready");
   }, true);
   for (const image of document.querySelectorAll(selector)) {
-    if (image.complete && !image.naturalWidth) showError(image, true);
+    if (image.hasAttribute("src") && image.complete && !image.naturalWidth) {
+      setPhotoState(image, "error");
+    }
   }
+
+  function bindSwipe(stage, move) {
+    let start;
+    let swiped = false;
+    stage.addEventListener("pointerdown", event => {
+      if (!event.isPrimary) {
+        start = null;
+        return;
+      }
+      swiped = false;
+      if (event.pointerType === "mouse") return;
+      start = {id: event.pointerId, x: event.clientX, y: event.clientY};
+    });
+    stage.addEventListener("pointercancel", () => { start = null; });
+    stage.addEventListener("pointerup", event => {
+      if (start?.id !== event.pointerId) return;
+      const dx = event.clientX - start.x;
+      const dy = event.clientY - start.y;
+      start = null;
+      if (Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+        swiped = true;
+        move(dx < 0 ? 1 : -1);
+      }
+    });
+    // A swipe should not also activate the photo button on touch browsers.
+    stage.addEventListener("click", event => {
+      if (swiped && event.detail > 0) event.stopImmediatePropagation();
+    }, true);
+  }
+
   const gallery = document.querySelector(".detail-gallery");
-  const image = gallery?.querySelector(selector);
-  if (!image) return;
-  const stage = image.parentElement;
-  const original = gallery.querySelector(".photo-original");
-  gallery.addEventListener("click", event => {
-    if (event.target.closest(".photo-retry")) {
-      const src = image.getAttribute("src");
-      image.removeAttribute("src");
-      showError(image, false);
-      image.src = src;
+  if (!gallery) return;
+  const carousel = gallery.querySelector(".photo-carousel");
+  const dialog = gallery.querySelector(".photo-viewer");
+  const entries = gallery.querySelector("template").content.querySelectorAll("[data-original]");
+  const open = carousel.querySelector("[data-photo-swipe]");
+  const close = dialog.querySelector(".photo-close");
+  let index = 0;
+
+  function showPhoto(view, retry = false) {
+    const photo = entries[index].dataset;
+    const url = view === dialog ? photo.original : photo.preview;
+    const count = view.querySelector(".photo-count");
+    if (count) count.textContent = `${index + 1} / ${entries.length}`;
+    const alt = `Фото ${index + 1} из ${entries.length}`;
+    const previous = view.querySelector(selector);
+    if (!retry && previous.getAttribute("src") === url) {
+      previous.alt = alt;
       return;
     }
-    const step = event.target.closest(".photo-step");
-    if (!step || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    event.preventDefault();
-    if (step.getAttribute("aria-current") === "true") return;
-    gallery.querySelector(".photo-step[aria-current]").removeAttribute("aria-current");
-    step.setAttribute("aria-current", "true");
-    stage.href = original.href = step.href;
-    image.alt = step.getAttribute("aria-label");
-    showError(image, false);
-    image.src = step.dataset.preview;
+    // Replace the node so a slow response for the previous slide cannot appear in this one.
+    const image = new Image();
+    image.dataset.cardPhoto = "";
+    image.decoding = "async";
+    image.alt = alt;
+    previous.replaceWith(image);
+    setPhotoState(image, "loading");
+    image.src = url;
+  }
+
+  function move(step) {
+    if (entries.length < 2) return;
+    index = (index + step + entries.length) % entries.length;
+    showPhoto(dialog.open ? dialog : carousel);
+  }
+
+  const initial = carousel.querySelector(selector);
+  if (!initial.complete) setPhotoState(initial, "loading");
+  open.addEventListener("click", () => {
+    dialog.showModal();
+    showPhoto(dialog);
+  });
+  close.addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => {
+    if (dialog.open) return;
+    dialog.querySelector(selector).removeAttribute("src");
+    showPhoto(carousel);
+    open.focus({preventScroll: true});
+  });
+  for (const view of [carousel, dialog]) {
+    view.querySelector(".photo-prev")?.addEventListener("click", () => move(-1));
+    view.querySelector(".photo-next")?.addEventListener("click", () => move(1));
+    view.querySelector("[data-photo-retry]").addEventListener("click", () => {
+      (view === dialog ? close : open).focus({preventScroll: true});
+      showPhoto(view, true);
+    });
+    bindSwipe(view.querySelector("[data-photo-swipe]"), move);
+  }
+  gallery.addEventListener("keydown", event => {
+    if (entries.length < 2 || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      move(event.key === "ArrowLeft" ? -1 : 1);
+    }
   });
 })();
 """
@@ -341,12 +446,20 @@ def _preview_url(url: str) -> str:
     return f"{url}?size=preview" if parse_preview_photo_path(url) is not None else url
 
 
+_PHOTO_ERROR = (
+    '<span class="card-meta" data-photo-error hidden>Фото не загрузилось</span>'
+)
+_PHOTO_LOADING = (
+    '<span class="card-meta" data-photo-loading hidden>Загрузка фото…</span>'
+)
+
+
 def _photo(url: str, *, primary: bool) -> str:
     src = escape(_preview_url(url), quote=True)
     priority = 'loading="eager" fetchpriority="high"' if primary else 'loading="lazy"'
     return (
         f'<img src="{src}" {priority} decoding="async" alt="Фото 1" data-card-photo>'
-        '<span class="card-meta" data-photo-error hidden>Фото не загрузилось</span>'
+        f"{_PHOTO_ERROR}"
     )
 
 
@@ -500,25 +613,40 @@ def _sale_chips(card: PreviewCard) -> str:
     )
 
 
+def _photo_controls(count: int) -> str:
+    arrows = (
+        '<button class="photo-control photo-prev" type="button" aria-label="Предыдущее фото">‹</button>'
+        '<button class="photo-control photo-next" type="button" aria-label="Следующее фото">›</button>'
+        f'<span class="photo-count" role="status">1 / {count}</span>'
+        if count > 1
+        else ""
+    )
+    return (
+        f'{arrows}<button class="photo-control photo-retry" type="button" '
+        "data-photo-retry hidden>Повторить загрузку</button>"
+    )
+
+
 def _detail_gallery(photos: list[tuple[str, str]]) -> str:
     if not photos:
         return '<div class="detail-cover card-meta">Нет фото</div>'
-    first = escape(photos[0][0], quote=True)
-    steps = []
-    if len(photos) > 1:
-        for n, (url, _) in enumerate(photos, 1):
-            current = ' aria-current="true"' if n == 1 else ""
-            steps.append(
-                f'<a class="photo-step" href="{escape(url, quote=True)}" target="_blank" '
-                f'rel="noopener noreferrer" data-preview="{escape(_preview_url(url), quote=True)}" '
-                f'aria-label="Фото {n}"{current}>{n}</a>'
-            )
+    entries = "".join(
+        f'<span data-original="{escape(url, quote=True)}" '
+        f'data-preview="{escape(_preview_url(url), quote=True)}"></span>'
+        for url, _ in photos
+    )
+    first = _photo(photos[0][0], primary=True)
+    controls = _photo_controls(len(photos))
     return (
-        f'<figure class="detail-gallery"><a class="detail-cover" href="{first}" target="_blank" '
-        f'rel="noopener noreferrer" aria-label="Открыть полноразмерное фото">{_photo(photos[0][0], primary=True)}</a>'
-        f'<div class="photo-tools" aria-label="Фотографии">{"".join(steps)}'
-        f'<a class="photo-original" href="{first}" target="_blank" rel="noopener noreferrer">В полном размере</a>'
-        '<button class="photo-retry" type="button" hidden>Повторить загрузку</button></div></figure>'
+        '<figure class="detail-gallery" aria-label="Фотографии товара">'
+        '<div class="photo-carousel"><button class="detail-cover" type="button" data-photo-swipe '
+        'aria-haspopup="dialog" aria-controls="photo-viewer" aria-label="Открыть фото на весь экран">'
+        f'{first}{_PHOTO_LOADING}<span class="photo-expand" aria-hidden="true">⛶</span></button>{controls}</div>'
+        '<dialog class="photo-viewer" id="photo-viewer" aria-label="Полноэкранный просмотр фото">'
+        '<div class="photo-viewer-stage" data-photo-swipe><img alt="" data-card-photo hidden>'
+        f'{_PHOTO_ERROR}{_PHOTO_LOADING}</div>{controls}<button class="photo-control photo-close" '
+        'type="button" aria-label="Закрыть фото" autofocus>×</button></dialog>'
+        f"<template>{entries}</template></figure>"
     )
 
 

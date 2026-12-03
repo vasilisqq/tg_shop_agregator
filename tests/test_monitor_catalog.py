@@ -601,10 +601,19 @@ async def test_card_has_full_details_one_initial_photo_and_only_private_telegram
         assert "Куртки" in reply.text and "Марка &lt;ателье&gt;" in reply.text
         assert "Плечи 42 см\nРукав 60 см" in reply.text
         assert "2.990₽" in reply.text and "Акция -10%" in reply.text
-        assert reply.text.count("<img ") == 1
+        assert reply.text.count("<img src=") == 1
         assert f'src="{asset}?size=preview"' in reply.text
-        assert f'data-preview="{other}?size=preview"' in reply.text
-        assert 'aria-label="Фото 2"' in reply.text
+        assert (
+            f'<span data-original="{other}" data-preview="{other}?size=preview"></span>'
+            in reply.text
+        )
+        assert 'aria-haspopup="dialog" aria-controls="photo-viewer"' in reply.text
+        assert '<dialog class="photo-viewer" id="photo-viewer"' in reply.text
+        assert 'aria-label="Закрыть фото"' in reply.text
+        assert reply.text.count('aria-label="Предыдущее фото"') == 2
+        assert reply.text.count('aria-label="Следующее фото"') == 2
+        assert reply.text.count('role="status">1 / 2</span>') == 2
+        assert 'target="_blank"' not in reply.text and "photo-step" not in reply.text
         assert (
             f'href="{route}/telegram/seller"' in reply.text
             and "Написать продавцу" in reply.text
@@ -634,6 +643,21 @@ async def test_card_has_full_details_one_initial_photo_and_only_private_telegram
         )
         assert (await client.get(f"/catalog/{uuid4()}")).status_code == 404
     assert all(request.host == "api" for request in requests)
+
+
+def test_single_photo_has_fullscreen_viewer_without_navigation():
+    lot = _lot(photos=[{"position": 1, "url": f"{_TEST_PHOTOS}/cover.jpg"}])
+    detail = PreviewDetail(
+        card=PreviewCard.from_product(lot), can_contact=False, can_open_source=False
+    )
+    content, origins = monitor_catalog.render_card_detail(detail)
+    assert origins == {_TEST_PHOTOS}
+    assert 'aria-label="Открыть фото на весь экран"' in content
+    assert '<dialog class="photo-viewer"' in content
+    assert content.count("<img src=") == 1
+    assert 'class="photo-count"' not in content
+    assert 'aria-label="Предыдущее фото"' not in content
+    assert 'aria-label="Следующее фото"' not in content
 
 
 @pytest.mark.asyncio
@@ -666,6 +690,8 @@ async def test_sold_detail_hides_seller_and_panel_rechecks_the_redirect(
             and "Продано" in reply.text
             and "Нет фото" in reply.text
         )
+        assert "<dialog" not in reply.text and "<img " not in reply.text
+        assert "img-src" not in reply.headers["Content-Security-Policy"]
         assert "Написать продавцу" not in reply.text
         redirect = await client.get(f"{route}/telegram/channel")
         assert redirect.status_code == 404 and "Location" not in redirect.headers
