@@ -6,6 +6,7 @@ import { createCategoryPicker } from "./category-picker.mjs";
 import { createCoverLoader, json, waitUpTo } from "./loading.mjs";
 
 const STARTUP_PRELOAD_BUDGET = 1200;
+const PRODUCT_NAVIGATION_BUDGET = 7000;
 const LEAD_COVERS = 4;
 const FEED_LOOKAHEAD = 640;
 
@@ -13,6 +14,7 @@ const byId = (id) => document.getElementById(id);
 const search = byId("search");
 const sortControl = byId("sort-control");
 const grid = byId("items");
+const productStartup = byId("product-startup");
 const status = byId("result-count");
 const filterButton = byId("filter-button");
 const filterReset = byId("filter-reset");
@@ -42,6 +44,7 @@ let searchTimer;
 let facets;
 let facetStatus;
 let facetRequest;
+let productStartupTimer;
 
 minField.max = maxField.max = String(MAX_PRICE);
 
@@ -306,6 +309,24 @@ byId("feed-retry").addEventListener("click", () => {
   setTail("loading");
   grid.lastElementChild?.querySelector(".card-open").focus({ preventScroll: true });
   void prepareNext(feed);
+});
+
+function dismissProductStartup() {
+  productStartup.hidden = true;
+  clearTimeout(productStartupTimer);
+}
+
+grid.addEventListener("click", (event) => {
+  if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (!event.target.closest(".card-open")) return;
+  // Keep native navigation and show the scene while the product HTML is on its way.
+  productStartup.hidden = false;
+  clearTimeout(productStartupTimer);
+  productStartupTimer = setTimeout(dismissProductStartup, PRODUCT_NAVIGATION_BUDGET);
+});
+window.addEventListener("pagehide", dismissProductStartup);
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) dismissProductStartup();
 });
 
 if (typeof IntersectionObserver === "function") {

@@ -7,9 +7,26 @@
   <title>$title</title>
   <link rel="icon" href="/assets/catalog.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="modulepreload" href="/js/loading.mjs">
+  <link rel="modulepreload" href="/js/photo-swipe.mjs">
   <script type="module" src="/js/product.mjs"></script>
 </head>
 <body>
+  <div class="product-startup product-preview-startup" id="product-startup"$startup_hidden>
+    <noscript><span hidden></span></noscript>
+    <div class="startup-scene" aria-hidden="true">
+      <div class="lot-objects">
+        <div class="lot-box-face lot-box-floor"></div>
+        <div class="lot-box-face lot-box-back"></div>
+        <div class="lot-box-face lot-box-side lot-box-left"></div>
+        <div class="lot-box-face lot-box-side lot-box-right"></div>
+        <div class="lot-box-face lot-box-front"></div>
+        <div class="lot-box-face lot-box-lid"></div>
+        <div class="lot-tag"></div>
+      </div>
+    </div>
+    <div class="startup-track" role="progressbar" aria-label="Загрузка карточки"></div>
+  </div>
   <main class="shell product-page">
     <a class="product-back" href="$back" aria-label="К каталогу">
       <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m11 5-7 7 7 7M4 12h16"/></svg>

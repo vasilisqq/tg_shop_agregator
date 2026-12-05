@@ -1,8 +1,27 @@
+import { waitUpTo } from "./loading.mjs";
 import { bindFilmstripScroll, bindPhotoSwipe, bindPhotoWheel, loopedIndex } from "./photo-swipe.mjs";
 
+const PREVIEW_STARTUP_BUDGET = 1200;
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const gallery = document.querySelector("#product-gallery");
-if (gallery) bindGallery(gallery);
+if (gallery) void startProduct(gallery);
+
+async function startProduct(gallery) {
+  const startup = document.getElementById("product-startup");
+  try {
+    const lead = bindGallery(gallery).then(async (image) => {
+      if (!image.naturalWidth) return;
+      try {
+        await image.decode?.();
+      } catch {
+        // A WebView may still paint a loaded image even when decode() rejects.
+      }
+    });
+    await waitUpTo(lead, PREVIEW_STARTUP_BUDGET);
+  } finally {
+    startup.hidden = true;
+  }
+}
 
 function bindGallery(gallery) {
   const template = gallery.querySelector("template");
@@ -13,7 +32,7 @@ function bindGallery(gallery) {
     label: `Фото ${i + 1} из ${entries.length}`,
   }));
   const controls = document.querySelector("#gallery-controls").content;
-  bindFilmstrip(gallery.querySelector(".photo-carousel"), photos, controls, bindViewer(photos, controls));
+  return bindFilmstrip(gallery.querySelector(".photo-carousel"), photos, controls, bindViewer(photos, controls));
 }
 
 function onSettled(image, done) {
@@ -116,7 +135,7 @@ function bindFilmstrip(carousel, photos, controls, viewer) {
     track.append(link);
   }
 
-  function watch(index, image) {
+  function watch(index, image, onReady) {
     pending += 1;
     onSettled(image, () => {
       settled[index] = image;
@@ -126,6 +145,7 @@ function bindFilmstrip(carousel, photos, controls, viewer) {
         render(rendered, settled[rendered]);
         rendered += 1;
       }
+      onReady?.(image);
       updateArrows();
       preload();
     });
@@ -140,8 +160,10 @@ function bindFilmstrip(carousel, photos, controls, viewer) {
   }
 
   prepareLink(first, 0);
-  watch(0, first.querySelector("img"));
-  preload();
+  return new Promise((resolve) => {
+    watch(0, first.querySelector("img"), resolve);
+    preload();
+  });
 }
 
 function bindViewer(photos, controls) {

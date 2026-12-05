@@ -511,6 +511,7 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
     for action in ("seller", "channel"):
         assert f'href="{detail_url(coat.name)}/telegram/{action}"' in markup.text
     assert preview in markup.text and "unrelated=value" not in markup.text
+    assert 'id="product-startup">' in markup.text
     assert 'class="photo-expand"' not in markup.text
     assert f'href="{preview}?size=original"' in markup.text
     public_trousers = (await api.get(f"/products/{ids[trousers.name]}")).text
@@ -519,7 +520,8 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
     assert "<h2>Описание</h2>" not in public_trousers
     escaped = (await api.get(f"/products/{ids['Escape']}")).text
     assert (
-        "&lt;b&gt;Example&lt;/b&gt; &amp; Co" in escaped
+        'id="product-startup" hidden' in escaped
+        and "&lt;b&gt;Example&lt;/b&gt; &amp; Co" in escaped
         and "<b>Example</b>" not in escaped
         and "&lt;b&gt;Хлопок&lt;/b&gt; &amp; лён" in escaped
         and "<b>Хлопок</b>" not in escaped

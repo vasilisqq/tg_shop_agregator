@@ -130,5 +130,6 @@ def render_product(
     return _template().substitute(
         title=escape(title),
         back=escape(f"/?{query}" if query else "/"),
+        startup_hidden="" if detail and detail.photos else " hidden",
         content=main,
     )

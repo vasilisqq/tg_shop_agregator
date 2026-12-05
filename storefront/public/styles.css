@@ -113,6 +113,33 @@ img { display: block; max-width: 100%; }
   padding-block: 14px max(var(--catalog-top), env(safe-area-inset-bottom));
 }
 
+.product-startup {
+  position: fixed;
+  inset: 0;
+  z-index: 3;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  padding: max(14px, env(safe-area-inset-top)) 16px max(14px, env(safe-area-inset-bottom));
+  background: var(--bg);
+}
+
+.product-startup:not(.product-preview-startup):not([hidden]) ~ :is(main, .skip-link, .site-footer) { visibility: hidden; }
+
+/* Fail open if the product module can't load; <noscript> skips the wait entirely. */
+.product-preview-startup { display: none; }
+.product-preview-startup:not([hidden]):not(:has(noscript > span)) {
+  display: grid;
+  animation: product-startup-timeout 1.2s step-end forwards;
+}
+
+.product-preview-startup:not([hidden]):not(:has(noscript > span)) + .product-page {
+  animation: product-page-timeout 1.2s step-end;
+}
+
+@keyframes product-startup-timeout { to { visibility: hidden; } }
+@keyframes product-page-timeout { from { visibility: hidden; } }
+
 .startup-scene {
   --plate-width: clamp(100px, min(42vw, 26vh), 188px);
   position: relative;
@@ -207,6 +234,87 @@ img { display: block; max-width: 100%; }
 }
 
 .startup-print { display: block; width: 100%; }
+
+.lot-objects {
+  --box-width: clamp(106px, min(41vw, 36vh), 174px);
+  --box-depth: calc(var(--box-width) * .62);
+  --half-depth: calc(var(--box-depth) / 2);
+  position: relative;
+  width: var(--box-width);
+  aspect-ratio: 5 / 2;
+  transform: translate(-10%, 12%) rotateX(-24deg) rotateY(-25deg) rotateZ(-8deg);
+  transform-style: preserve-3d;
+}
+
+.lot-box-face {
+  position: absolute;
+  border: 1px solid #a49b8570;
+  border-block-start-color: #c6b99d94;
+}
+
+.lot-box-front {
+  inset: 0;
+  background: linear-gradient(145deg, #615c51, #3b3832 49%, #292724);
+  transform: translateZ(var(--half-depth));
+}
+
+.lot-box-back {
+  inset: 0;
+  background: linear-gradient(165deg, #4e4a40, #242320);
+  transform: translateZ(calc(-1 * var(--half-depth)));
+}
+
+.lot-box-side { inset-block: 0; width: var(--box-depth); background: linear-gradient(120deg, #554f44, #282622); }
+.lot-box-left { left: 0; transform-origin: left; transform: translateZ(var(--half-depth)) rotateY(90deg); }
+.lot-box-right { right: 0; transform-origin: right; transform: translateZ(var(--half-depth)) rotateY(-90deg); }
+.lot-box-floor {
+  inset: auto 0 0;
+  height: var(--box-depth);
+  background: linear-gradient(125deg, #36332d, #24231f);
+  transform-origin: bottom;
+  transform: translateZ(var(--half-depth)) rotateX(90deg);
+}
+
+.lot-box-lid {
+  inset: auto 0 100%;
+  height: var(--box-depth);
+  border-radius: 6px 6px 0 0;
+  background: linear-gradient(140deg, #777063, #444038 59%, #302d27);
+  transform-origin: bottom;
+  transform: translateZ(calc(-1 * var(--half-depth))) rotateX(48deg);
+}
+
+.lot-box-front::after, .lot-box-lid::after {
+  content: "";
+  position: absolute;
+  inset: 18% 9% 18%;
+  border-block-start: 1px solid #c2b59b40;
+}
+
+.lot-tag {
+  position: absolute;
+  inset: -38% auto auto 77%;
+  width: 32%;
+  aspect-ratio: 5 / 7;
+  border: 1px solid #b6aa94a0;
+  border-radius: 5px;
+  clip-path: polygon(22% 0, 78% 0, 100% 21%, 100% 100%, 0 100%, 0 21%);
+  background: linear-gradient(152deg, #90897b, #605b50 49%, #39362f);
+  transform: translateZ(calc(var(--half-depth) * 1.48)) rotateY(12deg) rotateZ(15deg);
+}
+
+.lot-tag::before, .lot-tag::after { content: ""; position: absolute; }
+.lot-tag::before {
+  inset: 13% auto auto 42%;
+  width: 16%;
+  aspect-ratio: 1;
+  border: 1px solid #a59c89;
+  border-radius: 50%;
+  background: #211f1c;
+}
+
+.lot-tag::after { inset: 61% 20% 23%; border-block: 1px solid #c2b59b80; }
+
 .startup-track {
   width: min(52%, 164px);
   height: 4px;
@@ -229,6 +337,8 @@ img { display: block; max-width: 100%; }
 @media (prefers-reduced-motion: no-preference) {
   .startup-stack { animation: startup-float 4.4s ease-in-out infinite; }
   .startup-plate { animation: startup-unfold .7s cubic-bezier(.16, .7, .25, 1) var(--unfold-delay) backwards; }
+  .lot-objects { animation: lot-float 4.4s ease-in-out infinite; }
+  .lot-box-lid { animation: lot-open .72s cubic-bezier(.16, .7, .25, 1); }
   .startup-track::before { animation: startup-scan 1.05s ease-in-out infinite alternate; }
   #catalog-ui:not([hidden]) { animation: catalog-arrive .24s ease-out; }
 
@@ -237,6 +347,12 @@ img { display: block; max-width: 100%; }
   }
   @keyframes startup-unfold {
     from { transform: translate3d(0, 4%, calc(var(--plate-z) / 3)) rotateZ(0); }
+  }
+  @keyframes lot-float {
+    50% { transform: translate(-10%, 5%) rotateX(-30deg) rotateY(13deg) rotateZ(-2deg); }
+  }
+  @keyframes lot-open {
+    from { transform: translateZ(calc(-1 * var(--half-depth))) rotateX(-90deg); }
   }
   @keyframes startup-scan {
     from { transform: translateX(0); }

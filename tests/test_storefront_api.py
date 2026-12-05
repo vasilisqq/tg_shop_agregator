@@ -47,6 +47,8 @@ async def test_storefront_serves_only_public_routes_and_assets(monkeypatch):
     ) as web:
         home = await web.get("/")
         assert home.status_code == 200 and "/js/app.mjs" in home.text
+        assert 'id="startup"' in home.text
+        assert 'id="product-startup" hidden' in home.text
         assert "data.mjs" not in home.text
         assert "frame-ancestors 'none'" in home.headers["Content-Security-Policy"]
         for path in (
@@ -54,6 +56,7 @@ async def test_storefront_serves_only_public_routes_and_assets(monkeypatch):
             "/assets/catalog.svg",
             "/js/app.mjs",
             "/js/category-picker.mjs",
+            "/js/loading.mjs",
             "/js/product.mjs",
             "/js/photo-swipe.mjs",
         ):
@@ -184,6 +187,7 @@ async def test_db_error_has_safe_html_or_json_and_a_request_id(
     assert reply.status_code == html.status_code == health.status_code == 503
     assert reply.json() == {"detail": "Catalog unavailable"}
     assert "Не удалось загрузить товар" in html.text and "Повторить" in html.text
+    assert 'id="product-startup" hidden' in html.text
     assert (
         "secret_db_error_marker" not in html.text
         and "secret_db_error_marker" not in caplog.text
