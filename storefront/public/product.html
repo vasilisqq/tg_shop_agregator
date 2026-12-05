@@ -35,9 +35,9 @@
   </main>
 
   <template id="gallery-controls">
-    <div class="photo-loading photo-message" role="status" hidden>Загружаем фото…</div>
+    <div class="photo-loading startup-track" role="progressbar" aria-label="Загрузка фото" hidden></div>
     <div class="photo-error photo-message" hidden>
-      <p role="status"></p>
+      <p role="status">Не удалось открыть фото</p>
       <button class="button" type="button" data-retry>Повторить</button>
     </div>
     <div class="photo-controls">

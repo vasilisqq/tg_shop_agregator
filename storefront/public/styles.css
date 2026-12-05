@@ -981,7 +981,7 @@ img { display: block; max-width: 100%; }
 }
 
 .photo-frame { position: absolute; inset: 0; overflow: hidden; isolation: isolate; pointer-events: none; }
-.photo-frame img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.photo-frame > :is(img, canvas) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .photo-arrow {
   position: absolute;
   inset-block-start: 50%;
@@ -1019,7 +1019,7 @@ img { display: block; max-width: 100%; }
   color: var(--text);
 }
 .photo-message { inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: max-content; max-width: calc(100% - 112px); padding: .4rem .65rem; border-radius: var(--control-radius); color: var(--muted); text-align: center; }
-.photo-loading { pointer-events: none; }
+.photo-loading { position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: min(30%, 92px); margin: 0; pointer-events: none; }
 .photo-message .button { margin-block-start: .4rem; }
 .product-info { padding: 4px clamp(8px, 2vw, 24px) 8px 4px; overflow-wrap: anywhere; }
 .product-category { color: var(--muted); font-size: .9rem; font-weight: 550; letter-spacing: .04em; }

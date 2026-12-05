@@ -1,6 +1,7 @@
 const REQUEST_TIMEOUT = 10_000;
 const COVER_CONCURRENCY = 3;
 const COVER_CACHE_SIZE = 24;
+const ORIGINAL_CONCURRENCY = 2;
 
 export async function json(url, signal) {
   const request = new AbortController();
@@ -110,4 +111,36 @@ export function createCoverLoader(load = requestCover) {
       pump();
     });
   };
+}
+
+export function createOriginalLoader(photos, { load, state, settled }) {
+  const pending = new Set();
+  const missed = new Set();
+  const needsRequest = (photo) => photo.originalImage === undefined && !pending.has(photo);
+
+  function request(photo, background) {
+    pending.add(photo);
+    const done = (image) => {
+      pending.delete(photo);
+      // A failed warmup can be retried on demand, but never in the background loop.
+      if (background && !image) missed.add(photo);
+      else photo.originalImage = image;
+      settled(photo);
+      pump();
+    };
+    void load(photo, background ? "low" : "high").then(done, () => done(null));
+  }
+
+  function pump() {
+    const { selected, preload } = state();
+    if (selected && pending.size < ORIGINAL_CONCURRENCY && needsRequest(selected)) {
+      request(selected, false);
+    }
+    // Warm one original at a time and leave the other slot for the viewer.
+    if (!preload || pending.size) return;
+    const next = photos.find((photo) => photo.previewImage && needsRequest(photo) && !missed.has(photo));
+    if (next) request(next, true);
+  }
+
+  return pump;
 }

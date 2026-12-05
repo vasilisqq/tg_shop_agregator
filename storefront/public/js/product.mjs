@@ -1,26 +1,23 @@
-import { waitUpTo } from "./loading.mjs";
+import { createOriginalLoader, waitUpTo } from "./loading.mjs";
 import { bindFilmstripScroll, bindPhotoSwipe, bindPhotoWheel, loopedIndex } from "./photo-swipe.mjs";
 
 const PREVIEW_STARTUP_BUDGET = 1200;
+const PREVIEW_SLOTS = 3;
+const PHOTO_TIMEOUT = 20_000;
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const gallery = document.querySelector("#product-gallery");
 if (gallery) void startProduct(gallery);
 
 async function startProduct(gallery) {
   const startup = document.getElementById("product-startup");
+  let album;
   try {
-    const lead = bindGallery(gallery).then(async (image) => {
-      if (!image.naturalWidth) return;
-      try {
-        await image.decode?.();
-      } catch {
-        // A WebView may still paint a loaded image even when decode() rejects.
-      }
-    });
-    await waitUpTo(lead, PREVIEW_STARTUP_BUDGET);
+    album = bindGallery(gallery);
+    await waitUpTo(album.lead, PREVIEW_STARTUP_BUDGET);
   } finally {
     startup.hidden = true;
   }
+  album.viewer?.startPreload();
 }
 
 function bindGallery(gallery) {
@@ -32,18 +29,40 @@ function bindGallery(gallery) {
     label: `Фото ${i + 1} из ${entries.length}`,
   }));
   const controls = document.querySelector("#gallery-controls").content;
-  return bindFilmstrip(gallery.querySelector(".photo-carousel"), photos, controls, bindViewer(photos, controls));
+  const viewer = bindViewer(photos, controls);
+  const lead = bindFilmstrip(gallery.querySelector(".photo-carousel"), photos, controls, viewer);
+  return { lead, viewer };
 }
 
-function onSettled(image, done) {
-  if (image.complete) {
-    queueMicrotask(done);
-    return;
-  }
-  image.onload = image.onerror = () => {
-    image.onload = image.onerror = null;
-    done();
-  };
+function readyImage(image, url) {
+  return new Promise((resolve) => {
+    let finished = false;
+    const timer = setTimeout(() => finish(null), PHOTO_TIMEOUT);
+    function finish(ready) {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      image.onload = image.onerror = null;
+      if (!ready) image.removeAttribute("src");
+      resolve(ready);
+    }
+    async function loaded() {
+      if (image.naturalWidth) {
+        try {
+          await image.decode?.();
+        } catch {
+          // Some WebViews can still paint a loaded image when decode() rejects.
+        }
+      }
+      finish(image.naturalWidth ? image : null);
+    }
+    if (url === undefined && image.complete) void loaded();
+    else {
+      image.onload = loaded;
+      image.onerror = () => finish(null);
+      if (url !== undefined) image.src = url;
+    }
+  });
 }
 
 function requestImage(url, alt, priority) {
@@ -52,8 +71,24 @@ function requestImage(url, alt, priority) {
   image.fetchPriority = priority;
   image.draggable = false;
   image.alt = alt;
-  image.src = url;
-  return image;
+  return readyImage(image, url);
+}
+
+function drawPreview(image) {
+  // Reuse decoded pixels without assigning the no-store URL again or moving the strip's node.
+  const canvas = document.createElement("canvas");
+  canvas.width = image.naturalWidth;
+  canvas.height = image.naturalHeight;
+  const context = canvas.getContext("2d");
+  if (!context) return null;
+  try {
+    context.drawImage(image, 0, 0);
+  } catch {
+    return null;
+  }
+  canvas.setAttribute("role", "img");
+  canvas.setAttribute("aria-label", image.alt);
+  return canvas;
 }
 
 function bindArrowKeys(region, move) {
@@ -69,7 +104,7 @@ function bindFilmstrip(carousel, photos, controls, viewer) {
   const track = strip.querySelector(".photo-strip-track");
   const first = track.querySelector("a");
   const scrolling = photos.length > 1 ? bindFilmstripScroll(carousel, strip, reducedMotion) : null;
-  const settled = [];
+  const lead = [];
   let requested = 1;
   let rendered = 0;
   let pending = 0;
@@ -117,9 +152,9 @@ function bindFilmstrip(carousel, photos, controls, viewer) {
   }
 
   function render(index, image) {
-    if (index === 0 && image.naturalWidth) return;
+    if (index === 0 && image) return;
     const link = index === 0 ? first : document.createElement("a");
-    if (image.naturalWidth) {
+    if (image) {
       link.append(image);
     } else {
       const note = document.createElement("span");
@@ -135,35 +170,36 @@ function bindFilmstrip(carousel, photos, controls, viewer) {
     track.append(link);
   }
 
-  function watch(index, image, onReady) {
+  function watch(index, request) {
     pending += 1;
-    onSettled(image, () => {
-      settled[index] = image;
+    const ready = request.then((preview) => {
+      // Undefined is pending or not yet requested; null is a settled failure.
+      photos[index].previewImage = preview;
       pending -= 1;
       // Add photos on the right only, so a late load cannot shift an existing seam.
-      while (settled[rendered]) {
-        render(rendered, settled[rendered]);
+      while (rendered < photos.length && photos[rendered].previewImage !== undefined) {
+        render(rendered, photos[rendered].previewImage);
         rendered += 1;
       }
-      onReady?.(image);
       updateArrows();
+      viewer?.previewSettled(index);
       preload();
     });
+    if (index < PREVIEW_SLOTS) lead.push(ready);
   }
 
   function preload() {
-    while (pending < 3 && requested < photos.length) {
+    while (pending < PREVIEW_SLOTS && requested < photos.length) {
       const index = requested++;
       const photo = photos[index];
-      watch(index, requestImage(photo.preview, photo.label, "low"));
+      watch(index, requestImage(photo.preview, photo.label, index < PREVIEW_SLOTS ? "high" : "low"));
     }
   }
 
   prepareLink(first, 0);
-  return new Promise((resolve) => {
-    watch(0, first.querySelector("img"), resolve);
-    preload();
-  });
+  watch(0, readyImage(first.querySelector("img")));
+  preload();
+  return Promise.all(lead);
 }
 
 function bindViewer(photos, controls) {
@@ -177,16 +213,35 @@ function bindViewer(photos, controls) {
   const count = dialog.querySelector(".photo-count");
   const multiple = photos.length > 1;
   dialog.querySelector(".photo-controls").hidden = !multiple;
-  error.querySelector("p").textContent = "Фото в полном размере не загрузилось";
 
   let index = 0;
   let opener;
-  let original;
+  let displayed = null;
   let finishSlide;
+  let preloadEnabled = false;
+  const pumpOriginals = createOriginalLoader(photos, {
+    load: (photo, priority) => requestImage(photo.original, photo.label, priority),
+    state() {
+      const connection = navigator.connection;
+      return {
+        selected: dialog.open ? photos[index] : null,
+        preload: preloadEnabled && !document.hidden && !connection?.saveData
+          && !["slow-2g", "2g"].includes(connection?.effectiveType),
+      };
+    },
+    settled(photo) {
+      if (photos[index] === photo) paint();
+    },
+  });
 
   function show(image, step) {
-    const previous = frame.lastElementChild;
     finishSlide?.();
+    if (!image) {
+      frame.replaceChildren();
+      return;
+    }
+    const previous = frame.lastElementChild;
+    image.removeAttribute("aria-hidden");
     if (!step || !previous || reducedMotion.matches || typeof image.animate !== "function") {
       frame.replaceChildren(image);
       return;
@@ -205,52 +260,56 @@ function bindViewer(photos, controls) {
       previous.remove();
       finishSlide = null;
     };
-    entering.onfinish = finishSlide;
+    entering.onfinish = () => {
+      finishSlide();
+      paint();
+    };
   }
 
-  function cancelOriginal() {
-    if (!original) return;
-    original.onload = original.onerror = null;
-    original.removeAttribute("src");
-    original = undefined;
-  }
-
-  function load(step = 0) {
+  function paint(step = 0) {
+    if (!dialog.open) return;
     const photo = photos[index];
-    cancelOriginal();
-    loading.hidden = false;
-    error.hidden = true;
-    const image = original = requestImage(photo.original, photo.label, "high");
-    onSettled(image, () => {
-      if (!dialog.open || image !== original) return;
-      original = undefined;
-      loading.hidden = true;
-      if (image.naturalWidth) {
-        show(image, step);
-        count.textContent = photo.label;
-      } else {
-        error.hidden = false;
-      }
-    });
+    const source = photo.originalImage || photo.previewImage || null;
+    // Let a preview finish sliding in before swapping it for a sharper original.
+    if (source !== displayed && (step || !finishSlide)) {
+      displayed = source;
+      show(source && source === photo.previewImage ? drawPreview(source) : source, step);
+    }
+    const empty = !frame.lastElementChild;
+    const failed = photo.originalImage === null && photo.previewImage !== undefined;
+    loading.hidden = !empty || failed;
+    error.hidden = !empty || !failed;
+  }
+
+  function select(step = 0) {
+    count.textContent = photos[index].label;
+    paint(step);
+    pumpOriginals();
+  }
+
+  function clearFrame() {
+    finishSlide?.();
+    displayed = null;
+    frame.replaceChildren();
   }
 
   function move(step) {
     if (!dialog.open) return;
     index = loopedIndex(index, step, photos.length);
-    load(step);
+    select(step);
   }
 
   close.addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => {
     if (dialog.open) return;
-    cancelOriginal();
-    finishSlide?.();
-    frame.replaceChildren();
+    clearFrame();
     opener.focus({ preventScroll: true });
   });
   error.querySelector("[data-retry]").addEventListener("click", () => {
+    if (!dialog.open || error.hidden) return;
+    photos[index].originalImage = undefined;
     close.focus({ preventScroll: true });
-    load();
+    select();
   });
   if (multiple) {
     dialog.querySelector("[data-prev]").addEventListener("click", () => move(-1));
@@ -266,15 +325,23 @@ function bindViewer(photos, controls) {
 
   return {
     id: dialog.id,
+    startPreload() {
+      preloadEnabled = true;
+      document.addEventListener("visibilitychange", pumpOriginals);
+      navigator.connection?.addEventListener?.("change", pumpOriginals);
+      pumpOriginals();
+    },
+    previewSettled(photoIndex) {
+      if (index === photoIndex) paint();
+      pumpOriginals();
+    },
     open(photoIndex, link) {
       if (dialog.open) return;
-      finishSlide?.();
-      frame.replaceChildren();
-      count.textContent = "";
+      clearFrame();
       index = photoIndex;
       opener = link;
       dialog.showModal();
-      load();
+      select();
     },
   };
 }

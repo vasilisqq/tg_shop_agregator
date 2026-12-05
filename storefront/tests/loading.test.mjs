@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createCoverLoader, json, waitUpTo } from "../public/js/loading.mjs";
+import { createCoverLoader, createOriginalLoader, json, waitUpTo } from "../public/js/loading.mjs";
 
 function deferred() {
   let resolve;
@@ -57,6 +57,95 @@ test("the recent cover cache evicts old nodes", async () => {
   assert.equal((await load("24", signal)).request, 25);
   assert.notEqual(await load("0", signal), first);
   assert.equal(fetches, 26);
+});
+
+function photoRequests() {
+  const photos = Array.from("abcd", (id) => ({ id }));
+  const state = { preload: false, selected: null };
+  const jobs = [];
+  const pump = createOriginalLoader(photos, {
+    state: () => state,
+    load(photo, priority) {
+      const job = deferred();
+      jobs.push(job);
+      requests.push([photo.id, priority]);
+      return job.promise;
+    },
+    settled() {},
+  });
+  const requests = [];
+  async function finish(index, image) {
+    jobs[index].resolve(image);
+    await jobs[index].promise;
+  }
+  return { photos, state, requests, pump, finish };
+}
+
+test("originals warm one at a time after their previews and are reused by the viewer", async () => {
+  const { photos: [a, b, c], state, requests, pump, finish } = photoRequests();
+  a.previewImage = {};
+  c.previewImage = {};
+  pump();
+  assert.deepEqual(requests, []);
+  state.preload = true;
+  pump();
+  assert.deepEqual(requests, [["a", "low"]]);
+  state.selected = a;
+  pump();
+  assert.equal(requests.length, 1);
+  state.selected = null;
+  const original = {};
+  await finish(0, original);
+  assert.equal(a.originalImage, original);
+  assert.deepEqual(requests, [["a", "low"], ["c", "low"]]);
+  b.previewImage = {};
+  state.preload = false;
+  await finish(1, {});
+  state.selected = a;
+  pump();
+  assert.equal(requests.length, 2);
+  state.preload = true;
+  pump();
+  assert.deepEqual(requests.at(-1), ["b", "low"]);
+  await finish(2, {});
+});
+
+test("the selected original takes a free slot and supersedes a selection that had to wait", async () => {
+  const { photos, state, requests, pump, finish } = photoRequests();
+  for (const photo of photos) photo.previewImage = {};
+  state.preload = true;
+  pump();
+  for (const index of [2, 1, 3]) {
+    state.selected = photos[index];
+    pump();
+  }
+  assert.deepEqual(requests, [["a", "low"], ["c", "high"]]);
+  await finish(0, {});
+  assert.deepEqual(requests.at(-1), ["d", "high"]);
+  state.selected = null;
+  await finish(1, {});
+  assert.equal(requests.length, 3);
+  await finish(2, {});
+  assert.deepEqual(requests.at(-1), ["b", "low"]);
+  await finish(3, {});
+});
+
+test("a failed background original is skipped until the viewer asks for it", async () => {
+  const { photos: [a, b], state, requests, pump, finish } = photoRequests();
+  a.previewImage = {};
+  b.previewImage = {};
+  state.preload = true;
+  pump();
+  await finish(0, null);
+  await finish(1, {});
+  assert.deepEqual(requests, [["a", "low"], ["b", "low"]]);
+  assert.equal(a.originalImage, undefined);
+  state.selected = a;
+  pump();
+  assert.deepEqual(requests.at(-1), ["a", "high"]);
+  await finish(2, null);
+  assert.equal(a.originalImage, null);
+  assert.equal(requests.length, 3);
 });
 
 test("a slow cover stops blocking startup without cancelling the image", async () => {
