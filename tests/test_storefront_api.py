@@ -8,10 +8,33 @@ from asyncpg.exceptions import InvalidPasswordError
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
+from worker.repositories.storefront_repo import _detail_text
 from worker.settings import StorefrontDatabaseSettings, StorefrontStorageSettings
 from worker.storefront import _PhotoLoader, app
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Напиши demo_contact",
+        "Напиши ＠другой",
+        "Телефон +7 (999) 123-45-67",
+        "Почта test@example.org",
+        "Ссылка https：／／storage.invalid/object.jpeg",
+        "Фото storage.invalid/object.jpeg",
+        "Купить tg://resolve?domain=otherseller",
+        "Снимок s3://fixture/object.jpeg",
+        " ",
+        "а" * 2001,
+    ],
+)
+async def test_public_detail_omits_contact_and_link_text(value):
+    seller = "https://t.me/demo_contact"
+    assert _detail_text(value, seller, 2000) is None
+    clean = "Хлопок с подкладкой.\nСостояние 8.5/10."
+    assert _detail_text(clean, seller, 2000) == clean
 
 
 async def test_storefront_serves_only_public_routes_and_assets(monkeypatch):
@@ -32,6 +55,7 @@ async def test_storefront_serves_only_public_routes_and_assets(monkeypatch):
             "/js/app.mjs",
             "/js/category-picker.mjs",
             "/js/product.mjs",
+            "/js/photo-swipe.mjs",
         ):
             asset = await web.get(path)
             assert asset.status_code == 200

@@ -28,20 +28,23 @@ def _gallery(photos: list[str]) -> str:
         '<div class="photo-carousel">'
         f'<a class="product-media" data-swipe href="{first}?size=original" '
         'aria-label="Открыть фото на весь экран">'
-        '<span class="photo-frame"><img decoding="async" fetchpriority="high" '
-        f'src="{first}" alt="Фото 1 из {len(photos)}"></span>'
-        '<span class="photo-expand" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24">'
-        '<path d="M9 4H4v5m11-5h5v5m0 6v5h-5m-6 0H4v-5"/></svg></span></a>'
+        '<span class="photo-frame"><img decoding="async" fetchpriority="high" draggable="false" '
+        f'src="{first}" alt="Фото 1 из {len(photos)}"></span></a>'
         f"</div><template>{entries}</template></figure>"
     )
 
 
 def _product_content(detail: StorefrontDetail) -> tuple[str, str]:
     card = detail.card
-    title = card.brand or card.category or "Объявление"
+    title = detail.name or card.category or card.brand or "Объявление"
     category = (
         f'<p class="product-category">{escape(card.category)}</p>'
-        if card.brand and card.category
+        if card.category and card.category.casefold() != title.casefold()
+        else ""
+    )
+    brand = (
+        f'<p class="product-brand"><span>Бренд</span> <strong>{escape(card.brand)}</strong></p>'
+        if card.brand and card.brand.casefold() != title.casefold()
         else ""
     )
     price = escape(card.price or "Итоговая цена не указана")
@@ -60,11 +63,19 @@ def _product_content(detail: StorefrontDetail) -> tuple[str, str]:
     if detail.can_contact:
         href = TELEGRAM_ROUTE.format(post_id=card.id, action="seller")
         actions.append(
-            f'<a class="button button-primary" href="{href}">Написать продавцу</a>'
+            f'<a class="button button-primary" href="{href}">'
+            '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">'
+            '<path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9l-4 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM8 9h8m-8 4h5"/>'
+            "</svg><span>Написать продавцу</span></a>"
         )
     if detail.can_open_source:
         href = TELEGRAM_ROUTE.format(post_id=card.id, action="channel")
-        actions.append(f'<a class="button" href="{href}">Посмотреть в канале</a>')
+        actions.append(
+            f'<a class="button" href="{href}">'
+            '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">'
+            '<path d="M13 4h7v7M20 4l-9 9m9 2v4a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h4"/>'
+            "</svg><span>Посмотреть в канале</span></a>"
+        )
     links = (
         f'<nav class="product-actions" aria-label="Открыть в Telegram">{"".join(actions)}</nav>'
         if actions
@@ -81,14 +92,19 @@ def _product_content(detail: StorefrontDetail) -> tuple[str, str]:
         if detail.measures
         else ""
     )
+    description = (
+        f'<div class="product-description"><h2>Описание</h2><p>{escape(detail.description)}</p></div>'
+        if detail.description
+        else ""
+    )
     specs = (
-        f'<div class="product-specs">{size_row}{measures}</div>'
-        if size_row or measures
+        f'<div class="product-specs">{size_row}{measures}{description}</div>'
+        if size_row or measures or description
         else ""
     )
     return title, (
         f'<article class="product-layout">{_gallery(detail.photos)}'
-        f'<div class="product-info">{category}<h1>{escape(title)}</h1>'
+        f'<div class="product-info">{category}<h1>{escape(title)}</h1>{brand}'
         f'<p class="product-price">{price}</p>{change}{sales}{links}{specs}</div></article>'
     )
 

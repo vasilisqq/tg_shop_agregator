@@ -37,6 +37,8 @@ class StorefrontPage(BaseModel):
 
 class StorefrontDetail(BaseModel):
     card: StorefrontCard
+    name: str | None
+    description: str | None
     measures: str | None
     photos: list[str]
     can_contact: bool

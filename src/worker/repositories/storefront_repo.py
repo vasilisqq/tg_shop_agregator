@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, load_only
 from sqlalchemy.sql import ColumnElement, SQLColumnExpression
 
-from worker.catalog_telegram import TelegramActions
+from worker.catalog_telegram import TelegramActions, seller_username
 from worker.database.models import (
     Category,
     Channel,
@@ -52,6 +52,10 @@ from worker.schemas.storefront import (
 _CARD_COLUMNS = (Post.id, Post.brand, Post.size, Post.seller)
 _MAX_PHOTOS = 10  # Telegram album limit.
 _TRIM = " \t\n\r\v\f\u00a0\u202f"
+_DETAIL_LINK = re.compile(
+    r"://|\b(?:tg|mailto|tel|s3):|\b(?:[a-z0-9-]+\.)+(?:[a-z]{2,63}|рф)\b",
+    re.IGNORECASE,
+)
 
 
 def _search_text(value: SQLColumnExpression[str | None]) -> ColumnElement[str]:
@@ -75,6 +79,22 @@ def _safe(
 def _revision(key: str) -> str:
     # Album positions can be reused; a saved link must not resolve to a replacement frame.
     return blake2s(key.encode(), digest_size=12).hexdigest()
+
+
+def _detail_text(value: str | None, seller: str, limit: int) -> str | None:
+    # These are optional extracted fields, never a fallback to the source caption.
+    text = display_text(value, seller, limit)
+    if text is None:
+        return None
+    normalized = normalize("NFKC", text)
+    contact = normalize("NFKC", seller)
+    if not display_text(normalized, contact, limit) or _DETAIL_LINK.search(normalized):
+        return None
+    if (username := seller_username(contact)) and re.search(
+        rf"(?<!\w){re.escape(username)}(?!\w)", normalized, re.IGNORECASE
+    ):
+        return None
+    return text
 
 
 class StorefrontRepository(CatalogRepository):
@@ -349,7 +369,13 @@ class StorefrontRepository(CatalogRepository):
         row = (
             await self.db.execute(
                 statement.where(Post.id == post_id).options(
-                    load_only(*_CARD_COLUMNS, Post.measures, raiseload=True)
+                    load_only(
+                        *_CARD_COLUMNS,
+                        Post.name,
+                        Post.description,
+                        Post.measures,
+                        raiseload=True,
+                    )
                 )
             )
         ).one_or_none()
@@ -358,9 +384,12 @@ class StorefrontRepository(CatalogRepository):
         photos = await self._photo_paths([post_id], _MAX_PHOTOS)
         (card,) = await self._cards([row], photos)
         actions = await self.telegram_actions(post_id)
+        post = row[0]
         return StorefrontDetail(
             card=card,
-            measures=display_text(row[0].measures, row[0].seller, 2000),
+            name=_detail_text(post.name, post.seller, 200),
+            description=_detail_text(post.description, post.seller, 2000),
+            measures=display_text(post.measures, post.seller, 2000),
             photos=photos.get(post_id, []),
             can_contact=actions.seller is not None,
             can_open_source=actions.channel is not None,

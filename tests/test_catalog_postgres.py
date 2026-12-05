@@ -190,8 +190,11 @@ async def storefront(storefront_database_url, monkeypatch):
             assert not await reader.scalar(
                 text("SELECT has_column_privilege('messages', 'text', 'SELECT')")
             )
-            assert not await reader.scalar(
+            assert await reader.scalar(
                 text("SELECT has_column_privilege('posts', 'description', 'SELECT')")
+            )
+            assert not await reader.scalar(
+                text("SELECT has_table_privilege('posts', 'SELECT')")
             )
         async with AsyncClient(
             transport=ASGITransport(storefront_app, client=("203.0.113.10", 12345)),
@@ -242,16 +245,20 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
     )
     coat = card("Тёмная куртка", "4 500 ₽", brand="Acme", size="42").model_copy(
         update={
-            "description": "private_description_marker",
+            "description": "Плотный хлопок.\nПодкладка без дефектов.",
             "measures": "Длина 74 см\nРукав 61 см",
         }
     )
     trousers = card("Брюки", "€80", brand="Step", size="32").model_copy(
-        update={"sailer": "@one или @two"}
+        update={
+            "sailer": "@one или @two",
+            "description": "Ссылка: telegram.me/other_seller",
+        }
     )
     redacted = card("Товар @raw_marker", "3000", brand="@raw_marker").model_copy(
         update={
             "sailer": "@raw_marker",
+            "description": "Купить у @raw_marker",
             "measures": "Пишите @raw_marker",
             "size": ["S", "+79991112233"],
         }
@@ -290,7 +297,13 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
         assert album is not None
         for channel, item, kind in (
             (shop, card("Sold", "150 ₽", brand="SoldOnly", size="70"), 733),
-            (shop, card("Escape", "120 ₽", brand="<b>Example</b> & Co"), 731),
+            (
+                shop,
+                card("Escape", "120 ₽", brand="<b>Example</b> & Co").model_copy(
+                    update={"description": "<b>Хлопок</b> & лён"}
+                ),
+                731,
+            ),
             (hidden, card("Hidden", "100 ₽", brand="HiddenOnly", size="55"), 733),
             (inactive, card("Inactive", "100 ₽"), 733),
             (joined, card("Joined", "100 ₽"), 733),
@@ -389,6 +402,7 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
     second = await page(limit=1, offset=first["next_offset"])
     assert first["next_offset"] == 1 and item_ids(first) != item_ids(second)
     assert (await page(offset=3))["next_offset"] is None
+    assert all("description" not in item for item in (await page())["items"])
     assert item_ids(
         await page(
             q="42 ТЕМНАЯ / ＡＣＭＥ",
@@ -409,7 +423,7 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
         ids[trousers.name]
     ]
     for query in (
-        "private_description_marker",
+        "подкладка",
         "private_source_marker",
         "raw_marker",
         "?!",
@@ -435,7 +449,9 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
     assert detail.status_code == 200
     data = detail.json()
     assert (
-        data["measures"] == coat.measures
+        data["name"] == coat.name
+        and data["description"] == coat.description
+        and data["measures"] == coat.measures
         and data["can_contact"]
         and data["can_open_source"]
     )
@@ -454,13 +470,26 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
         "sales",
         "cover",
     }
-    assert set(data) == {"card", "measures", "photos", "can_contact", "can_open_source"}
+    assert set(data) == {
+        "card",
+        "name",
+        "description",
+        "measures",
+        "photos",
+        "can_contact",
+        "can_open_source",
+    }
     for marker in ("private_", "demo_contact", "secret-object", "t.me"):
         assert marker not in detail.text
-    assert (await api.get(detail_url(trousers.name))).json()["can_contact"] is False
+    trousers_detail = (await api.get(detail_url(trousers.name))).json()
+    assert trousers_detail["description"] is None
+    assert not trousers_detail["can_contact"] and trousers_detail["can_open_source"]
     redacted_detail = (await api.get(detail_url(redacted.name))).json()
     assert (
-        redacted_detail["measures"] is None and redacted_detail["card"]["brand"] is None
+        redacted_detail["name"] is None
+        and redacted_detail["description"] is None
+        and redacted_detail["measures"] is None
+        and redacted_detail["card"]["brand"] is None
     )
     assert (
         redacted_detail["card"]["size"] == ["S"]
@@ -472,14 +501,28 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
     )
     assert (
         markup.status_code == 200
+        and "<h1>Тёмная куртка</h1>" in markup.text
+        and "<span>Бренд</span> <strong>Acme</strong>" in markup.text
+        and "<h2>Описание</h2>" in markup.text
+        and "Плотный хлопок.\nПодкладка без дефектов." in markup.text
         and "Замеры" in markup.text
         and "Длина 74 см" in markup.text
     )
+    for action in ("seller", "channel"):
+        assert f'href="{detail_url(coat.name)}/telegram/{action}"' in markup.text
     assert preview in markup.text and "unrelated=value" not in markup.text
+    assert 'class="photo-expand"' not in markup.text
+    assert f'href="{preview}?size=original"' in markup.text
+    public_trousers = (await api.get(f"/products/{ids[trousers.name]}")).text
+    assert "Написать продавцу" not in public_trousers
+    assert "Посмотреть в канале" in public_trousers
+    assert "<h2>Описание</h2>" not in public_trousers
     escaped = (await api.get(f"/products/{ids['Escape']}")).text
     assert (
         "&lt;b&gt;Example&lt;/b&gt; &amp; Co" in escaped
         and "<b>Example</b>" not in escaped
+        and "&lt;b&gt;Хлопок&lt;/b&gt; &amp; лён" in escaped
+        and "<b>Хлопок</b>" not in escaped
     )
 
     telegram = await api.get(detail_url(coat.name) + "/telegram/seller")

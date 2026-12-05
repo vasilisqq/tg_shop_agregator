@@ -49,6 +49,14 @@ def _username(value: str) -> str | None:
     return None
 
 
+def seller_username(contact: str) -> str | None:
+    contact = contact.strip()
+    if contact.startswith("@"):
+        return _username(contact[1:])
+    match = _CONTACT_LINK.fullmatch(contact)
+    return _username(match[1]) if match else None
+
+
 def _source_link(
     peer_id: int, channel: str, message_id: int | None, *, public_only: bool
 ) -> str | None:
@@ -82,15 +90,8 @@ class TelegramActions:
     ) -> "TelegramActions":
         source = _source_link(peer_id, channel, message_id, public_only=public_only)
         seller = None
-        if source and contact:
-            contact = contact.strip()
-            if contact.startswith("@"):
-                username = _username(contact[1:])
-            else:
-                match = _CONTACT_LINK.fullmatch(contact)
-                username = _username(match[1]) if match else None
-            if username:
-                seller = _seller_link(username, source)
+        if source and contact and (username := seller_username(contact)):
+            seller = _seller_link(username, source)
         return cls(channel=source, seller=seller)
 
 
