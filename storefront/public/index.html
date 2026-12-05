@@ -24,7 +24,7 @@
   <main class="shell">
     <section class="catalog" id="catalog" aria-labelledby="catalog-title" tabindex="-1">
       <h1 class="visually-hidden" id="catalog-title">Каталог</h1>
-      <div class="catalog-startup" id="startup" role="status">
+      <div class="catalog-startup" id="startup">
         <div class="startup-scene" aria-hidden="true">
           <div class="startup-stack">
             <div class="startup-plate startup-plate-back"><span class="startup-face"></span></div>
@@ -56,11 +56,7 @@
             </div>
           </div>
         </div>
-        <div class="startup-copy">
-          <p class="startup-title">Загружаем каталог</p>
-          <p>Готовим объявления, фото и фильтры</p>
-        </div>
-        <span class="startup-track" aria-hidden="true"></span>
+        <div class="startup-track" role="progressbar" aria-label="Загрузка каталога"></div>
       </div>
       <div id="catalog-ui" hidden>
         <div class="catalog-tools">
@@ -131,7 +127,9 @@
   </main>
 
   <footer class="site-footer shell" id="about" hidden>
-    <a class="button back-to-top" id="back-to-top" href="#top"><svg class="icon" aria-hidden="true"><use href="#arrow-up"/></svg> Наверх</a>
+    <a class="icon-button back-to-top" id="back-to-top" href="#top" aria-label="Наверх">
+      <svg class="icon" aria-hidden="true" focusable="false"><use href="#arrow-up"/></svg>
+    </a>
   </footer>
 
   <template id="card-template">
