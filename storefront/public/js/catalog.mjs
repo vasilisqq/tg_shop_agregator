@@ -25,6 +25,33 @@ const sizeRank = (size) => {
 export const sortSizes = (sizes) => [...sizes].sort((a, b) => sizeRank(a) - sizeRank(b) || collator.compare(a, b));
 export const cleanQuery = (value) => value.replaceAll("\0", "").slice(0, MAX_QUERY_LENGTH);
 
+export function indexCategories(categories) {
+  const byId = new Map();
+  const byParent = new Map();
+  const parentOf = (category) => category.parent_id == null ? "all" : String(category.parent_id);
+  for (const category of categories) {
+    byId.set(String(category.id), category);
+    const parent = parentOf(category);
+    if (!byParent.has(parent)) byParent.set(parent, []);
+    byParent.get(parent).push(category);
+  }
+  return {
+    get: (id) => byId.get(id),
+    children: (id) => byParent.get(id) ?? [],
+    path(id) {
+      const path = [];
+      const seen = new Set();
+      for (let category = byId.get(id); category; category = byId.get(parentOf(category))) {
+        if (seen.has(category.id)) return [];
+        seen.add(category.id);
+        path.push(category);
+        if (parentOf(category) === "all") return path.reverse();
+      }
+      return [];
+    },
+  };
+}
+
 function readText(value, maxLength) {
   const text = (value ?? "").trim();
   return text.includes("\0") || [...text].length > maxLength ? "" : text;

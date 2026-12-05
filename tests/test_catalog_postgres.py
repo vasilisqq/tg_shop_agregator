@@ -158,20 +158,27 @@ async def http(monkeypatch):
         yield client, settings
 
 
-@pytest_asyncio.fixture
-async def storefront(db, database_url, monkeypatch):
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def storefront_database_url(database_url):
     role_sql = Path(__file__).resolve().parents[1] / "docs" / "storefront-reader.sql"
-    async with db() as session:
-        for statement in role_sql.read_text().strip().rstrip(";").split(";"):
-            await session.execute(text(statement))
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.begin() as connection:
+            for statement in role_sql.read_text().strip().rstrip(";").split(";"):
+                await connection.execute(text(statement))
+    finally:
+        await engine.dispose()
+    return make_url(database_url).set(username="storefront_reader")
 
-    url = make_url(database_url).set(username="storefront_reader")
+
+@pytest_asyncio.fixture
+async def storefront(storefront_database_url, monkeypatch):
     settings = SimpleNamespace(CATALOG_CHANNEL_IDS=[], S3_PUBLIC_BASE_URL="")
     monkeypatch.setattr("worker.storefront.configure_logging", lambda _: None)
     monkeypatch.setattr("worker.storefront.catalog_settings", lambda: settings)
     monkeypatch.setattr(
         "worker.storefront.StorefrontDatabaseSettings.from_env",
-        lambda: SimpleNamespace(database_url=url),
+        lambda: SimpleNamespace(database_url=storefront_database_url),
     )
     async with storefront_app.router.lifespan_context(storefront_app):
         async with storefront_app.state.sessions() as reader:
@@ -410,8 +417,8 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
     filters = (await api.get("/api/v1/filters")).json()
     assert filters == {
         "categories": [
-            {"id": 732, "name": "Брюки", "sizes": ["32", "S"]},
-            {"id": 731, "name": "Куртки", "sizes": ["42", "M"]},
+            {"id": 732, "name": "Брюки", "parent_id": None, "sizes": ["32", "S"]},
+            {"id": 731, "name": "Куртки", "parent_id": None, "sizes": ["42", "M"]},
         ],
         "brands": ["<b>Example</b> & Co", "Acme", "Step"],
     }
@@ -555,6 +562,146 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
         {"size": "preview"},
         {"size": "original"},
     ]
+
+
+async def test_storefront_category_branches_use_only_visible_lots(db, storefront, http):
+    api, settings = storefront
+    shop = Channel(
+        id=-1000000000211,
+        username="branch_shop",
+        title="Branch shop",
+        live_enabled=True,
+    )
+    hidden = Channel(
+        id=-1000000000212,
+        username="hidden_branch_shop",
+        title="Hidden branch shop",
+        live_enabled=True,
+    )
+    redacted = card("Шарф", "600 ₽", brand="Weave").model_copy(
+        update={
+            "sailer": "raw_fixture_handle",
+            "size": ["Единый", "raw_fixture_handle"],
+        }
+    )
+    async with db() as session:
+        session.add_all(
+            [
+                shop,
+                hidden,
+                Category(id=8810, name="Одежда"),
+                Category(id=8811, name="Верхняя одежда", parent_id=8810),
+                Category(id=8812, name="Куртки", parent_id=8811),
+                Category(id=8813, name="Пуховики", parent_id=8812),
+                Category(id=8814, name="Брюки", parent_id=8810),
+                Category(id=8815, name="Обувь"),
+                Category(id=8816, name="Закрытая ветка"),
+                Category(id=8817, name="Закрытый лист", parent_id=8816),
+                Category(id=8818, name="Не публикуем", parent_id=8811),
+                Category(id=8819, name="raw_fixture_handle", parent_id=8810),
+                Category(id=8820, name="Шарфы", parent_id=8819),
+                Category(id=8821, name="Пустая ветка", parent_id=8810),
+            ]
+        )
+        service = PublicationService(session)
+        lots = [
+            (shop, 8811, card("Пальто", "4 000 ₽", brand="Hill", size="XL")),
+            (shop, 8812, card("Тёмная куртка", "2 500 ₽", brand="Graphite", size="m")),
+            (shop, 8813, card("Тёплая куртка", "3 000 ₽", brand="Slate", size="M")),
+            (shop, 8813, card("Лёгкая куртка", "2 000 ₽", brand="Dune", size="L")),
+            (shop, 8814, card("Брюки", "900 ₽", brand="Denim", size="32")),
+            (shop, 8815, card("Кроссовки", "100 ₽", brand="Step", size="43")),
+            (shop, 8820, redacted),
+            (hidden, 8817, card("Скрытые", "100 ₽", brand="Hidden", size="88")),
+            (hidden, 8818, card("Недоступные", "100 ₽", brand="Private", size="99")),
+            (shop, 8818, card("Продано", "100 ₽", brand="Sold", size="70")),
+        ]
+        for msg, (channel, kind, item) in enumerate(lots, start=80):
+            publication = await service.save(
+                [snap(channel, msg, "source")],
+                "cloth_description",
+                cards=[item],
+                category_ids={1: kind},
+                photos=[],
+            )
+            assert publication is not None
+            if item.brand == "Sold":
+                await session.execute(
+                    update(Post)
+                    .where(Post.publication_id == publication)
+                    .values(active=False)
+                )
+
+    settings.CATALOG_CHANNEL_IDS = [shop.id]
+    response = await api.get("/api/v1/filters")
+    assert response.status_code == 200 and "raw_fixture_handle" not in response.text
+    filters = response.json()
+    assert filters["brands"] == [
+        "Denim",
+        "Dune",
+        "Graphite",
+        "Hill",
+        "Slate",
+        "Step",
+        "Weave",
+    ]
+    assert {
+        category["id"]: (category["parent_id"], category["sizes"])
+        for category in filters["categories"]
+    } == {
+        8810: (None, ["32", "L", "M", "XL", "Единый"]),
+        8811: (8810, ["L", "M", "XL"]),
+        8812: (8811, ["L", "M"]),
+        8813: (8812, ["L", "M"]),
+        8814: (8810, ["32"]),
+        8815: (None, ["43"]),
+        8820: (8810, ["Единый"]),
+    }
+
+    async def brands(category_id, **params):
+        response = await api.get(
+            PRODUCTS_ROUTE, params={"category_id": category_id, **params}
+        )
+        assert response.status_code == 200, response.text
+        return [item["brand"] for item in response.json()["items"]]
+
+    assert set(await brands(8810)) == {
+        "Denim",
+        "Dune",
+        "Graphite",
+        "Hill",
+        "Slate",
+        "Weave",
+    }
+    assert await brands(8811, sort="price_asc", currency="RUB") == [
+        "Dune",
+        "Graphite",
+        "Slate",
+        "Hill",
+    ]
+    assert set(await brands(8812, q="куртка", size="M")) == {"Graphite", "Slate"}
+    assert await brands(
+        8813,
+        q="куртка",
+        brand="slate",
+        size="m",
+        currency="RUB",
+        min_price=2500,
+        max_price=3500,
+    ) == ["Slate"]
+    assert await brands(8814, size="L") == []
+    for category_id in (8816, 8818, 8821, 2**31 - 1):
+        assert await brands(category_id) == []
+
+    operator, operator_settings = http
+    operator_settings.CATALOG_CHANNEL_IDS = [shop.id]
+    exact = await operator.get(PRODUCTS_ROUTE, params={"category_id": 8811})
+    assert exact.status_code == 200, exact.text
+    assert [item["brand"] for item in exact.json()["items"]] == ["Hill"]
+
+    settings.CATALOG_CHANNEL_IDS = []
+    assert await brands(8810) == []
+    assert (await api.get("/api/v1/filters")).json() == {"categories": [], "brands": []}
 
 
 async def test_deleted_post_restores_previous_price_and_base_via_real_queries(

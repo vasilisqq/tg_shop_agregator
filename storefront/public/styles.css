@@ -576,6 +576,8 @@ img { display: block; max-width: 100%; }
   background: var(--field);
 }
 
+.filter-subcategory { --filter-field-inset: 24px; }
+
 .filter-field:first-child {
   border-block-start: 1px solid var(--control-line);
   border-radius: var(--control-radius) var(--control-radius) 0 0;

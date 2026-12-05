@@ -1,6 +1,6 @@
 import {
   DEFAULT_REFINEMENTS, MAX_PRICE, cleanQuery, formatPrice, listingURL, productURL,
-  readState, sortSizes, writeState,
+  indexCategories, readState, sortSizes, writeState,
 } from "./catalog.mjs";
 import { createCoverLoader, json, waitUpTo } from "./loading.mjs";
 
@@ -17,7 +17,8 @@ const filterButton = byId("filter-button");
 const filterReset = byId("filter-reset");
 const filterDialog = byId("filter-dialog");
 const filterForm = byId("filter-form");
-const categoryField = byId("filter-category");
+const categoryFields = [byId("filter-category")];
+const subcategoryTemplate = byId("filter-subcategory-template");
 const brandField = byId("filter-brand");
 const sizeField = byId("filter-size");
 const minField = byId("min-price");
@@ -76,7 +77,10 @@ function cardFor(item, filters) {
 function activeDetails() {
   const { category, brand, size, min, max } = state;
   const details = [];
-  if (category !== "all") details.push(categoryFor(category)?.name ?? (facets ? "Недоступная категория" : "Категория"));
+  if (category !== "all") {
+    const path = facets?.categories.path(category).map(({ name }) => name).join(" › ");
+    details.push(path || (facets ? "Недоступная категория" : "Категория"));
+  }
   if (brand) details.push(brand);
   if (size) details.push(size === "Единый" ? "Единый размер" : `Размер ${size}`);
   if (min !== null && max !== null) details.push(`${formatPrice(min)} — ${formatPrice(max)}`);
@@ -326,10 +330,6 @@ document.addEventListener("keydown", (event) => {
   search.focus();
 });
 
-function categoryFor(id) {
-  return facets?.categories.find((category) => String(category.id) === id);
-}
-
 function setChoices(field, choices, value) {
   const fragment = document.createDocumentFragment();
   for (const [key, label] of choices) fragment.append(new Option(label, key));
@@ -341,9 +341,35 @@ function availableValue(values, value) {
   return values.find((item) => item.toLowerCase() === value.toLowerCase());
 }
 
+function draftCategory() {
+  return categoryFields.reduce((id, field) => field.value || id, "all");
+}
+
+function categoryOptions(parent) {
+  return (facets?.categories.children(parent) ?? []).map(({ id, name }) => [String(id), name]);
+}
+
+function fillSubcategories(level, path = []) {
+  for (const field of categoryFields.splice(level + 1)) field.parentElement.remove();
+  let parent = categoryFields[level];
+  while (parent.value && parent.value !== "all") {
+    const choices = categoryOptions(parent.value);
+    if (!choices.length) break;
+    const label = subcategoryTemplate.content.firstElementChild.cloneNode(true);
+    const field = label.querySelector("select");
+    const depth = categoryFields.length;
+    if (depth > 1) label.querySelector(".filter-caption").textContent = `Подкатегория · уровень ${depth + 1}`;
+    const chosen = path[depth];
+    setChoices(field, [["", "Вся категория"], ...choices], chosen ? String(chosen.id) : "");
+    parent.parentElement.after(label);
+    categoryFields.push(field);
+    parent = field;
+  }
+}
+
 function fillSize(size, keepSaved = false) {
-  const category = categoryField.value;
-  const sizes = sortSizes(categoryFor(category)?.sizes ?? []);
+  const category = draftCategory();
+  const sizes = sortSizes(facets?.categories.get(category)?.sizes ?? []);
   if (category === "all") {
     sizeField.disabled = true;
     setChoices(sizeField, [[size, size || "Сначала выберите категорию"]], size);
@@ -357,15 +383,18 @@ function fillSize(size, keepSaved = false) {
 }
 
 function fillChoices({ category, brand, size }) {
-  const categories = [["all", "Все категории"], ...(facets?.categories ?? []).map(({ id, name }) => [String(id), name])];
-  if (category !== "all" && !categoryFor(category)) categories.push([category, "Недоступная категория"]);
-  setChoices(categoryField, categories, category);
+  const path = facets?.categories.path(category) ?? [];
+  const roots = [["all", "Все категории"], ...categoryOptions("all")];
+  if (category !== "all" && !path.length) roots.push([category, "Недоступная категория"]);
+  const root = categoryFields[0];
+  setChoices(root, roots, path.length ? String(path[0].id) : category);
+  fillSubcategories(0, path);
   const brands = facets?.brands ?? [];
   const chosenBrand = availableValue(brands, brand);
   const brandOptions = [["", "Все бренды"], ...brands.map((value) => [value, value])];
   if (brand && !chosenBrand) brandOptions.push([brand, brand]);
   setChoices(brandField, brandOptions, chosenBrand ?? brand);
-  categoryField.disabled = brandField.disabled = !facets;
+  root.disabled = brandField.disabled = !facets;
   fillSize(size, true);
 }
 
@@ -381,9 +410,10 @@ function loadFacets() {
   renderFacetStatus();
   facetRequest = (async () => {
     try {
-      facets = await json("/api/v1/filters");
+      const { categories, brands } = await json("/api/v1/filters");
+      facets = { categories: indexCategories(categories), brands };
       facetStatus = "ready";
-      if (filterDialog.open) fillChoices({ category: categoryField.value, brand: brandField.value, size: sizeField.value });
+      if (filterDialog.open) fillChoices({ category: draftCategory(), brand: brandField.value, size: sizeField.value });
       renderControls();
     } catch {
       facetStatus = "error";
@@ -410,7 +440,7 @@ function updateDraft() {
   setText(byId("price-error"), error);
   apply.disabled = Boolean(error);
   if (error) return null;
-  return { category: categoryField.value, brand: brandField.value, size: sizeField.value, min, max };
+  return { category: draftCategory(), brand: brandField.value, size: sizeField.value, min, max };
 }
 
 function fillFilterForm(filters) {
@@ -426,8 +456,11 @@ filterButton.addEventListener("click", () => {
   filterDialog.showModal();
   byId("filter-fields").scrollTop = 0;
 });
-categoryField.addEventListener("change", () => {
-  fillSize(categoryField.value === "all" ? "" : sizeField.value);
+filterForm.addEventListener("change", ({ target }) => {
+  const level = categoryFields.indexOf(target);
+  if (level < 0) return;
+  fillSubcategories(level);
+  fillSize(draftCategory() === "all" ? "" : sizeField.value);
   updateDraft();
 });
 filterForm.addEventListener("input", updateDraft);

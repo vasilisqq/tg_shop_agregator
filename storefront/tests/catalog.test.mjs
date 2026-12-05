@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   DEFAULT_FILTERS, DEFAULT_REFINEMENTS, MAX_PRICE, MAX_QUERY_LENGTH, PAGE_SIZE,
-  formatPrice, listingURL, productURL, readState, sortSizes, writeState,
+  formatPrice, indexCategories, listingURL, productURL, readState, sortSizes, writeState,
 } from "../public/js/catalog.mjs";
 
 test("empty URLs start with the newest products, without a currency restriction", () => {
@@ -32,6 +32,37 @@ test("saved size-only links and unavailable category IDs do not broaden the quer
   assert.ok(listingURL(legacy).endsWith("&size=42"));
   const stale = readState(new URLSearchParams("category=888&brand=Past&size=S"));
   assert.equal(writeState(stale).toString(), "category=888&brand=Past&size=S");
+});
+
+test("a saved category ID restores its path at any depth and shows only its own children", () => {
+  const coat = { id: 13, name: "Куртки", parent_id: 12, sizes: ["M", "L"] };
+  const down = { id: 14, name: "Пуховики", parent_id: 13, sizes: ["L"] };
+  const other = { id: 15, name: "Пальто", parent_id: 12, sizes: ["XL"] };
+  const top = { id: 12, name: "Верхняя одежда", parent_id: 11, sizes: ["M", "L", "XL"] };
+  const clothing = { id: 11, name: "Одежда", parent_id: null, sizes: ["M", "L", "XL"] };
+  const shoes = { id: 21, name: "Обувь", parent_id: null, sizes: ["42"] };
+  const categories = indexCategories([coat, down, other, shoes, top, clothing]);
+  assert.deepEqual(categories.children("all"), [shoes, clothing]);
+  assert.deepEqual(categories.children("12"), [coat, other]);
+  assert.deepEqual(categories.children("14"), []);
+  assert.deepEqual(categories.path("12"), [clothing, top]);
+  assert.deepEqual(categories.path("14"), [clothing, top, coat, down]);
+  assert.deepEqual(categories.get("12").sizes, ["M", "L", "XL"]);
+  for (const category of ["12", "14"]) {
+    const state = readState(new URLSearchParams(`category=${category}&size=L`));
+    assert.deepEqual(readState(writeState(state)), state);
+    assert.match(listingURL(state), new RegExp(`&category_id=${category}&size=L$`));
+  }
+});
+
+test("category paths do not invent parents for stale or malformed references", () => {
+  const orphan = { id: 12, parent_id: 88, name: "Куртки", sizes: [] };
+  const cycle = { id: 13, parent_id: 13, name: "Пальто", sizes: [] };
+  const legacy = { id: 14, name: "Брюки", sizes: [] };
+  const categories = indexCategories([orphan, cycle, legacy]);
+  assert.deepEqual(categories.children("all"), [legacy]);
+  assert.deepEqual(categories.path("14"), [legacy]);
+  for (const id of ["12", "13", "88"]) assert.deepEqual(categories.path(id), []);
 });
 
 test("invalid or oversized parameters do not become API errors", () => {

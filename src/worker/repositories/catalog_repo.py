@@ -216,6 +216,9 @@ class CatalogRepository:
                 Category.name.icontains(term, autoescape=True),
             )
 
+    def _category_filter(self, category_id: int) -> ColumnElement[bool]:
+        return Post.kind == category_id
+
     def _brand_filter(self, value: str) -> ColumnElement[bool]:
         return func.lower(Post.brand) == func.lower(value)
 
@@ -247,7 +250,7 @@ class CatalogRepository:
         if query.q is not None:
             statement = statement.where(*self._search(query.q))
         if query.category_id is not None:
-            statement = statement.where(Post.kind == query.category_id)
+            statement = statement.where(self._category_filter(query.category_id))
         if query.brand is not None:
             statement = statement.where(self._brand_filter(query.brand))
         if query.size is not None:

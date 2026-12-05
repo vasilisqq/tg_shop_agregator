@@ -3,6 +3,7 @@
 import re
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
+from functools import cache
 from hashlib import blake2s
 from unicodedata import normalize
 from uuid import UUID
@@ -109,6 +110,18 @@ class StorefrontRepository(CatalogRepository):
                 ),
             )
 
+    def _category_filter(self, category_id: int) -> ColumnElement[bool]:
+        branch = (
+            select(Category.id)
+            .where(Category.id == category_id)
+            .cte("category_branch", recursive=True)
+        )
+        # UNION, not UNION ALL: a malformed cycle must not keep recursing.
+        branch = branch.union(
+            select(Category.id).join(branch, Category.parent_id == branch.c.id)
+        )
+        return Post.kind.in_(select(branch.c.id))
+
     def _brand_filter(self, value: str) -> ColumnElement[bool]:
         return and_(
             _safe(Post.brand, 100),
@@ -141,38 +154,69 @@ class StorefrontRepository(CatalogRepository):
         )
 
     async def filters(self) -> StorefrontFilters:
+        rows = await self.db.execute(
+            select(Category.id, Category.name, Nullable(Category.parent_id))
+        )
+        taxonomy = {id_: (name, parent_id) for id_, name, parent_id in rows}
+
+        @cache
+        def ancestry(category_id: int) -> dict[int, str]:
+            # Only paths rooted at visible lots can contribute to the facets.
+            path: dict[int, str] = {}
+            current: int | None = category_id
+            while current is not None and current in taxonomy:
+                if current in path:
+                    return {}  # A cyclic branch has no selectable path.
+                name, parent_id = taxonomy[current]
+                path[current] = name
+                current = parent_id
+            return path
+
         result = await self.db.stream(
-            self._lots(
-                select(
-                    Nullable(Category.id),
-                    Nullable(Category.name),
-                    Post.brand,
-                    Post.size,
-                    Post.seller,
-                )
-            )
-            .outerjoin(Category, Category.id == Post.kind)
-            .distinct()
+            self._lots(select(Post.kind, Post.brand, Post.size, Post.seller)).distinct()
         )
         categories: dict[int, str] = {}
         brands: dict[str, str] = {}
-        sizes: dict[int, dict[str, str]] = defaultdict(dict)
+        direct_sizes: dict[int, dict[str, str]] = defaultdict(dict)
 
         def add(choices: dict[str, str], text: str) -> None:
             key = text.lower()
             choices[key] = min(choices.get(key, text), text)
 
-        async for id_, category, brand, values, seller in result:
+        async for kind, brand, values, seller in result:
             if label := display_text(brand, seller, 100):
                 add(brands, label.strip())
-            if id_ is not None and (name := display_text(category, seller)):
-                categories[id_] = name
-                for value in (values or [])[:12]:
-                    if size := display_text(value, seller, 32):
-                        add(sizes[id_], size.strip())
+            if kind is None:
+                continue
+            for id_, name in ancestry(kind).items():
+                if id_ > 0 and id_ not in categories and display_text(name, seller):
+                    categories[id_] = name
+            for value in (values or [])[:12]:
+                if size := display_text(value, seller, 32):
+                    add(direct_sizes[kind], size.strip())
+
+        sizes: dict[int, dict[str, str]] = defaultdict(dict)
+        for kind, choices in direct_sizes.items():
+            for ancestor in ancestry(kind):
+                if ancestor in categories:
+                    for size in choices.values():
+                        add(sizes[ancestor], size)
+
         return StorefrontFilters(
             categories=[
-                StorefrontCategory(id=id_, name=name, sizes=sorted(sizes[id_].values()))
+                StorefrontCategory(
+                    id=id_,
+                    name=name,
+                    parent_id=next(
+                        (
+                            ancestor
+                            for ancestor in ancestry(id_)
+                            if ancestor != id_ and ancestor in categories
+                        ),
+                        None,
+                    ),
+                    sizes=sorted(sizes[id_].values()),
+                )
                 for id_, name in sorted(
                     categories.items(), key=lambda entry: (entry[1].lower(), entry[0])
                 )

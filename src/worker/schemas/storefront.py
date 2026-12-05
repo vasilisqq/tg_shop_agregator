@@ -46,6 +46,7 @@ class StorefrontDetail(BaseModel):
 class StorefrontCategory(BaseModel):
     id: int
     name: str
+    parent_id: int | None
     sizes: list[str]
 
 
