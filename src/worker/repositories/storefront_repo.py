@@ -258,6 +258,7 @@ class StorefrontRepository(CatalogRepository):
                 *sales.get((channel.id, post.id), []),
                 *sales.get((channel.id, None), []),
             ]
+            first_photo = next(iter(photos.get(post.id, [])), None)
             cards.append(
                 StorefrontCard(
                     id=post.id,
@@ -279,7 +280,7 @@ class StorefrontRepository(CatalogRepository):
                             if (label := display_text(sale.value, seller, 40))
                         )
                     ),
-                    cover=next(iter(photos.get(post.id, [])), None),
+                    cover=f"{first_photo}?size=cover" if first_photo else None,
                 )
             )
         return cards

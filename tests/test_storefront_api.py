@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from uuid import uuid4
@@ -8,7 +9,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
 from worker.settings import StorefrontDatabaseSettings, StorefrontStorageSettings
-from worker.storefront import app
+from worker.storefront import _PhotoLoader, app
 
 pytestmark = pytest.mark.asyncio
 
@@ -65,6 +66,7 @@ async def test_storefront_serves_only_public_routes_and_assets(monkeypatch):
         "/api/v1/products?offset=10001",
         "/api/v1/products/secret_marker",
         f"/api/v1/products/{uuid4()}/photos/1/secret_marker",
+        f"/api/v1/products/{uuid4()}/photos/1/{'0' * 24}?size=secret_marker",
     ],
 )
 async def test_public_validation_does_not_echo_request(path, caplog):
@@ -80,6 +82,61 @@ async def test_public_validation_does_not_echo_request(path, caplog):
         }
     assert response.headers["Cache-Control"] == "no-store"
     assert "secret_marker" not in response.text and "secret_marker" not in caplog.text
+
+
+async def test_photo_loader_coalesces_waiters_and_serializes_sizes(monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def render(_reader, key, *, size):
+        calls.append((key, size))
+        if size == "cover":
+            started.set()
+            await release.wait()
+        return size.encode()
+
+    monkeypatch.setattr("worker.storefront.run_in_threadpool", render)
+    monkeypatch.setattr("worker.storefront.cached_storefront_photo", lambda *_: None)
+    loader = _PhotoLoader()
+    first = asyncio.create_task(loader.read("shared.jpg", "cover"))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    same = asyncio.create_task(loader.read("shared.jpg", "cover"))
+    preview = asyncio.create_task(loader.read("shared.jpg", "preview"))
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert calls == [("shared.jpg", "cover")]
+    release.set()
+    assert await asyncio.gather(same, preview) == [b"cover", b"preview"]
+    assert calls == [("shared.jpg", "cover"), ("shared.jpg", "preview")]
+
+
+async def test_warm_photo_does_not_wait_for_cold_slots(monkeypatch):
+    saturated = asyncio.Event()
+    release = asyncio.Event()
+    started = []
+
+    async def render(_reader, key, *, size):
+        started.append(key)
+        if len(started) == 4:
+            saturated.set()
+        await release.wait()
+        return b"cold"
+
+    def cached(key, size):
+        return b"warm" if (key, size) == ("warm.jpg", "cover") else None
+
+    monkeypatch.setattr("worker.storefront.run_in_threadpool", render)
+    monkeypatch.setattr("worker.storefront.cached_storefront_photo", cached)
+    loader = _PhotoLoader()
+    cold = [asyncio.create_task(loader.read(str(i), "original")) for i in range(4)]
+    try:
+        await asyncio.wait_for(saturated.wait(), timeout=1)
+        assert await asyncio.wait_for(loader.read("warm.jpg", "cover"), 1) == b"warm"
+    finally:
+        release.set()
+        await asyncio.gather(*cold)
 
 
 @pytest.mark.parametrize("failure", [OSError, InvalidPasswordError])
@@ -117,12 +174,12 @@ async def test_storefront_credentials_cannot_fall_back_to_worker_credentials(
         "POSTGRES_PORT": "5432",
         "POSTGRES_DATABASE": "fixture",
         "POSTGRES_USER": "writer",
-        "POSTRES_PASSWORD": "writer-secret", #pragma: allowlist secret
+        "POSTRES_PASSWORD": "writer-secret",  # pragma: allowlist secret
         "S3_ENDPOINT_URL": "https://storage.invalid",
         "S3_REGION": "auto",
         "S3_BUCKET": "fixture",
         "S3_ACCESS_KEY_ID": "writer",
-        "S3_SECRET_ACCESS_KEY": "writer-secret", #pragma: allowlist secret
+        "S3_SECRET_ACCESS_KEY": "writer-secret",  # pragma: allowlist secret
     }.items():
         monkeypatch.setenv(key, value)
     for key in (

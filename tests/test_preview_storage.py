@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 from botocore.exceptions import ClientError
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from worker import preview_storage
 from worker.schemas.catalog import JPEG_START, PREVIEW_PHOTO_MAX_BYTES
@@ -14,6 +14,17 @@ def s3(monkeypatch):
     client = Mock()
     monkeypatch.setattr(preview_storage, "_reader", lambda: (client, "demo-bucket"))
     monkeypatch.setattr(preview_storage, "_PHOTOS", preview_storage._PhotoCache())
+    return client
+
+
+@pytest.fixture
+def storefront_s3(monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(
+        preview_storage, "_storefront_reader", lambda: (client, "public-fixture")
+    )
+    for cache in ("_STOREFRONT_PHOTOS", "_STOREFRONT_COVERS"):
+        monkeypatch.setattr(preview_storage, cache, preview_storage._PhotoCache())
     return client
 
 
@@ -100,48 +111,72 @@ def test_photo_cache_is_bounded_and_entries_expire(monkeypatch):
     now = 100.0
     monkeypatch.setattr(preview_storage, "monotonic", lambda: now)
     cache = preview_storage._PhotoCache(max_bytes=8, ttl=2)
-    cache.put(("one", False), b"1234")
-    cache.put(("two", False), b"5678")
-    assert cache.get(("one", False)) == b"1234"
-    cache.put(("three", True), b"abcd")
-    assert cache.get(("two", False)) is None
-    assert cache.get(("three", True)) == b"abcd"
+    cache.put(("one", None), b"1234")
+    cache.put(("two", None), b"5678")
+    assert cache.get(("one", None)) == b"1234"
+    cache.put(("three", "preview"), b"abcd")
+    assert cache.get(("two", None)) is None
+    assert cache.get(("three", "preview")) == b"abcd"
     now = 103.0
-    assert cache.get(("one", False)) is None and cache.get(("three", True)) is None
+    assert cache.get(("one", None)) is None and cache.get(("three", "preview")) is None
 
 
-def test_storefront_reuses_source_bytes_without_returning_original_metadata(
-    monkeypatch,
-):
-    client = Mock()
-    monkeypatch.setattr(
-        preview_storage, "_storefront_reader", lambda: (client, "public-fixture")
-    )
-    monkeypatch.setattr(
-        preview_storage, "_STOREFRONT_PHOTOS", preview_storage._PhotoCache()
-    )
+def test_storefront_cover_gallery_and_full_size_reuse_one_source(storefront_s3):
     marker = b"private_photo_metadata"
     exif = Image.Exif()
     exif[274] = 6
     exif[270] = marker.decode()
     with Image.new("RGB", (1300, 900), "#484038") as image, BytesIO() as output:
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((0, 0, 299, 900), fill="red")
+        draw.rectangle((1000, 0, 1300, 900), fill="blue")
         image.save(output, "JPEG", exif=exif, comment=marker)
         original = output.getvalue()
     assert marker in original
-    client.get_object.return_value = {
+    storefront_s3.get_object.return_value = {
         "Body": BytesIO(original),
         "ContentLength": len(original),
     }
     key = "fixture/album.jpg"
+    cover = preview_storage.read_storefront_photo(key, size="cover")
     preview = preview_storage.read_storefront_photo(key)
-    full = preview_storage.read_storefront_photo(key, preview=False)
-    assert (
-        preview is not None
-        and full is not None
-        and marker not in preview
-        and marker not in full
-    )
+    full = preview_storage.read_storefront_photo(key, size="original")
+    assert cover is not None and preview is not None and full is not None
+    assert all(marker not in jpeg for jpeg in (cover, preview, full))
+    assert len(cover) < len(preview)
+    with Image.open(BytesIO(cover)) as card:
+        assert card.size == (416, 520) and not card.getexif()
+        # Rotation makes the vertical bands horizontal, before the centered crop.
+        red = card.getpixel((208, 40))
+        blue = card.getpixel((208, 480))
+        assert red[0] > 240 and blue[2] > 240
     with Image.open(BytesIO(preview)) as thumb, Image.open(BytesIO(full)) as jpeg:
         assert max(thumb.size) == 768 and jpeg.size == (900, 1300)
         assert not jpeg.getexif()
-    client.get_object.assert_called_once_with(Bucket="public-fixture", Key=key)
+    storefront_s3.get_object.assert_called_once_with(Bucket="public-fixture", Key=key)
+
+
+def test_cached_cover_survives_source_expiry_and_is_not_upscaled(
+    storefront_s3, monkeypatch
+):
+    now = 100.0
+    monkeypatch.setattr(preview_storage, "monotonic", lambda: now)
+    monkeypatch.setattr(
+        preview_storage, "_STOREFRONT_PHOTOS", preview_storage._PhotoCache(ttl=2)
+    )
+    with Image.new("RGB", (96, 60)) as image, BytesIO() as output:
+        image.save(output, "JPEG")
+        source = output.getvalue()
+    storefront_s3.get_object.return_value = {
+        "Body": BytesIO(source),
+        "ContentLength": len(source),
+    }
+    key = "fixture/small.jpg"
+    cover = preview_storage.read_storefront_photo(key, size="cover")
+    assert cover is not None
+    with Image.open(BytesIO(cover)) as card:
+        assert card.size == (48, 60)
+    now += 3
+    assert preview_storage.cached_storefront_photo(key, "cover") == cover
+    assert preview_storage.read_storefront_photo(key, size="cover") == cover
+    storefront_s3.get_object.assert_called_once()

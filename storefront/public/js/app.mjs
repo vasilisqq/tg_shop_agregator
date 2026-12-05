@@ -4,7 +4,8 @@ import {
 } from "./catalog.mjs";
 import { createCoverLoader, json, waitUpTo } from "./loading.mjs";
 
-const STARTUP_COVER_BUDGET = 2400;
+const STARTUP_PRELOAD_BUDGET = 1200;
+const LEAD_COVERS = 4;
 const FEED_LOOKAHEAD = 640;
 
 const byId = (id) => document.getElementById(id);
@@ -126,18 +127,27 @@ async function loadBatch(list, offset) {
       placeholder.hidden = false;
       continue;
     }
-    const priority = offset ? "low" : cards.length <= 4 ? "high" : "auto";
-    covers.push(loadCover(item.cover, signal, priority).then((image) => {
+    placeholder.parentElement.classList.add("cover-pending");
+    covers.push({ url: item.cover, placeholder });
+  }
+  const next = page.next_offset;
+  return { cards, covers, nextOffset: Number.isInteger(next) && next > offset ? next : null };
+}
+
+function startCovers(list, batch, leading = false) {
+  const { signal } = list.controller;
+  return batch.covers.map(({ url, placeholder }, index) => {
+    const priority = leading && index < LEAD_COVERS ? "high" : "auto";
+    return loadCover(url, signal, priority).then((image) => {
       if (signal.aborted) return;
+      placeholder.parentElement.classList.remove("cover-pending");
       if (image) placeholder.before(image);
       else {
         placeholder.textContent = "Фото недоступно";
         placeholder.hidden = false;
       }
-    }));
-  }
-  const next = page.next_offset;
-  return { cards, covers: Promise.all(covers), nextOffset: Number.isInteger(next) && next > offset ? next : null };
+    });
+  });
 }
 
 function setTail(mode) {
@@ -171,7 +181,7 @@ async function prepareNext(list) {
 }
 
 function warmNext(list) {
-  // Keep just one batch ahead, and skip speculative requests in data saver / 2G.
+  // Warm only the next listing response, not its off-screen images.
   const connection = navigator.connection;
   if (!connection?.saveData && !["slow-2g", "2g"].includes(connection?.effectiveType)) {
     void prepareNext(list);
@@ -189,6 +199,7 @@ function scheduleTail() {
       const batch = list.buffered;
       list.buffered = null;
       appendBatch(list, batch);
+      startCovers(list, batch);
       warmNext(list);
     } else if (list.failed) {
       setTail("error");
@@ -204,7 +215,10 @@ async function loadFirst(list) {
   try {
     const batch = await loadBatch(list, 0);
     if (!batch) return;
-    if (startup) await Promise.all([filtersReady, waitUpTo(batch.covers, STARTUP_COVER_BUDGET)]);
+    const covers = startCovers(list, batch, true);
+    if (startup && batch.cards.length) {
+      await waitUpTo(Promise.all([filtersReady, ...covers.slice(0, LEAD_COVERS)]), STARTUP_PRELOAD_BUDGET);
+    }
     if (list === feed) appendBatch(list, batch);
   } catch {
     if (list === feed) {

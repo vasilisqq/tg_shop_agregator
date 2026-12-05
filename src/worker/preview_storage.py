@@ -19,26 +19,30 @@ from PIL import Image, ImageOps
 
 from worker.observability import EventLogger, elapsed_ms
 from worker.schemas.catalog import JPEG_START, PREVIEW_PHOTO_MAX_BYTES, photo_origin
+from worker.schemas.storefront import StorefrontPhotoSize
 from worker.settings import PreviewStorageSettings, StorefrontStorageSettings
 
 log = EventLogger(__name__)
+_COVER_SIZE = (416, 520)
 _PREVIEW_EDGE = 768
 _MAX_PIXELS = 20_000_000
+type _PhotoRef = tuple[str, StorefrontPhotoSize | None]
 
 
 class _PhotoCache:
     """Bounded in-process LRU, never a cache of per-card authorization decisions."""
 
-    def __init__(self, max_bytes: int = 32 * 1024 * 1024, ttl: int = 120):
-        self._entries: OrderedDict[tuple[str, bool | None], tuple[float, bytes]] = (
-            OrderedDict()
-        )
+    def __init__(
+        self, max_bytes: int = 32 * 1024 * 1024, ttl: int = 120, max_entries: int = 256
+    ):
+        self._entries: OrderedDict[_PhotoRef, tuple[float, bytes]] = OrderedDict()
         self._bytes = 0
         self._max_bytes = max_bytes
         self._ttl = ttl
+        self._max_entries = max_entries
         self._lock = Lock()
 
-    def get(self, key: tuple[str, bool | None]) -> bytes | None:
+    def get(self, key: _PhotoRef) -> bytes | None:
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
@@ -51,7 +55,7 @@ class _PhotoCache:
             self._entries.move_to_end(key)
             return data
 
-    def put(self, key: tuple[str, bool | None], data: bytes) -> None:
+    def put(self, key: _PhotoRef, data: bytes) -> None:
         if len(data) > self._max_bytes:
             return
         with self._lock:
@@ -59,13 +63,18 @@ class _PhotoCache:
                 self._bytes -= len(previous[1])
             self._entries[key] = (monotonic() + self._ttl, data)
             self._bytes += len(data)
-            while self._bytes > self._max_bytes or len(self._entries) > 256:
+            while (
+                self._bytes > self._max_bytes or len(self._entries) > self._max_entries
+            ):
                 _, (_, evicted) = self._entries.popitem(last=False)
                 self._bytes -= len(evicted)
 
 
 _PHOTOS = _PhotoCache()
-_STOREFRONT_PHOTOS = _PhotoCache()
+_STOREFRONT_PHOTOS = _PhotoCache(max_bytes=24 * 1024 * 1024)
+# Album and original reads must not evict the small, frequently reused covers.
+_STOREFRONT_COVERS = _PhotoCache(max_bytes=12 * 1024 * 1024, ttl=1800, max_entries=512)
+_STOREFRONT_READER_LOCK = Lock()
 
 
 class _InvalidJPEG(ValueError):
@@ -104,8 +113,13 @@ def _make_reader(settings: PreviewStorageSettings):
 
 
 def _fetch_jpeg(key: str, *, storefront: bool) -> bytes:
-    client, bucket = _storefront_reader() if storefront else _reader()
     started = perf_counter()
+    if storefront:
+        # functools.cache alone allows concurrent calls to build multiple clients on the first burst.
+        with _STOREFRONT_READER_LOCK:
+            client, bucket = _storefront_reader()
+    else:
+        client, bucket = _reader()
     result = client.get_object(Bucket=bucket, Key=key)
     with closing(result["Body"]) as body:
         size = result["ContentLength"]
@@ -123,24 +137,36 @@ def _fetch_jpeg(key: str, *, storefront: bool) -> bytes:
     return data
 
 
-def _encode_jpeg(data: bytes, *, preview: bool) -> bytes:
-    bounds = (_PREVIEW_EDGE, _PREVIEW_EDGE)
+def _jpeg_bytes(image: Image.Image, quality: int) -> bytes:
+    with image.convert("RGB") as rgb, BytesIO() as output:
+        # Public JPEGs must not copy EXIF, comments or other metadata.
+        rgb.info.clear()
+        rgb.save(output, "JPEG", quality=quality, optimize=True)
+        if output.tell() > PREVIEW_PHOTO_MAX_BYTES:
+            raise _InvalidJPEG
+        return output.getvalue()
+
+
+def _encode_jpeg(data: bytes, *, size: StorefrontPhotoSize) -> bytes:
+    edge = _COVER_SIZE[1] if size == "cover" else _PREVIEW_EDGE
+    bounds = (edge, edge)
     try:
         with Image.open(BytesIO(data), formats=("JPEG",)) as image:
             if image.width * image.height > _MAX_PIXELS:
                 raise _InvalidJPEG
-            if preview:
+            if size != "original":
                 image.draft("RGB", bounds)
             ImageOps.exif_transpose(image, in_place=True)
-            if preview:
+            if size == "cover":
+                width, height = _COVER_SIZE
+                scale = min(1.0, image.width / width, image.height / height)
+                target = (max(1, round(width * scale)), max(1, round(height * scale)))
+                # Same center crop as the 4:5 catalog cards, without sending the discarded pixels.
+                with ImageOps.fit(image, target, Image.Resampling.LANCZOS) as cover:
+                    return _jpeg_bytes(cover, 74)
+            if size == "preview":
                 image.thumbnail(bounds, Image.Resampling.LANCZOS)
-            with image.convert("RGB") as rgb, BytesIO() as output:
-                # Public full-size JPEGs must not copy EXIF, comments or other metadata.
-                rgb.info.clear()
-                rgb.save(output, "JPEG", quality=78 if preview else 90, optimize=True)
-                if output.tell() > PREVIEW_PHOTO_MAX_BYTES:
-                    raise _InvalidJPEG
-                return output.getvalue()
+            return _jpeg_bytes(image, 78 if size == "preview" else 90)
     except (Image.DecompressionBombError, OSError) as error:
         raise _InvalidJPEG from error
 
@@ -167,33 +193,52 @@ def _reason(error: Exception) -> str:
 
 
 def read_preview_photo(key: str, *, preview: bool = False) -> bytes | None:
-    return _read_photo(key, preview=preview, storefront=False)
+    return _read_photo(key, size="preview" if preview else None, storefront=False)
 
 
-def read_storefront_photo(key: str, *, preview: bool = True) -> bytes | None:
-    return _read_photo(key, preview=preview, storefront=True)
+def _storefront_cache(size: StorefrontPhotoSize | None) -> _PhotoCache:
+    return _STOREFRONT_COVERS if size == "cover" else _STOREFRONT_PHOTOS
 
 
-def _read_photo(key: str, *, preview: bool, storefront: bool) -> bytes | None:
-    photos = _STOREFRONT_PHOTOS if storefront else _PHOTOS
-    if (cached := photos.get((key, preview))) is not None:
+def cached_storefront_photo(key: str, size: StorefrontPhotoSize) -> bytes | None:
+    return _storefront_cache(size).get((key, size))
+
+
+def read_storefront_photo(
+    key: str, *, size: StorefrontPhotoSize = "preview"
+) -> bytes | None:
+    return _read_photo(key, size=size, storefront=True)
+
+
+def _read_photo(
+    key: str, *, size: StorefrontPhotoSize | None, storefront: bool
+) -> bytes | None:
+    sources = _STOREFRONT_PHOTOS if storefront else _PHOTOS
+    finished = _storefront_cache(size) if storefront else _PHOTOS
+    if (cached := finished.get((key, size))) is not None:
         return cached
     started = perf_counter()
     try:
-        original_ref = (key, None if storefront else False)
-        original = photos.get(original_ref)
+        original_ref = (key, None)
+        original = sources.get(original_ref)
         fetched = original is None
         if original is None:
             original = _fetch_jpeg(key, storefront=storefront)
-        image = (
-            _encode_jpeg(original, preview=preview)
-            if preview or storefront
-            else original
-        )
+        encode_started = perf_counter()
+        image = _encode_jpeg(original, size=size) if size is not None else original
         if fetched:
-            photos.put(original_ref, original)
-        if preview or storefront:
-            photos.put((key, preview), image)
+            sources.put(original_ref, original)
+        if size is not None:
+            finished.put((key, size), image)
+        if storefront:
+            log.debug(
+                "storefront.photo",
+                outcome="encoded",
+                size=size,
+                source="storage" if fetched else "memory",
+                bytes=len(image),
+                elapsed_ms=elapsed_ms(encode_started),
+            )
         return image
     except (BotoCoreError, ClientError, OSError, ValueError) as error:
         log.warning(

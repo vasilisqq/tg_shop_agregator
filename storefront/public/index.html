@@ -25,9 +25,42 @@
     <section class="catalog" id="catalog" aria-labelledby="catalog-title" tabindex="-1">
       <h1 class="visually-hidden" id="catalog-title">Каталог</h1>
       <div class="catalog-startup" id="startup" role="status">
-        <span class="startup-spinner" aria-hidden="true"></span>
-        <p class="startup-title">Загружаем каталог</p>
-        <p>Подготавливаем объявления, фото и фильтры.</p>
+        <div class="startup-scene" aria-hidden="true">
+          <div class="startup-stack">
+            <div class="startup-plate startup-plate-back"><span class="startup-face"></span></div>
+            <div class="startup-plate startup-plate-middle"><span class="startup-face"></span></div>
+            <div class="startup-plate startup-plate-front">
+              <div class="startup-face">
+                <svg class="startup-print" viewBox="0 0 160 200" focusable="false">
+                  <defs>
+                    <linearGradient id="startup-metal" x1="0" y1="0" x2="1" y2="1">
+                      <stop stop-color="#979389"/>
+                      <stop offset=".28" stop-color="#3f3c38"/>
+                      <stop offset=".61" stop-color="#625e55"/>
+                      <stop offset="1" stop-color="#272624"/>
+                    </linearGradient>
+                    <linearGradient id="startup-fold" x1="0" y1="1" x2="1" y2="0">
+                      <stop stop-color="#302e2a"/>
+                      <stop offset=".52" stop-color="#878175"/>
+                      <stop offset="1" stop-color="#46433d"/>
+                    </linearGradient>
+                  </defs>
+                  <path d="M20 31v-9h9m102 0h9v9M20 165v9h9m102 0h9v-9" fill="none" stroke="#a49e8f" stroke-opacity=".7"/>
+                  <path d="M26 45h108M26 152h108M80 33v130M33 99h94" fill="none" stroke="#827c70" stroke-opacity=".22"/>
+                  <path d="M31 118c22 1 31-48 65-56 14-3 24 1 35 10-22-2-35 16-50 33-14 16-29 28-50 13Z" fill="url(#startup-metal)" stroke="#b1aa9c" stroke-opacity=".65"/>
+                  <path d="M31 118c20 12 35 0 50-13 16-15 29-35 50-33-12 6-12 29-33 51-23 26-48 29-64 16Z" fill="url(#startup-fold)" stroke="#a49c8b" stroke-opacity=".55"/>
+                  <path d="M33 132c27 13 50-8 65-25 13-15 18-29 32-35M48 119c22-10 34-40 65-47" fill="none" stroke="#d1c9b7" stroke-opacity=".48"/>
+                  <path d="M55 164h50" stroke="#aaa393" stroke-opacity=".5" stroke-dasharray="1 3"/>
+                </svg>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="startup-copy">
+          <p class="startup-title">Загружаем каталог</p>
+          <p>Готовим объявления, фото и фильтры</p>
+        </div>
+        <span class="startup-track" aria-hidden="true"></span>
       </div>
       <div id="catalog-ui" hidden>
         <div class="catalog-tools">

@@ -23,7 +23,7 @@ from telethon.tl.patched import Message as TelegramMessage
 from telethon.utils import get_peer_id
 
 from alembic import command
-from worker import observer
+from worker import observer, preview_storage
 from worker.api import app
 from worker.database.models import (
     Category,
@@ -432,8 +432,10 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
         and data["can_open_source"]
     )
     assert data["card"]["price"] == "3\u202f100 ₽" and data["card"]["sales"] == ["-10%"]
-    cover, other = data["photos"]
+    preview, other = data["photos"]
+    cover = preview + "?size=cover"
     assert cover == data["card"]["cover"]
+    assert (await page(brand="Acme"))["items"][0]["cover"] == cover
     assert set(data["card"]) == {
         "id",
         "brand",
@@ -465,7 +467,7 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
         and "Замеры" in markup.text
         and "Длина 74 см" in markup.text
     )
-    assert cover in markup.text and "unrelated=value" not in markup.text
+    assert preview in markup.text and "unrelated=value" not in markup.text
     escaped = (await api.get(f"/products/{ids['Escape']}")).text
     assert (
         "&lt;b&gt;Example&lt;/b&gt; &amp; Co" in escaped
@@ -485,7 +487,13 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
     jpeg = JPEG_START + b"public fixture"
     reader = Mock(return_value=jpeg)
     monkeypatch.setattr("worker.storefront.read_storefront_photo", reader)
+    cached = preview_storage._PhotoCache()
+    monkeypatch.setattr(preview_storage, "_STOREFRONT_COVERS", cached)
+    pictured = await api.get(cover)
+    assert pictured.content == jpeg and pictured.headers["Cache-Control"] == "no-store"
+    cached.put(("secret-object/40.jpg", "cover"), jpeg)
     assert (await api.get(cover)).content == jpeg
+    assert (await api.get(preview)).content == jpeg
     assert (await api.get(other, params={"size": "original"})).headers[
         "Content-Type"
     ] == "image/jpeg"
@@ -508,12 +516,14 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
             )
             .values(s3_key="secret-object/replaced.jpg")
         )
-    assert (
-        (await api.get(cover)).status_code == (await api.get(other)).status_code == 404
-    )
+    for url in (cover, preview, other):
+        assert (await api.get(url)).status_code == 404
     fresh = (await api.get(detail_url(coat.name))).json()
     (replacement,) = fresh["photos"]
-    assert replacement != other and fresh["card"]["cover"] == replacement
+    new_cover = fresh["card"]["cover"]
+    assert replacement != other and new_cover == replacement + "?size=cover"
+    cached.put(("secret-object/replaced.jpg", "cover"), jpeg)
+    assert (await api.get(new_cover)).content == jpeg
     assert (await api.get(detail_url(coat.name) + "/telegram/channel")).headers[
         "Location"
     ] == "https://t.me/public_shop/41"
@@ -527,6 +537,7 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
     assert (await api.get(detail_url(coat.name))).json()["card"]["price"] == "4 500 ₽"
     settings.CATALOG_CHANNEL_IDS.remove(shop.id)
     assert (await api.get(replacement)).status_code == 404
+    assert (await api.get(new_cover)).status_code == 404
     settings.CATALOG_CHANNEL_IDS.append(shop.id)
     async with db() as session:
         await session.execute(
@@ -535,12 +546,14 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
     for url in (
         detail_url(coat.name),
         replacement,
+        new_cover,
         detail_url(coat.name) + "/telegram/seller",
     ):
         assert (await api.get(url)).status_code == 404
     assert [call.kwargs for call in reader.call_args_list] == [
-        {"preview": True},
-        {"preview": False},
+        {"size": "cover"},
+        {"size": "preview"},
+        {"size": "original"},
     ]
 
 

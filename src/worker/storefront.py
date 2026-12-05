@@ -1,6 +1,6 @@
 """Public storefront process. It does not mount or call the operator API."""
 
-from asyncio import Semaphore, timeout
+from asyncio import Semaphore, Task, create_task, shield, timeout
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -20,9 +20,9 @@ from starlette.staticfiles import StaticFiles
 from worker.catalog_http import CatalogRequestLog
 from worker.catalog_telegram import valid_telegram_redirect
 from worker.observability import EventLogger, configure_logging
-from worker.preview_storage import read_storefront_photo
+from worker.preview_storage import cached_storefront_photo, read_storefront_photo
 from worker.repositories.storefront_repo import StorefrontRepository
-from worker.schemas.catalog import PreviewAction, PreviewPhotoSize
+from worker.schemas.catalog import PreviewAction
 from worker.schemas.storefront import (
     PHOTO_ROUTE,
     PRODUCT_ROUTE,
@@ -31,6 +31,7 @@ from worker.schemas.storefront import (
     StorefrontDetail,
     StorefrontFilters,
     StorefrontPage,
+    StorefrontPhotoSize,
     StorefrontQuery,
 )
 from worker.settings import StorefrontDatabaseSettings, catalog_settings
@@ -49,6 +50,40 @@ _HEADERS = {
 }
 
 
+class _PhotoLoader:
+    """Coalesce work per source, after each request's own access check."""
+
+    def __init__(self):
+        self._slots = Semaphore(4)
+        self._pending: dict[str, tuple[StorefrontPhotoSize, Task[bytes | None]]] = {}
+
+    async def read(self, key: str, size: StorefrontPhotoSize) -> bytes | None:
+        while (cached := cached_storefront_photo(key, size)) is None:
+            pending = self._pending.get(key)
+            if pending is None:
+                work = create_task(self._render(key, size))
+                self._pending[key] = (size, work)
+                # A cancelled buyer request must not cancel work that others are using.
+                return await shield(work)
+            other_size, work = pending
+            image = await shield(work)
+            if size == other_size:
+                return image
+            # A different rendition can now reuse the source bytes.
+        return cached
+
+    async def _render(self, key: str, size: StorefrontPhotoSize) -> bytes | None:
+        try:
+            async with timeout(2):
+                await self._slots.acquire()
+            try:
+                return await run_in_threadpool(read_storefront_photo, key, size=size)
+            finally:
+                self._slots.release()
+        finally:
+            self._pending.pop(key, None)
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_logging("storefront")
@@ -63,7 +98,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         connect_args={"timeout": 3, "server_settings": {"statement_timeout": "4000"}},
     )
     app.state.sessions = async_sessionmaker(engine, expire_on_commit=False)
-    app.state.photos = Semaphore(4)
+    app.state.photos = _PhotoLoader()
     try:
         yield
     finally:
@@ -192,25 +227,18 @@ async def photo(
     position: Annotated[int, Path(ge=1, le=2**31 - 1)],
     revision: Annotated[str, Path(pattern=r"^[0-9a-f]{24}$")],
     request: Request,
-    size: PreviewPhotoSize = "preview",
+    size: StorefrontPhotoSize = "preview",
 ) -> Response:
     async with _snapshot(request) as catalog:
         key = await catalog.photo_key(post_id, position, revision)
     if key is None:
         return Response(status_code=404)
     # Authorize every request, even a cache hit, and don't hold a DB connection during S3 IO.
-    gate: Semaphore = request.app.state.photos
+    loader: _PhotoLoader = request.app.state.photos
     try:
-        async with timeout(2):
-            await gate.acquire()
+        image = await loader.read(key, size)
     except TimeoutError:
         return Response(status_code=503)
-    try:
-        image = await run_in_threadpool(
-            read_storefront_photo, key, preview=size == "preview"
-        )
-    finally:
-        gate.release()
     if image is None:
         return Response(status_code=502)
     return Response(image, media_type="image/jpeg")

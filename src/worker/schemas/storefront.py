@@ -1,5 +1,6 @@
 """The buyer-facing contract; never serialize the legacy Product model here."""
 
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -10,6 +11,8 @@ PRODUCTS_ROUTE = "/api/v1/products"
 PRODUCT_ROUTE = PRODUCTS_ROUTE + "/{post_id}"
 PHOTO_ROUTE = PRODUCT_ROUTE + "/photos/{position}/{revision}"
 TELEGRAM_ROUTE = PRODUCT_ROUTE + "/telegram/{action}"
+
+type StorefrontPhotoSize = Literal["cover", "preview", "original"]
 
 
 class StorefrontQuery(CatalogQuery):
