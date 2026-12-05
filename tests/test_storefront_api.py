@@ -30,6 +30,7 @@ async def test_storefront_serves_only_public_routes_and_assets(monkeypatch):
             "/styles.css",
             "/assets/catalog.svg",
             "/js/app.mjs",
+            "/js/category-picker.mjs",
             "/js/product.mjs",
         ):
             asset = await web.get(path)

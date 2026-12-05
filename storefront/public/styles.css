@@ -576,8 +576,6 @@ img { display: block; max-width: 100%; }
   background: var(--field);
 }
 
-.filter-subcategory { --filter-field-inset: 24px; }
-
 .filter-field:first-child {
   border-block-start: 1px solid var(--control-line);
   border-radius: var(--control-radius) var(--control-radius) 0 0;
@@ -600,7 +598,7 @@ img { display: block; max-width: 100%; }
   pointer-events: none;
 }
 
-.filter-field::after {
+.filter-field:where(:not(.category-picker))::after {
   content: "";
   position: absolute;
   z-index: 1;
@@ -631,7 +629,7 @@ img { display: block; max-width: 100%; }
   border-radius: 0 var(--control-radius) var(--control-radius) 0;
 }
 
-.filter-field select, .price-range input {
+.filter-field select, .category-trigger, .price-range input {
   display: block;
   width: 100%;
   min-width: 0;
@@ -647,25 +645,88 @@ img { display: block; max-width: 100%; }
 }
 
 .filter-field select { appearance: none; padding-inline-end: 36px; cursor: pointer; text-overflow: ellipsis; }
-.filter-field select:enabled:hover, .price-range input:hover { background: var(--hover); }
-.filter-field select:enabled:has(option:checked:not([value="all"], [value=""])) {
+.filter-field select:enabled:hover, .category-trigger:enabled:hover, .price-range input:hover { background: var(--hover); }
+.filter-field select:enabled:has(option:checked:not([value=""])), .category-trigger:enabled.has-category {
   box-shadow: inset 2px 0 var(--accent);
   color: var(--accent);
   font-weight: 620;
 }
 
-.filter-field select:disabled {
-  padding-inline-end: var(--filter-field-inset);
+.filter-field select:disabled, .category-trigger:disabled {
   background: var(--bg);
   color: var(--dim);
-  -webkit-text-fill-color: currentColor;
   cursor: not-allowed;
   opacity: 1;
 }
 
-.filter-field:has(select:disabled) .filter-caption { color: var(--dim); }
+.filter-field select:disabled { padding-inline-end: var(--filter-field-inset); -webkit-text-fill-color: currentColor; }
+.filter-field:has(select:disabled) .filter-caption, .category-trigger:disabled .filter-caption { color: var(--dim); }
 .filter-field:has(select:disabled)::after { content: none; }
 .filter-field select:focus-visible, .price-range input:focus-visible { outline-offset: -3px; }
+
+.category-trigger {
+  position: relative;
+  display: grid;
+  align-content: center;
+  padding-inline-end: 40px;
+  text-align: start;
+}
+
+.category-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.category-trigger .category-chevron {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-end: 14px;
+  width: 18px;
+  height: 18px;
+  color: var(--muted);
+  transform: translateY(-50%) rotate(90deg);
+}
+
+.category-trigger[aria-expanded="true"] { background: var(--hover); }
+.category-trigger[aria-expanded="true"] .category-chevron { transform: translateY(-50%) rotate(-90deg); }
+.category-trigger:disabled .category-chevron { visibility: hidden; }
+.category-options, .category-children { margin: 0; list-style: none; }
+.category-options { padding: 4px 6px 6px; border-block-start: 1px solid var(--line); background: var(--surface); }
+.category-children {
+  margin-inline-start: clamp(0px, 100% - 180px, 14px);
+  padding: 0;
+  padding-inline-start: 5px;
+  border-inline-start: 1px solid var(--line);
+}
+
+.category-row { display: flex; gap: 2px; }
+.category-choice, .category-expand {
+  min-block-size: 44px;
+  border: 0;
+  border-radius: calc(var(--control-radius) - 2px);
+  background: transparent;
+}
+
+.category-choice {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  text-align: start;
+  font-size: 15px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.category-expand { display: grid; flex: none; width: 44px; place-items: center; color: var(--muted); }
+.category-expand .icon, .category-check { width: 16px; height: 16px; }
+.category-expand[aria-expanded="true"] .category-chevron { color: var(--text); transform: rotate(90deg); }
+.category-choice[aria-current="true"] { background: var(--hover); color: var(--accent); font-weight: 620; }
+.category-choice:not([aria-current="true"]) .category-check { visibility: hidden; }
+.category-picker button:focus-visible { outline-offset: -3px; }
+
+@media (hover: hover) {
+  .category-choice:hover, .category-expand:hover { background: var(--hover); }
+}
 
 /* Keep the browser's dropdown when customizable pickers are not available. */
 @supports (appearance: base-select) and selector(select::picker(select)) {

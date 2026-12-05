@@ -2,6 +2,7 @@ import {
   DEFAULT_REFINEMENTS, MAX_PRICE, cleanQuery, formatPrice, listingURL, productURL,
   indexCategories, readState, sortSizes, writeState,
 } from "./catalog.mjs";
+import { createCategoryPicker } from "./category-picker.mjs";
 import { createCoverLoader, json, waitUpTo } from "./loading.mjs";
 
 const STARTUP_PRELOAD_BUDGET = 1200;
@@ -17,8 +18,6 @@ const filterButton = byId("filter-button");
 const filterReset = byId("filter-reset");
 const filterDialog = byId("filter-dialog");
 const filterForm = byId("filter-form");
-const categoryFields = [byId("filter-category")];
-const subcategoryTemplate = byId("filter-subcategory-template");
 const brandField = byId("filter-brand");
 const sizeField = byId("filter-size");
 const minField = byId("min-price");
@@ -27,6 +26,13 @@ const apply = byId("apply-filters");
 const cardTemplate = byId("card-template");
 const tail = byId("feed-end");
 const loadCover = createCoverLoader();
+const categoryPicker = createCategoryPicker(
+  byId("filter-category"), byId("category-options"), byId("category-item-template"),
+  (category) => {
+    fillSize(category === "all" ? "" : sizeField.value);
+    updateDraft();
+  },
+);
 
 let state = readState(new URLSearchParams(location.search));
 let startup = true;
@@ -341,34 +347,8 @@ function availableValue(values, value) {
   return values.find((item) => item.toLowerCase() === value.toLowerCase());
 }
 
-function draftCategory() {
-  return categoryFields.reduce((id, field) => field.value || id, "all");
-}
-
-function categoryOptions(parent) {
-  return (facets?.categories.children(parent) ?? []).map(({ id, name }) => [String(id), name]);
-}
-
-function fillSubcategories(level, path = []) {
-  for (const field of categoryFields.splice(level + 1)) field.parentElement.remove();
-  let parent = categoryFields[level];
-  while (parent.value && parent.value !== "all") {
-    const choices = categoryOptions(parent.value);
-    if (!choices.length) break;
-    const label = subcategoryTemplate.content.firstElementChild.cloneNode(true);
-    const field = label.querySelector("select");
-    const depth = categoryFields.length;
-    if (depth > 1) label.querySelector(".filter-caption").textContent = `Подкатегория · уровень ${depth + 1}`;
-    const chosen = path[depth];
-    setChoices(field, [["", "Вся категория"], ...choices], chosen ? String(chosen.id) : "");
-    parent.parentElement.after(label);
-    categoryFields.push(field);
-    parent = field;
-  }
-}
-
 function fillSize(size, keepSaved = false) {
-  const category = draftCategory();
+  const category = categoryPicker.value;
   const sizes = sortSizes(facets?.categories.get(category)?.sizes ?? []);
   if (category === "all") {
     sizeField.disabled = true;
@@ -383,18 +363,13 @@ function fillSize(size, keepSaved = false) {
 }
 
 function fillChoices({ category, brand, size }) {
-  const path = facets?.categories.path(category) ?? [];
-  const roots = [["all", "Все категории"], ...categoryOptions("all")];
-  if (category !== "all" && !path.length) roots.push([category, "Недоступная категория"]);
-  const root = categoryFields[0];
-  setChoices(root, roots, path.length ? String(path[0].id) : category);
-  fillSubcategories(0, path);
+  categoryPicker.reset(facets?.categories, category);
   const brands = facets?.brands ?? [];
   const chosenBrand = availableValue(brands, brand);
   const brandOptions = [["", "Все бренды"], ...brands.map((value) => [value, value])];
   if (brand && !chosenBrand) brandOptions.push([brand, brand]);
   setChoices(brandField, brandOptions, chosenBrand ?? brand);
-  root.disabled = brandField.disabled = !facets;
+  brandField.disabled = !facets;
   fillSize(size, true);
 }
 
@@ -413,7 +388,7 @@ function loadFacets() {
       const { categories, brands } = await json("/api/v1/filters");
       facets = { categories: indexCategories(categories), brands };
       facetStatus = "ready";
-      if (filterDialog.open) fillChoices({ category: draftCategory(), brand: brandField.value, size: sizeField.value });
+      if (filterDialog.open) fillChoices({ category: categoryPicker.value, brand: brandField.value, size: sizeField.value });
       renderControls();
     } catch {
       facetStatus = "error";
@@ -440,7 +415,7 @@ function updateDraft() {
   setText(byId("price-error"), error);
   apply.disabled = Boolean(error);
   if (error) return null;
-  return { category: draftCategory(), brand: brandField.value, size: sizeField.value, min, max };
+  return { category: categoryPicker.value, brand: brandField.value, size: sizeField.value, min, max };
 }
 
 function fillFilterForm(filters) {
@@ -455,13 +430,6 @@ filterButton.addEventListener("click", () => {
   filterButton.focus({ preventScroll: true });
   filterDialog.showModal();
   byId("filter-fields").scrollTop = 0;
-});
-filterForm.addEventListener("change", ({ target }) => {
-  const level = categoryFields.indexOf(target);
-  if (level < 0) return;
-  fillSubcategories(level);
-  fillSize(draftCategory() === "all" ? "" : sizeField.value);
-  updateDraft();
 });
 filterForm.addEventListener("input", updateDraft);
 byId("clear-draft").addEventListener("click", () => fillFilterForm(DEFAULT_REFINEMENTS));

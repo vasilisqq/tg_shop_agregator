@@ -9,6 +9,7 @@
   <link rel="icon" href="/assets/catalog.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
   <link rel="modulepreload" href="/js/catalog.mjs">
+  <link rel="modulepreload" href="/js/category-picker.mjs">
   <link rel="modulepreload" href="/js/loading.mjs">
   <script type="module" src="/js/app.mjs"></script>
 </head>
@@ -18,6 +19,8 @@
     <symbol id="search-icon" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.75"/><path d="m15 15 4 4"/></symbol>
     <symbol id="sliders" viewBox="0 0 24 24"><path d="M4 7h8m0-3v6m0-3h8M4 17h4m0-3v6m0-3h12"/></symbol>
     <symbol id="close-icon" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="chevron-right" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="check-icon" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
   </svg>
 
   <a class="skip-link" id="catalog-skip" href="#catalog" hidden>К каталогу</a>
@@ -159,10 +162,14 @@
     </div>
     <form class="filter-form" id="filter-form">
       <div class="filter-fields" id="filter-fields">
-        <label class="filter-field">
-          <span class="filter-caption">Категория</span>
-          <select id="filter-category" name="category"></select>
-        </label>
+        <div class="filter-field category-picker">
+          <button class="category-trigger" id="filter-category" type="button" aria-expanded="false" aria-controls="category-options" disabled>
+            <span class="filter-caption">Категория</span>
+            <span class="category-value">Все категории</span>
+            <svg class="icon category-chevron" aria-hidden="true"><use href="#chevron-right"/></svg>
+          </button>
+          <ul class="category-options" id="category-options" role="list" aria-label="Категории" hidden></ul>
+        </div>
         <label class="filter-field">
           <span class="filter-caption">Бренд</span>
           <select id="filter-brand" name="brand"></select>
@@ -197,11 +204,18 @@
     </form>
   </dialog>
 
-  <template id="filter-subcategory-template">
-    <label class="filter-field filter-subcategory">
-      <span class="filter-caption">Подкатегория</span>
-      <select></select>
-    </label>
+  <template id="category-item-template">
+    <li>
+      <div class="category-row">
+        <button class="category-choice" type="button">
+          <span class="category-name"></span>
+          <svg class="icon category-check" aria-hidden="true"><use href="#check-icon"/></svg>
+        </button>
+        <button class="category-expand" type="button">
+          <svg class="icon category-chevron" aria-hidden="true"><use href="#chevron-right"/></svg>
+        </button>
+      </div>
+    </li>
   </template>
 
 </body>
