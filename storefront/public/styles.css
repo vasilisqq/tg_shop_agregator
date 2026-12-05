@@ -100,10 +100,36 @@ img { display: block; max-width: 100%; }
 .button .icon { width: 17px; height: 17px; }
 .button-primary { background: var(--accent); border-color: var(--accent); color: var(--bg); }
 .button-primary:not(:disabled):hover { background: var(--text); border-color: var(--text); }
-.catalog { padding-top: clamp(22px, 3.2vw, 48px); scroll-margin-top: 18px; }
+.catalog { --catalog-top: clamp(22px, 3.2vw, 48px); padding-top: var(--catalog-top); scroll-margin-top: 18px; }
 .catalog:focus { outline: none; }
-/* Keep room for the first results before their request completes. */
-.catalog:has(> #catalog-ui[hidden]):not(:has(.fallback)), .catalog:has(#loading:not([hidden])) { min-height: 100dvh; }
+.catalog:has(#loading:not([hidden])) { min-height: 100dvh; }
+.catalog:has(.fallback) .catalog-startup { display: none; }
+.catalog-startup {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 8px;
+  min-block-size: calc(100vh - var(--catalog-top));
+  min-block-size: calc(100dvh - var(--catalog-top));
+  padding-block: 18px max(var(--catalog-top), env(safe-area-inset-bottom));
+  color: var(--muted);
+  text-align: center;
+}
+
+.startup-title { color: var(--text); font-size: clamp(19px, 4vw, 24px); font-weight: 650; }
+.startup-spinner {
+  width: 30px;
+  height: 30px;
+  margin-bottom: 10px;
+  border: 2px solid var(--control-line);
+  border-inline-start-color: var(--accent);
+  border-radius: 50%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .startup-spinner { animation: startup-spin .85s linear infinite; }
+  @keyframes startup-spin { to { transform: rotate(1turn); } }
+}
 
 .catalog-tools {
   --toolbar-inset: 12px;
@@ -364,14 +390,14 @@ img { display: block; max-width: 100%; }
 .empty-state .button { margin-top: 7px; }
 .fallback { margin-top: 16px; }
 .catalog-loading { padding: clamp(30px, 6vw, 68px) 0; color: var(--muted); text-align: center; }
-.more-row { display: flex; justify-content: center; margin-top: clamp(30px, 3.6vw, 46px); }
-.more-row .button { padding-inline: 18px; background: transparent; }
-.load-more-error { margin: 10px 0 0; color: var(--muted); text-align: center; }
+.feed-end { min-block-size: 1px; overflow-anchor: none; }
+.feed-message { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 12px; padding: 24px 0 0; color: var(--muted); text-align: center; }
 
 .site-footer {
   display: flex;
   justify-content: center;
   padding-block: 32px 36px;
+  overflow-anchor: none;
 }
 
 .back-to-top { gap: 7px; padding-inline: 16px; border-radius: 999px; background: transparent; color: var(--muted); -webkit-tap-highlight-color: #fff2; }

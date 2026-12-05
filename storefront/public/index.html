@@ -9,21 +9,26 @@
   <link rel="icon" href="/assets/catalog.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
   <link rel="modulepreload" href="/js/catalog.mjs">
+  <link rel="modulepreload" href="/js/loading.mjs">
   <script type="module" src="/js/app.mjs"></script>
 </head>
 <body id="top">
   <svg class="svg-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-    <symbol id="arrow-down" viewBox="0 0 24 24"><path d="M12 4v15m-6-6 6 6 6-6"/></symbol>
     <symbol id="arrow-up" viewBox="0 0 24 24"><path d="M12 20V5m-6 6 6-6 6 6"/></symbol>
     <symbol id="search-icon" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.75"/><path d="m15 15 4 4"/></symbol>
     <symbol id="sliders" viewBox="0 0 24 24"><path d="M4 7h8m0-3v6m0-3h8M4 17h4m0-3v6m0-3h12"/></symbol>
     <symbol id="close-icon" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
   </svg>
 
-  <a class="skip-link" href="#catalog">К каталогу</a>
+  <a class="skip-link" id="catalog-skip" href="#catalog" hidden>К каталогу</a>
   <main class="shell">
     <section class="catalog" id="catalog" aria-labelledby="catalog-title" tabindex="-1">
       <h1 class="visually-hidden" id="catalog-title">Каталог</h1>
+      <div class="catalog-startup" id="startup" role="status">
+        <span class="startup-spinner" aria-hidden="true"></span>
+        <p class="startup-title">Загружаем каталог</p>
+        <p>Подготавливаем объявления, фото и фильтры.</p>
+      </div>
       <div id="catalog-ui" hidden>
         <div class="catalog-tools">
           <div class="search-tools">
@@ -80,25 +85,25 @@
           <p>Попробуйте ещё раз.</p>
           <button class="button" id="catalog-retry" type="button">Повторить</button>
         </div>
-        <div class="more-row" id="more-row" hidden>
-          <button class="button" id="more" type="button" aria-controls="items">
-            <span id="more-label">Показать ещё</span><svg class="icon" aria-hidden="true"><use href="#arrow-down"/></svg>
-          </button>
+        <div class="feed-end" id="feed-end" hidden>
+          <p class="feed-message" id="feed-loading" role="status" hidden>Загружаем объявления…</p>
+          <div class="feed-message" id="feed-error" hidden>
+            <p role="status">Не удалось загрузить следующие объявления.</p>
+            <button class="button" id="feed-retry" type="button" aria-controls="items">Повторить</button>
+          </div>
         </div>
-        <p class="load-more-error" id="more-error" role="status" hidden>Не удалось загрузить ещё товары. Попробуйте снова.</p>
       </div>
       <noscript><p class="fallback">Включите JavaScript, чтобы просматривать карточки и пользоваться поиском.</p></noscript>
     </section>
   </main>
 
-  <footer class="site-footer shell" id="about">
+  <footer class="site-footer shell" id="about" hidden>
     <a class="button back-to-top" id="back-to-top" href="#top"><svg class="icon" aria-hidden="true"><use href="#arrow-up"/></svg> Наверх</a>
   </footer>
 
   <template id="card-template">
     <article class="card">
       <div class="card-media">
-        <img width="320" height="400" loading="lazy" decoding="async" alt="" hidden>
         <span class="photo-placeholder" hidden>Нет фото</span>
         <span class="card-brand" hidden></span>
       </div>

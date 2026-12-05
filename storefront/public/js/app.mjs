@@ -2,6 +2,10 @@ import {
   DEFAULT_REFINEMENTS, MAX_PRICE, cleanQuery, formatPrice, listingURL, productURL,
   readState, sortSizes, writeState,
 } from "./catalog.mjs";
+import { createCoverLoader, json, waitUpTo } from "./loading.mjs";
+
+const STARTUP_COVER_BUDGET = 2400;
+const FEED_LOOKAHEAD = 640;
 
 const byId = (id) => document.getElementById(id);
 const search = byId("search");
@@ -18,16 +22,18 @@ const sizeField = byId("filter-size");
 const minField = byId("min-price");
 const maxField = byId("max-price");
 const apply = byId("apply-filters");
-const more = byId("more");
 const cardTemplate = byId("card-template");
+const tail = byId("feed-end");
+const loadCover = createCoverLoader();
 
 let state = readState(new URLSearchParams(location.search));
-let nextOffset = null;
-let pageRequest;
+let startup = true;
+let feed;
+let tailFrame;
 let searchTimer;
 let facets;
 let facetStatus;
-const visibleIds = new Set();
+let facetRequest;
 
 minField.max = maxField.max = String(MAX_PRICE);
 
@@ -35,18 +41,13 @@ function setText(element, value) {
   if (element.textContent !== value) element.textContent = value;
 }
 
-async function json(url, signal) {
-  const response = await fetch(url, { signal, headers: { Accept: "application/json" }, cache: "no-store" });
-  if (!response.ok) throw new Error("Catalog unavailable");
-  return response.json();
-}
-
-function cardFor(item, index) {
-  const card = cardTemplate.content.firstElementChild.cloneNode(true);
+function cardFor(item, filters) {
+  // Keep preloaded image nodes in the active document when inserting them into a card.
+  const card = document.importNode(cardTemplate.content.firstElementChild, true);
   const link = card.querySelector(".card-open");
   const category = item.category || "Объявление";
   const price = item.price || "Итоговая цена не указана";
-  link.href = productURL(item.id, state);
+  link.href = productURL(item.id, filters);
   link.textContent = category;
   link.setAttribute("aria-label", `Открыть карточку: ${[category, item.brand, price].filter(Boolean).join(", ")}`);
   const brand = card.querySelector(".card-brand");
@@ -67,20 +68,6 @@ function cardFor(item, index) {
       chips.append(li);
     }
     chips.hidden = false;
-  }
-  const image = card.querySelector("img");
-  const placeholder = card.querySelector(".photo-placeholder");
-  if (item.cover) {
-    image.addEventListener("error", () => {
-      image.hidden = true;
-      placeholder.textContent = "Фото недоступно";
-      placeholder.hidden = false;
-    }, { once: true });
-    if (index < 4) image.loading = "eager";
-    image.src = item.cover;
-    image.hidden = false;
-  } else {
-    placeholder.hidden = false;
   }
   return card;
 }
@@ -123,48 +110,117 @@ function renderEmpty() {
   setText(status, title);
 }
 
-async function loadPage(offset) {
-  const request = pageRequest = new AbortController();
-  grid.setAttribute("aria-busy", "true");
-  if (offset) {
-    more.disabled = true;
-    setText(byId("more-label"), "Загружаем…");
-    byId("more-error").hidden = true;
+async function loadBatch(list, offset) {
+  const { signal } = list.controller;
+  const page = await json(listingURL(list.filters, offset), signal);
+  if (list !== feed) return null;
+  const cards = [];
+  const covers = [];
+  for (const item of page.items) {
+    if (list.ids.has(item.id)) continue;
+    list.ids.add(item.id);
+    const card = cardFor(item, list.filters);
+    cards.push(card);
+    const placeholder = card.querySelector(".photo-placeholder");
+    if (!item.cover) {
+      placeholder.hidden = false;
+      continue;
+    }
+    const priority = offset ? "low" : cards.length <= 4 ? "high" : "auto";
+    covers.push(loadCover(item.cover, signal, priority).then((image) => {
+      if (signal.aborted) return;
+      if (image) placeholder.before(image);
+      else {
+        placeholder.textContent = "Фото недоступно";
+        placeholder.hidden = false;
+      }
+    }));
   }
+  const next = page.next_offset;
+  return { cards, covers: Promise.all(covers), nextOffset: Number.isInteger(next) && next > offset ? next : null };
+}
+
+function setTail(mode) {
+  byId("feed-loading").hidden = mode !== "loading";
+  byId("feed-error").hidden = mode !== "error";
+}
+
+function appendBatch(list, batch) {
+  grid.append(...batch.cards);
+  list.nextOffset = batch.nextOffset;
+  tail.hidden = list.nextOffset === null;
+  setTail("idle");
+  const count = grid.childElementCount;
+  if (count) {
+    byId("empty").hidden = true;
+    setText(status, `Показано товаров: ${count}`);
+  } else renderEmpty();
+}
+
+async function prepareNext(list) {
+  if (list.nextOffset === null || list.pending || list.buffered || list.failed) return;
+  list.pending = true;
   try {
-    const page = await json(listingURL(state, offset), request.signal);
-    if (request !== pageRequest) return;
-    const cards = [];
-    for (const item of page.items) {
-      if (visibleIds.has(item.id)) continue;
-      const card = cardFor(item, visibleIds.size);
-      visibleIds.add(item.id);
-      cards.push(card);
-    }
-    grid.append(...cards);
-    nextOffset = page.next_offset;
-    byId("more-row").hidden = nextOffset === null;
-    if (visibleIds.size) setText(status, `Показано товаров: ${visibleIds.size}`);
-    else renderEmpty();
-    if (offset) {
-      const nextLink = cards[0]?.querySelector(".card-open");
-      if (nextLink) nextLink.focus();
-      else if (nextOffset === null) grid.lastElementChild?.querySelector(".card-open").focus();
-    }
+    list.buffered = await loadBatch(list, list.nextOffset);
   } catch {
-    if (request !== pageRequest) return;
-    if (offset) byId("more-error").hidden = false;
-    else {
+    list.failed = true;
+  } finally {
+    list.pending = false;
+    if (list === feed) scheduleTail();
+  }
+}
+
+function warmNext(list) {
+  // Keep just one batch ahead, and skip speculative requests in data saver / 2G.
+  const connection = navigator.connection;
+  if (!connection?.saveData && !["slow-2g", "2g"].includes(connection?.effectiveType)) {
+    void prepareNext(list);
+  }
+  scheduleTail();
+}
+
+function scheduleTail() {
+  if (tailFrame !== undefined) return;
+  tailFrame = requestAnimationFrame(() => {
+    tailFrame = undefined;
+    const list = feed;
+    if (!list || tail.hidden || tail.getBoundingClientRect().top > window.innerHeight + FEED_LOOKAHEAD) return;
+    if (list.buffered) {
+      const batch = list.buffered;
+      list.buffered = null;
+      appendBatch(list, batch);
+      warmNext(list);
+    } else if (list.failed) {
+      setTail("error");
+    } else {
+      setTail("loading");
+      void prepareNext(list);
+    }
+  });
+}
+
+async function loadFirst(list) {
+  const filtersReady = startup ? loadFacets() : null;
+  try {
+    const batch = await loadBatch(list, 0);
+    if (!batch) return;
+    if (startup) await Promise.all([filtersReady, waitUpTo(batch.covers, STARTUP_COVER_BUDGET)]);
+    if (list === feed) appendBatch(list, batch);
+  } catch {
+    if (list === feed) {
       byId("catalog-error").hidden = false;
       setText(status, "Не удалось загрузить каталог");
     }
   } finally {
-    if (request === pageRequest) {
-      pageRequest = undefined;
+    if (list === feed) {
       grid.removeAttribute("aria-busy");
       byId("loading").hidden = true;
-      more.disabled = false;
-      setText(byId("more-label"), "Показать ещё");
+      if (startup) {
+        startup = false;
+        byId("startup").hidden = true;
+        for (const id of ["catalog-ui", "catalog-skip", "about"]) byId(id).hidden = false;
+      }
+      warmNext(list);
     }
   }
 }
@@ -176,19 +232,18 @@ function syncURL() {
 }
 
 function refresh(typing = false) {
-  pageRequest?.abort();
-  pageRequest = undefined;
+  feed?.controller.abort();
   clearTimeout(searchTimer);
-  nextOffset = null;
-  visibleIds.clear();
+  const list = feed = { filters: state, controller: new AbortController(), ids: new Set(), nextOffset: null };
   grid.replaceChildren();
-  for (const id of ["empty", "catalog-error", "more-row", "more-error"]) byId(id).hidden = true;
+  for (const id of ["empty", "catalog-error", "feed-end"]) byId(id).hidden = true;
+  setTail("idle");
   grid.setAttribute("aria-busy", "true");
-  byId("loading").hidden = false;
+  byId("loading").hidden = startup;
   setText(status, "Загружаем товары");
   const start = () => {
     syncURL();
-    void loadPage(0);
+    void loadFirst(list);
   };
   if (typing) searchTimer = setTimeout(start, 240);
   else start();
@@ -217,12 +272,25 @@ byId("empty-reset").addEventListener("click", () => {
   search.focus();
 });
 byId("catalog-retry").addEventListener("click", () => {
+  if (!facets) void loadFacets();
   refresh();
   search.focus({ preventScroll: true });
 });
-more.addEventListener("click", () => {
-  if (nextOffset !== null && !pageRequest) void loadPage(nextOffset);
+byId("feed-retry").addEventListener("click", () => {
+  if (!feed?.failed) return;
+  feed.failed = false;
+  setTail("loading");
+  grid.lastElementChild?.querySelector(".card-open").focus({ preventScroll: true });
+  void prepareNext(feed);
 });
+
+if (typeof IntersectionObserver === "function") {
+  const observer = new IntersectionObserver(scheduleTail, { rootMargin: `0px 0px ${FEED_LOOKAHEAD}px` });
+  observer.observe(tail);
+} else {
+  window.addEventListener("scroll", scheduleTail, { passive: true });
+  window.addEventListener("resize", scheduleTail);
+}
 
 byId("back-to-top").addEventListener("click", (event) => {
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -235,7 +303,6 @@ byId("back-to-top").addEventListener("click", (event) => {
 window.addEventListener("popstate", () => {
   const next = readState(new URLSearchParams(location.search));
   changeFilters(next);
-  if (state.category !== "all" && !facetStatus) void loadFacets();
 });
 
 document.addEventListener("keydown", (event) => {
@@ -294,20 +361,25 @@ function renderFacetStatus() {
   setText(byId("filter-status"), facetStatus === "error" ? "Не удалось загрузить варианты фильтров." : "Загружаем варианты…");
 }
 
-async function loadFacets() {
-  if (facetStatus === "loading" || facets) return;
+function loadFacets() {
+  if (facets || facetRequest) return facetRequest;
   facetStatus = "loading";
   renderFacetStatus();
-  try {
-    facets = await json("/api/v1/filters");
-    facetStatus = "ready";
-    if (filterDialog.open) fillChoices({ category: categoryField.value, brand: brandField.value, size: sizeField.value });
-    renderControls();
-  } catch {
-    facetStatus = "error";
-  }
-  renderFacetStatus();
-  updateDraft();
+  facetRequest = (async () => {
+    try {
+      facets = await json("/api/v1/filters");
+      facetStatus = "ready";
+      if (filterDialog.open) fillChoices({ category: categoryField.value, brand: brandField.value, size: sizeField.value });
+      renderControls();
+    } catch {
+      facetStatus = "error";
+    } finally {
+      facetRequest = undefined;
+      renderFacetStatus();
+      updateDraft();
+    }
+  })();
+  return facetRequest;
 }
 
 function updateDraft() {
@@ -339,7 +411,6 @@ filterButton.addEventListener("click", () => {
   filterButton.focus({ preventScroll: true });
   filterDialog.showModal();
   byId("filter-fields").scrollTop = 0;
-  void loadFacets();
 });
 categoryField.addEventListener("change", () => {
   fillSize(categoryField.value === "all" ? "" : sizeField.value);
@@ -367,6 +438,4 @@ filterDialog.addEventListener("click", (event) => {
 });
 
 renderControls();
-byId("catalog-ui").hidden = false;
 refresh();
-if (state.category !== "all") void loadFacets();

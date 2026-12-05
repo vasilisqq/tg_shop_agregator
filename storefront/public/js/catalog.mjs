@@ -1,6 +1,6 @@
 export const MAX_QUERY_LENGTH = 100;
 export const MAX_PRICE = 999_999_999_999_999;
-export const PAGE_SIZE = 8;
+export const PAGE_SIZE = 12;
 
 export const DEFAULT_REFINEMENTS = Object.freeze({
   category: "all",

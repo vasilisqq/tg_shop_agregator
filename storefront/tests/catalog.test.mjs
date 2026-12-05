@@ -15,7 +15,7 @@ test("API requests combine search and refinements and carry the next offset", ()
   const url = new URL(listingURL(state, 16), "https://store.test");
   assert.deepEqual(Object.fromEntries(url.searchParams), {
     q: "Куртка", category_id: "531", brand: "A&B", size: "42", min_price: "0", max_price: "3500",
-    sort: "price_desc", limit: "8", offset: "16", currency: "RUB",
+    sort: "price_desc", limit: String(PAGE_SIZE), offset: "16", currency: "RUB",
   });
 });
 
