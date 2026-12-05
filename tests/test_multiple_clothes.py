@@ -2,6 +2,7 @@ import json
 import sys
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -46,9 +47,9 @@ def config(monkeypatch):
 @pytest.fixture
 def local_prompts(monkeypatch):
     prompts = SimpleNamespace(
-        cloth_description_instruction=lambda: "existing single-lot prompt",
+        cloth_description_instruction=Mock(return_value="local single-lot prompt"),
         type_instructions=lambda: "existing classification prompt",
-        multiple_clothes_instruction=lambda: "local multiple-lot prompt",
+        multiple_clothes_instruction=Mock(return_value="local multiple-lot prompt"),
     )
     monkeypatch.setitem(sys.modules, "worker.utils.ai.imstructions", prompts)
     return prompts
@@ -154,8 +155,10 @@ async def test_multiple_clothes_uses_configured_model_and_unwraps_lots(
     payload = json.loads(request.content)
     assert payload["model"] == config.LLM_MODEL
     assert payload["max_completion_tokens"] == 4096
+    prompt = local_prompts.multiple_clothes_instruction
+    prompt.assert_called_once_with()
     assert payload["messages"] == [
-        {"role": "system", "content": local_prompts.multiple_clothes_instruction()},
+        {"role": "system", "content": prompt.return_value},
         {"role": "user", "content": text},
     ]
     assert payload["response_format"] == {
@@ -169,12 +172,19 @@ async def test_multiple_clothes_uses_configured_model_and_unwraps_lots(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "categories",
+    [None, [Category(id=0, name="Неизвестно")]],
+    ids=["none", "no-valid-ids"],
+)
 async def test_single_lot_accepts_null_size_in_the_shared_schema(
-    monkeypatch, config, local_prompts
+    monkeypatch, config, local_prompts, categories
 ):
     lot = LOT | {"size": None}
     requests = mock_completion(monkeypatch, lot)
-    card = await llm.analyze_text("Один лот", "cloth_description")
+    card = await llm.analyze_text(
+        "Один лот", "cloth_description", categories=categories
+    )
 
     assert type(card) is ClothDescription
     assert card.model_dump() == lot
@@ -182,10 +192,9 @@ async def test_single_lot_accepts_null_size_in_the_shared_schema(
     payload = json.loads(request.content)
     assert payload["model"] == config.LLM_MODEL
     assert "max_completion_tokens" not in payload
-    assert (
-        payload["messages"][0]["content"]
-        == local_prompts.cloth_description_instruction()
-    )
+    prompt = local_prompts.cloth_description_instruction
+    prompt.assert_called_once_with()
+    assert payload["messages"][0]["content"] == prompt.return_value
     assert payload["response_format"]["json_schema"]["schema"] == (
         ClothDescription.model_json_schema()
     )
@@ -226,16 +235,12 @@ async def test_text_model_returns_a_category_per_lot_in_one_request(
     system, source = payload["messages"]
     assert source == {"role": "user", "content": text}
     prompt = (
-        local_prompts.multiple_clothes_instruction()
+        local_prompts.multiple_clothes_instruction
         if multiple
-        else local_prompts.cloth_description_instruction()
+        else local_prompts.cloth_description_instruction
     )
-    assert system["content"].startswith(prompt + "\n\n")
-    assert "худи на молнии" in system["content"]
-    assert json.loads(system["content"].splitlines()[-1]) == [
-        {"id": 9, "name": "Зипка"},
-        {"id": 27, "name": "Худи"},
-    ]
+    prompt.assert_called_once_with(categories={9: "Зипка", 27: "Худи"})
+    assert system == {"role": "system", "content": prompt.return_value}
     response = payload["response_format"]["json_schema"]
     assert response["strict"] is True
     schema = response["schema"]
