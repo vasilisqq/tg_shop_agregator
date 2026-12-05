@@ -37,6 +37,7 @@ from worker.database.models import (
 from worker.repositories.channel_repo import ChannelRepository
 from worker.repositories.publication_repo import PublicationRepository
 from worker.schemas.analysis import (
+    CategorizedClothDescription,
     ClothDescription,
     ImageAnalysis,
     Price,
@@ -755,13 +756,17 @@ async def test_deleted_post_restores_previous_price_and_base_via_real_queries(
         assert kind == "price"
         return Price(value=text, kind="delta" if text.startswith("-") else "absolute")
 
-    async def parse_listing(text, kind):
+    async def parse_listing(text, kind, *, categories):
         assert kind == "cloth_description"
         # An unrelated edit must not advance the base price even if extraction drifts.
-        return card(
+        listing = card(
             "Кардиган",
             "500 ₽" if text.endswith("!") else text.removeprefix("Кардиган "),
         )
+        if not categories:
+            return listing
+        assert 401 in {category.id for category in categories}
+        return CategorizedClothDescription(**listing.model_dump(), category_id=401)
 
     monkeypatch.setattr(observer, "analyze_type", classify)
     monkeypatch.setattr(observer, "analyze_text", parse_listing)
@@ -1307,17 +1312,24 @@ async def test_album_categories_use_text_then_owned_photos_and_only_write_new_lo
             [
                 shop,
                 Category(id=601, name="Верх"),
-                Category(id=602, name="Куртка", parent_id=601),
+                Category(id=602, name="Зипка", parent_id=601),
                 Category(id=603, name="Худи", parent_id=601),
                 Category(id=604, name="Шапка"),
             ]
         )
 
-    jacket = card("Куртка", "4\u202f500 ₽").model_copy(
+    def extracted(name, price, category_id=None):
+        return CategorizedClothDescription(
+            **card(name, price).model_dump(), category_id=category_id
+        )
+
+    zip_hoodie = extracted("Худи", "4\u202f500 ₽", 602).model_copy(
         update={"measures": "Плечи 42.5 см"}
     )
-    model, unknown = card("Модель A", "€80"), card("Верх", "900 ₽")
-    original_text = "Куртка — 4\u202f500 ₽\nМодель A — €80\nВерх — 900 ₽\n@demo_contact"
+    model, unknown = extracted("Модель A", "€80"), extracted("Верх", "900 ₽", 601)
+    original_text = (
+        "Худи на молнии — 4\u202f500 ₽\nМодель A — €80\nВерх — 900 ₽\n@demo_contact"
+    )
     messages = [
         snap(shop, id_, original_text if id_ == 10 else None).model_copy(
             update={
@@ -1343,7 +1355,7 @@ async def test_album_categories_use_text_then_owned_photos_and_only_write_new_lo
         "analyze_type",
         AsyncMock(return_value=TextTypeClassification(text_type="multiple_clothes")),
     )
-    extract = AsyncMock(return_value=[jacket, model, unknown])
+    extract = AsyncMock(return_value=[zip_hoodie, model, unknown])
     assign = AsyncMock(return_value={3: 2, 4: 1})
     vision = AsyncMock(return_value=ImageAnalysis(clothes_type=603, image_numbers=[1]))
     upload = Mock(side_effect=lambda _, _channel, _message, id_: f"fake/{id_}.jpg")
@@ -1363,26 +1375,30 @@ async def test_album_categories_use_text_then_owned_photos_and_only_write_new_lo
     )
     first = await get_album()
     assert [(lot.name, lot.kind) for lot in first.posts] == [
-        ("Куртка", 602),
+        ("Худи", 602),
         ("Модель A", 603),
     ]
     ids = {lot.name: lot.id for lot in first.posts}
-    owners = [ids["Куртка"], None, ids["Модель A"], ids["Куртка"]]
+    owners = [ids["Худи"], None, ids["Модель A"], ids["Худи"]]
     assert [photo.post_id for photo in first.photos] == owners
     (photos,) = vision.await_args.args
     assert [image.image_id for image in photos] == [112]
-    assert 601 not in {
-        category.id for category in vision.await_args.kwargs["categories"]
-    }
+    extract_args = extract.await_args
+    assert extract_args.args == (original_text, "multiple_clothes")
+    categories = extract_args.kwargs["categories"]
+    leaf_ids = {category.id for category in categories}
+    assert {602, 603, 604} <= leaf_ids and 601 not in leaf_ids
+    assert vision.await_args.kwargs["categories"] is categories
 
-    hat = card("Шапка", "400 ₽")
-    revised_model = model.model_copy(update={"price": "€75"})
-    new_unknown = card("Модель B", "120 ₽")
+    hat = extracted("Шапка", "400 ₽", 604)
+    revised_model = model.model_copy(update={"price": "€75", "category_id": 602})
+    new_unknown = extracted("Модель B", "120 ₽")
     # The model order differs from source order, and both captures include unknown lots.
-    extract.return_value = [jacket, revised_model, unknown, new_unknown, hat]
+    extract.return_value = [zip_hoodie, revised_model, unknown, new_unknown, hat]
+    # A clearer type in the edited caption must not recategorize the saved model.
     revised_text = (
         "Шапка — 400 ₽\nМодель B — 120 ₽\nВерх — 900 ₽\n"
-        "Куртка — 4\u202f500 ₽\nМодель A — €75\n@demo_contact"
+        "Худи на молнии — 4\u202f500 ₽\nМодель A — Зипка — €75\n@demo_contact"
     )
     revised = [
         messages[0].model_copy(update={"text": revised_text, "edit_date": NOW}),
@@ -1395,7 +1411,7 @@ async def test_album_categories_use_text_then_owned_photos_and_only_write_new_lo
 
     assert [(lot.name, lot.kind, lot.price) for lot in after.posts] == [
         ("Шапка", 604, "400 ₽"),
-        ("Куртка", 602, "4\u202f500 ₽"),
+        ("Худи", 602, "4\u202f500 ₽"),
         ("Модель A", 603, "€75"),
     ]
     assert {lot.name: lot.id for lot in after.posts if lot.name != "Шапка"} == ids

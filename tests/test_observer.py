@@ -24,7 +24,7 @@ from worker.database.models import (
 )
 from worker.repositories.publication_repo import PublicationSource
 from worker.schemas.analysis import (
-    ClothDescription,
+    CategorizedClothDescription,
     ImageAnalysis,
     TextTypeClassification,
 )
@@ -366,25 +366,21 @@ async def test_ignored_album_marks_the_last_id_processed(repo, history, monkeypa
 
 
 @pytest.mark.parametrize(
-    ("first_name", "second_name", "match_error", "category_photo_ids", "kinds"),
+    ("model_categories", "match_error", "category_photo_ids", "kinds"),
     [
-        pytest.param("Куртка", None, False, [], {1: 7}, id="single-text"),
+        pytest.param((7,), False, [], {1: 7}, id="single-text"),
+        pytest.param((None,), False, [101, 102, 103], {1: 8}, id="single-photo"),
         pytest.param(
-            "Модель A", None, False, [101, 102, 103], {1: 8}, id="single-photo"
+            (99,), False, [101, 102, 103], {1: 8}, id="invalid-text-id-uses-photos"
         ),
-        pytest.param("Куртка", "Рубашка", False, [], {1: 7, 2: 9}, id="album-text"),
-        pytest.param(
-            "Куртка", "Модель B", False, [103], {1: 7, 2: 8}, id="album-mixed"
-        ),
-        pytest.param(
-            "Модель A", "Рубашка", False, [101], {1: 8, 2: 9}, id="album-cover"
-        ),
-        pytest.param("Куртка", "Модель B", True, [], {1: 7}, id="album-match-failed"),
+        pytest.param((7, 9), False, [], {1: 7, 2: 9}, id="album-text"),
+        pytest.param((7, None), False, [103], {1: 7, 2: 8}, id="album-mixed"),
+        pytest.param((None, 9), False, [101], {1: 8, 2: 9}, id="album-cover"),
+        pytest.param((7, None), True, [], {1: 7}, id="album-match-failed"),
     ],
 )
 async def test_import_saves_cards_and_photos_before_watermark(
-    first_name,
-    second_name,
+    model_categories,
     match_error,
     category_photo_ids,
     kinds,
@@ -394,10 +390,11 @@ async def test_import_saves_cards_and_photos_before_watermark(
     caplog,
 ):
     subject, _ = history()
-    is_single = second_name is None
+    is_single = len(model_categories) == 1
+    first_name, second_name = "Модель A", "Модель B"
     text_type = "cloth_description" if is_single else "multiple_clothes"
     caption = f"{first_name} — 2 000 ₽"
-    if second_name:
+    if not is_single:
         caption += f"\n{second_name} — €90"
     categories = [
         Category(id=id_, name=name)
@@ -426,7 +423,7 @@ async def test_import_saves_cards_and_photos_before_watermark(
     downloads = AsyncMock(side_effect=images)
     subject.client_service.download_image = downloads
     classify = AsyncMock(return_value=TextTypeClassification(text_type=text_type))
-    card = ClothDescription(
+    card = CategorizedClothDescription(
         name=first_name,
         description=None,
         measures="Плечи 40 см",
@@ -434,12 +431,19 @@ async def test_import_saves_cards_and_photos_before_watermark(
         price="2 000 ₽",
         sailer="@demo_contact",
         brand=None,
+        category_id=model_categories[0],
     )
-    cards = (
-        [card]
-        if is_single
-        else [card, card.model_copy(update={"name": second_name, "price": "€90"})]
-    )
+    cards = [card]
+    if not is_single:
+        cards.append(
+            card.model_copy(
+                update={
+                    "name": second_name,
+                    "price": "€90",
+                    "category_id": model_categories[1],
+                }
+            )
+        )
     analyze_text = AsyncMock(return_value=card if is_single else cards)
     analyze_images = AsyncMock(
         return_value=ImageAnalysis(clothes_type=8, image_numbers=[1])
@@ -467,7 +471,9 @@ async def test_import_saves_cards_and_photos_before_watermark(
     )
 
     classify.assert_awaited_once_with(f"{caption}\nРазмер M")
-    analyze_text.assert_awaited_once_with(f"{caption}\nРазмер M", text_type)
+    analyze_text.assert_awaited_once_with(
+        f"{caption}\nРазмер M", text_type, categories=categories
+    )
     repo.leaf_categories.assert_awaited_once_with()
     assert downloads.await_args_list == [
         call(img) for msg in messages for img in msg.images
@@ -521,7 +527,7 @@ async def test_import_saves_cards_and_photos_before_watermark(
 
 
 async def test_text_category_is_saved_without_photos(repo, history, monkeypatch):
-    subject, _ = history(message(10, text="Продам куртку Demo — 2 000 ₽"))
+    subject, _ = history(message(10, text="Продам Demo — 2 000 ₽"))
     repo.leaf_categories.return_value = [Category(id=7, name="Куртка")]
     vision = AsyncMock(side_effect=AssertionError)
     monkeypatch.setattr(observer, "analyze_images", vision)
@@ -534,7 +540,7 @@ async def test_text_category_is_saved_without_photos(repo, history, monkeypatch)
         observer,
         "analyze_text",
         AsyncMock(
-            return_value=ClothDescription(
+            return_value=CategorizedClothDescription(
                 name="Demo",
                 brand="Demo",
                 price="2 000 ₽",
@@ -542,6 +548,7 @@ async def test_text_category_is_saved_without_photos(repo, history, monkeypatch)
                 measures=None,
                 description=None,
                 sailer="@demo_contact",
+                category_id=7,
             )
         ),
     )
@@ -592,9 +599,7 @@ async def test_new_lot_can_use_a_previously_stored_photo_without_reuploading(
             )
         ],
     )
-    updated = message(
-        10, text="Модель A — 2 000 ₽", picture=photo(101), edited=EDITED_AT
-    )
+    updated = message(10, text="Худи — 2 000 ₽", picture=photo(101), edited=EDITED_AT)
     snap = await subject._snapshot(updated, CHANNEL_ID, PEER)
     categories = [Category(id=8, name="Худи")] if with_taxonomy else []
     repo.leaf_categories.return_value = categories
@@ -608,14 +613,15 @@ async def test_new_lot_can_use_a_previously_stored_photo_without_reuploading(
         "analyze_type",
         AsyncMock(return_value=TextTypeClassification(text_type="cloth_description")),
     )
-    card = ClothDescription(
-        name="Модель A",
+    card = CategorizedClothDescription(
+        name="Худи",
         brand=None,
         price="2 000 ₽",
         size=None,
         measures=None,
         description=None,
         sailer="@demo_contact",
+        category_id=None,
     )
     monkeypatch.setattr(observer, "analyze_text", AsyncMock(return_value=card))
     image = ImageSnap(b"test", "data:image/jpeg;base64,dGVzdA==", 101)
@@ -698,7 +704,7 @@ async def test_history_skips_uncategorized_listing_and_keeps_importing(
         "analyze_type",
         AsyncMock(return_value=TextTypeClassification(text_type="cloth_description")),
     )
-    first = ClothDescription(
+    first = CategorizedClothDescription(
         name="Модель A",
         brand=None,
         price="2 000 ₽",
@@ -706,8 +712,11 @@ async def test_history_skips_uncategorized_listing_and_keeps_importing(
         measures=None,
         description=None,
         sailer="@demo_contact",
+        category_id=None,
     )
-    second = first.model_copy(update={"name": "Куртка", "price": "3 000 ₽"})
+    second = first.model_copy(
+        update={"name": "Куртка", "price": "3 000 ₽", "category_id": 7}
+    )
     monkeypatch.setattr(
         observer, "analyze_text", AsyncMock(side_effect=[first, second])
     )
@@ -788,9 +797,12 @@ async def test_saves_source_for_updates_and_empty_lot_lists(
     else:
         price_extract.assert_not_awaited()
     if text_type == "multiple_clothes":
-        extract.assert_awaited_once_with("Обновление", "multiple_clothes")
+        extract.assert_awaited_once_with(
+            "Обновление", "multiple_clothes", categories=[]
+        )
     else:
         extract.assert_not_awaited()
+        repo.leaf_categories.assert_not_awaited()
     subject.client_service.download_image.assert_not_awaited()
     repo.change_watermark.assert_awaited_once_with(CHANNEL_ID, 10)
 
@@ -815,11 +827,12 @@ async def test_incomplete_single_lot_is_not_saved_as_a_card(
 ):
     caplog.set_level(logging.INFO, logger="worker.observer")
     subject, _ = history(message(10, text="Куртка без контакта"))
+    repo.leaf_categories.return_value = [Category(id=7, name="Куртка")]
     classify = AsyncMock(
         return_value=TextTypeClassification(text_type="cloth_description")
     )
     extract = AsyncMock(
-        return_value=ClothDescription(
+        return_value=CategorizedClothDescription(
             name="Куртка",
             brand=None,
             description=None,
@@ -827,6 +840,7 @@ async def test_incomplete_single_lot_is_not_saved_as_a_card(
             measures=None,
             price="3000",
             sailer=" ",
+            category_id=7,
         )
     )
     store = SimpleNamespace(save=AsyncMock(return_value=uuid4()))

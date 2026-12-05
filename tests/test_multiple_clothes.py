@@ -8,7 +8,13 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from worker import llm
-from worker.schemas.analysis import ClothDescription, MultipleClothesDescription
+from worker.database.models import Category
+from worker.schemas.analysis import (
+    CategorizedClothDescription,
+    CategorizedMultipleClothesDescription,
+    ClothDescription,
+    MultipleClothesDescription,
+)
 
 LOT = {
     "brand": None,
@@ -183,6 +189,78 @@ async def test_single_lot_accepts_null_size_in_the_shared_schema(
     assert payload["response_format"]["json_schema"]["schema"] == (
         ClothDescription.model_json_schema()
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multiple", [False, True], ids=["single", "album"])
+async def test_text_model_returns_a_category_per_lot_in_one_request(
+    monkeypatch, config, local_prompts, multiple
+):
+    categories = [
+        Category(id=27, name="Худи"),
+        Category(id=9, name="Зипка"),
+        Category(id=0, name="Неизвестно"),
+    ]
+    lots = [LOT | {"name": "Худи", "category_id": 9}]
+    text = "Худи на молнии — 3.000₽ / 100 BYN"
+    if multiple:
+        lots += [
+            LOT | {"name": "Худи", "price": "€60", "category_id": 27},
+            LOT
+            | {"name": "Модель X", "price": "€50", "size": None, "category_id": None},
+        ]
+        text += "\nХуди с молнией только на кармане — €60\nМодель X — €50"
+    requests = mock_completion(monkeypatch, {"items": lots} if multiple else lots[0])
+
+    if multiple:
+        cards = await llm.analyze_text(text, "multiple_clothes", categories=categories)
+    else:
+        cards = [
+            await llm.analyze_text(text, "cloth_description", categories=categories)
+        ]
+
+    assert [card.model_dump() for card in cards] == lots
+    (request,) = requests
+    payload = json.loads(request.content)
+    assert payload["model"] == config.LLM_MODEL
+    system, source = payload["messages"]
+    assert source == {"role": "user", "content": text}
+    prompt = (
+        local_prompts.multiple_clothes_instruction()
+        if multiple
+        else local_prompts.cloth_description_instruction()
+    )
+    assert system["content"].startswith(prompt + "\n\n")
+    assert "худи на молнии" in system["content"]
+    assert json.loads(system["content"].splitlines()[-1]) == [
+        {"id": 9, "name": "Зипка"},
+        {"id": 27, "name": "Худи"},
+    ]
+    response = payload["response_format"]["json_schema"]
+    assert response["strict"] is True
+    schema = response["schema"]
+    if multiple:
+        assert response["name"] == "CategorizedMultipleClothesDescription"
+        schema = schema["$defs"]["CategorizedClothDescription"]
+    assert schema["additionalProperties"] is False
+    assert set(schema["required"]) == {*LOT, "category_id"}
+    assert schema["properties"]["category_id"]["anyOf"] == [
+        {"type": "integer", "enum": [9, 27]},
+        {"type": "null"},
+    ]
+
+
+@pytest.mark.parametrize("fields", [{}, {"category_id": "9"}, {"category_id": True}])
+def test_category_field_is_required_and_strict(fields):
+    with pytest.raises(ValidationError, match="category_id"):
+        CategorizedClothDescription.model_validate(LOT | fields)
+
+
+def test_categorized_album_still_requires_nonblank_price_and_contact():
+    with pytest.raises(ValidationError, match="цена и контакт"):
+        CategorizedMultipleClothesDescription.model_validate(
+            {"items": [LOT | {"category_id": 9, "sailer": " "}]}
+        )
 
 
 @pytest.mark.asyncio

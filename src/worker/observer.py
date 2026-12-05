@@ -19,7 +19,7 @@ from worker.llm import analyze_images, analyze_text, analyze_type, match_album_p
 from worker.observability import EventLogger, elapsed_ms, log_context
 from worker.repositories.channel_repo import ChannelRepository
 from worker.repositories.publication_repo import PublicationRepository
-from worker.schemas.analysis import ClothDescription
+from worker.schemas.analysis import CategorizedClothDescription, ClothDescription
 from worker.schemas.image import ImageSnap, PhotoLotHint, StoredPhoto
 from worker.schemas.messages import MessageSnap
 from worker.services.category_service import load_leaf_categories
@@ -34,7 +34,6 @@ from worker.services.telegram_client_service import (
     ChannelMessages,
     TelegramClientService,
 )
-from worker.services.text_categories import categories_from_text
 
 CHANNEL_MESSAGES_BATCH = 100
 log = EventLogger(__name__)
@@ -867,6 +866,7 @@ class Observer:
             and previous.text.strip()
         )
         cards: list[ClothDescription] | None = None
+        categories: Sequence[Category] = ()
         pricing: PricingAnalysis | None = None
         listing_reason = None
         text_type = (saved.text_type if saved else None) or "other"
@@ -889,16 +889,27 @@ class Observer:
                 raise _ChangedWhileProcessing
             cards = []
             # Even if an edit leaves just one visible lot, use multi-lot matching for old UUIDs.
-            if text_type == "multiple_clothes" or (
+            extract_multiple = text_type == "multiple_clothes" or (
                 saved is not None
                 and saved.text_type == "multiple_clothes"
                 and text_type in ("cloth_description", "sold")
+            )
+            # An already saved single lot cannot need a new category on edit.
+            has_single_lot = saved is not None and len(saved.posts) == 1
+            if extract_multiple or (
+                text_type == "cloth_description" and not has_single_lot
             ):
-                cards = await analyze_text(text, "multiple_clothes")
+                categories = await load_leaf_categories()
+                if stale():
+                    raise _ChangedWhileProcessing
+            if extract_multiple:
+                cards = await analyze_text(
+                    text, "multiple_clothes", categories=categories
+                )
                 if not cards:
                     listing_reason = "no_eligible_lots"
             elif text_type == "cloth_description":
-                card = await analyze_text(text, text_type)
+                card = await analyze_text(text, text_type, categories=categories)
                 has_price, has_contact = (
                     bool(card.price.strip()),
                     bool(card.sailer.strip()),
@@ -1011,10 +1022,14 @@ class Observer:
                     if cards
                     else []
                 )
-                categories = await load_leaf_categories() if additions else ()
-                category_ids = categories_from_text(
-                    text, additions, categories, multiple=multiple
-                )
+                allowed = {category.id for category in categories if category.id > 0}
+                category_ids = {
+                    position: card.category_id
+                    for position, card in additions
+                    if isinstance(card, CategorizedClothDescription)
+                    and card.category_id is not None
+                    and card.category_id in allowed
+                }
                 text_categories = len(category_ids)
                 for position, kind in category_ids.items():
                     log.debug(
@@ -1027,7 +1042,7 @@ class Observer:
                 if stale():
                     raise _ChangedWhileProcessing
 
-                if categories or has_saved_media_or_lots:
+                if (categories and additions) or has_saved_media_or_lots:
                     listing_media = await self._prepare_listing_photos(
                         messages,
                         saved,

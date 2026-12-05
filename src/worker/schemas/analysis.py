@@ -72,22 +72,34 @@ class ClothDescription(BaseModel):
     sailer: str = Field(description="Контакт продавца: ссылка или @username.")
 
 
-class MultipleClothesDescription(BaseModel):
+class CategorizedClothDescription(ClothDescription):
+    category_id: int | None = Field(
+        description="ID конечной категории из справочника по тексту этого лота или null."
+    )
+
+
+class _ListingBatch[LotT: ClothDescription](BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    items: list[ClothDescription] = Field(
+    items: list[LotT] = Field(
         description="Карточки доступных лотов в порядке публикации."
     )
 
     @field_validator("items")
     @classmethod
-    def require_price_and_sailer(
-        cls, items: list[ClothDescription]
-    ) -> list[ClothDescription]:
+    def require_price_and_sailer(cls, items: list[LotT]) -> list[LotT]:
         for index, item in enumerate(items, 1):
             if not item.price.strip() or not item.sailer.strip():
                 raise ValueError(f"Лот {index}: цена и контакт не должны быть пустыми")
         return items
+
+
+class MultipleClothesDescription(_ListingBatch[ClothDescription]):
+    pass
+
+
+class CategorizedMultipleClothesDescription(_ListingBatch[CategorizedClothDescription]):
+    pass
 
 
 class Price(BaseModel):
