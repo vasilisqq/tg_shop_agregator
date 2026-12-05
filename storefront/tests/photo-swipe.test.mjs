@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { bindFilmstripWheel, bindPhotoSwipe, bindPhotoWheel, loopedIndex, swipeStep } from "../public/js/photo-swipe.mjs";
+import { bindFilmstripScroll, bindPhotoSwipe, bindPhotoWheel, loopedIndex, swipeStep } from "../public/js/photo-swipe.mjs";
 
 test("photo navigation wraps both ways, including with only two shots", () => {
   assert.equal(loopedIndex(0, -1, 3), 2);
@@ -33,35 +33,120 @@ function wheel(bind = (region, move) => bindPhotoWheel(region, move)) {
   };
 }
 
-test("the filmstrip follows every wheel delta without rounding to a photo", () => {
-  const strip = { clientWidth: 320, scrollWidth: 640, scrollLeft: 0 };
-  const { scroll } = wheel((region) => bindFilmstripWheel(region, strip));
+function filmstrip({ scrollWidth = 640, reducedMotion = false } = {}) {
+  const frames = new Map();
+  let time = 0;
+  let id = 0;
+  const view = {
+    performance: { now: () => time },
+    requestAnimationFrame(draw) { frames.set(++id, draw); return id; },
+    cancelAnimationFrame: (id) => frames.delete(id),
+  };
+  const strip = Object.assign(new EventTarget(), {
+    clientWidth: 320, scrollWidth, scrollLeft: 0, ownerDocument: { defaultView: view },
+  });
+  let motion;
+  const { scroll } = wheel((region) => { motion = bindFilmstripScroll(region, strip, { matches: reducedMotion }); });
+  function tick() {
+    time += 16;
+    const ready = [...frames.values()];
+    frames.clear();
+    for (const draw of ready) draw(time);
+  }
+  function settle() {
+    const positions = [];
+    for (let i = 0; frames.size && i < 60; i++) {
+      tick();
+      positions.push(strip.scrollLeft);
+    }
+    assert.equal(frames.size, 0);
+    return positions;
+  }
+  return { strip, scroll, ...motion, tick, settle, get pending() { return frames.size; } };
+}
+
+test("the filmstrip eases into and out of a mouse wheel step", () => {
+  const { strip, scroll, settle } = filmstrip();
+  assert.equal(scroll(0, 120), false);
+  assert.equal(strip.scrollLeft, 0);
+  const positions = [0, ...settle()];
+  const steps = positions.slice(1).map((position, i) => position - positions[i]);
+  assert.equal(positions.at(-1), 120);
+  assert.ok(steps.length > 10 && steps.every((step) => step > 0 && step < 20));
+  assert.ok(steps[0] < steps[3] && steps.at(-1) < steps[3]);
+});
+
+test("the filmstrip adds rapid wheel deltas to one destination without photo snapping", () => {
+  const f = filmstrip();
+  const { strip, scroll, tick, settle } = f;
   assert.equal(scroll(0, 13), false);
-  assert.equal(strip.scrollLeft, 13);
-  assert.equal(scroll(20, 17), false);
-  assert.equal(strip.scrollLeft, 30);
-  assert.equal(scroll(40, 2, { deltaX: -12 }), false);
-  assert.equal(strip.scrollLeft, 18);
-  assert.equal(scroll(60, 1, { deltaMode: 1 }), false);
+  tick();
+  assert.ok(strip.scrollLeft > 0 && strip.scrollLeft < 13);
+  assert.equal(scroll(16, 17), false);
+  assert.equal(scroll(16, 2, { deltaX: -12 }), false);
+  assert.equal(scroll(16, 1, { deltaMode: 1 }), false);
+  assert.equal(f.pending, 1);
+  settle();
   assert.equal(strip.scrollLeft, 34);
 });
 
+test("reversing the filmstrip brakes without overshooting the new position", () => {
+  const { strip, scroll, tick, settle } = filmstrip();
+  scroll(0, 150);
+  for (let i = 0; i < 6; i++) tick();
+  const at = strip.scrollLeft;
+  assert.ok(at > 25 && at < 150);
+  scroll(96, -125);
+  const positions = [at, ...settle()];
+  assert.equal(positions.at(-1), 25);
+  assert.ok(positions.every((position, i) => position >= 25 && (!i || position <= positions[i - 1])));
+});
+
 test("filmstrip wheel input does not trap zoom, single photos, or scrolling past an edge", () => {
-  const strip = { clientWidth: 320, scrollWidth: 550, scrollLeft: 0 };
-  const { scroll } = wheel((region) => bindFilmstripWheel(region, strip));
+  const { strip, scroll, settle } = filmstrip({ scrollWidth: 550 });
   assert.equal(scroll(0, -30), true);
   assert.equal(scroll(20, 80, { ctrlKey: true }), true);
   assert.equal(strip.scrollLeft, 0);
   assert.equal(scroll(40, 1, { deltaMode: 2 }), false);
+  settle();
   assert.equal(strip.scrollLeft, 230);
   assert.equal(scroll(60, 100), true);
   assert.equal(scroll(80, -100), false);
+  settle();
   assert.equal(strip.scrollLeft, 130);
   strip.scrollLeft = 0;
   strip.scrollWidth = strip.clientWidth;
   assert.equal(scroll(100, 80), true);
 });
 
+test("the filmstrip lets direct and native input interrupt animation", () => {
+  const f = filmstrip();
+  const { strip, scroll, moveBy, tick } = f;
+  scroll(0, 120);
+  tick();
+  const at = strip.scrollLeft;
+  strip.dispatchEvent(new Event("pointerdown"));
+  tick();
+  assert.equal(f.pending, 0);
+  assert.equal(strip.scrollLeft, at);
+
+  moveBy(150);
+  tick();
+  strip.scrollLeft = 200;
+  tick();
+  assert.equal(f.pending, 0);
+  assert.equal(strip.scrollLeft, 200);
+});
+
+test("reduced motion keeps wheel and arrow distances but skips animation", () => {
+  const f = filmstrip({ reducedMotion: true });
+  const { strip, scroll, moveBy } = f;
+  assert.equal(scroll(0, 13), false);
+  assert.equal(strip.scrollLeft, 13);
+  assert.equal(moveBy(120), true);
+  assert.equal(strip.scrollLeft, 133);
+  assert.equal(f.pending, 0);
+});
 test("a trackpad burst accumulates small deltas and ignores momentum after one photo", () => {
   const { steps, scroll } = wheel();
   assert.equal(scroll(0, 12), false);

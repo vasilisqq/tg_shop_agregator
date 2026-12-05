@@ -1,4 +1,4 @@
-import { bindFilmstripWheel, bindPhotoSwipe, bindPhotoWheel, loopedIndex } from "./photo-swipe.mjs";
+import { bindFilmstripScroll, bindPhotoSwipe, bindPhotoWheel, loopedIndex } from "./photo-swipe.mjs";
 
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const gallery = document.querySelector("#product-gallery");
@@ -49,36 +49,37 @@ function bindFilmstrip(carousel, photos, controls, viewer) {
   const strip = carousel.querySelector(".photo-strip");
   const track = strip.querySelector(".photo-strip-track");
   const first = track.querySelector("a");
+  const scrolling = photos.length > 1 ? bindFilmstripScroll(carousel, strip, reducedMotion) : null;
   const settled = [];
   let requested = 1;
   let rendered = 0;
   let pending = 0;
   let updateArrows = () => {};
 
-  if (photos.length > 1) {
+  if (scrolling) {
     const nav = carousel.appendChild(controls.querySelector(".photo-controls").cloneNode(true));
     const previous = nav.querySelector("[data-prev]");
     const next = nav.querySelector("[data-next]");
     nav.querySelector(".photo-count").remove();
-    const limit = () => strip.scrollWidth - strip.clientWidth;
+    const move = (step) => scrolling.moveBy(step * strip.clientWidth * .7);
+
+    function disable(button, disabled) {
+      const value = String(disabled);
+      if (button.getAttribute("aria-disabled") !== value) button.setAttribute("aria-disabled", value);
+    }
 
     updateArrows = () => {
-      nav.hidden = limit() <= 0;
-      previous.setAttribute("aria-disabled", String(strip.scrollLeft <= 0));
-      next.setAttribute("aria-disabled", String(strip.scrollLeft >= limit()));
-    };
-    function move(step) {
+      const limit = strip.scrollWidth - strip.clientWidth;
       const at = strip.scrollLeft;
-      const target = Math.max(0, Math.min(at + step * strip.clientWidth * .7, limit()));
-      if (at === target) return false;
-      strip.scrollTo({ left: target, behavior: reducedMotion.matches ? "instant" : "smooth" });
-      return true;
-    }
+      const hidden = limit <= 0;
+      if (nav.hidden !== hidden) nav.hidden = hidden;
+      disable(previous, at <= 0);
+      disable(next, at >= limit);
+    };
 
     previous.addEventListener("click", () => move(-1));
     next.addEventListener("click", () => move(1));
     bindArrowKeys(carousel, move);
-    bindFilmstripWheel(carousel, strip);
     strip.addEventListener("scroll", updateArrows, { passive: true });
     if (typeof ResizeObserver === "function") new ResizeObserver(updateArrows).observe(strip);
     updateArrows();
@@ -91,6 +92,7 @@ function bindFilmstrip(carousel, photos, controls, viewer) {
     link.addEventListener("click", (event) => {
       if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       event.preventDefault();
+      scrolling?.stop();
       viewer.open(index, link);
     });
   }

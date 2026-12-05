@@ -9,19 +9,72 @@ export function swipeStep(distance, elapsed, width) {
   return travel >= threshold || flick ? (distance < 0 ? 1 : -1) : 0;
 }
 
-export function bindFilmstripWheel(region, strip) {
+export function bindFilmstripScroll(region, strip, reducedMotion) {
+  const view = strip.ownerDocument.defaultView;
+  const clamp = (offset) => Math.max(0, Math.min(offset, strip.scrollWidth - strip.clientWidth));
+  let frame = null;
+  let target, position, velocity, written, lastTime;
+
+  function stop() {
+    if (frame !== null) view.cancelAnimationFrame(frame);
+    frame = null;
+  }
+
+  function paint(time) {
+    frame = null;
+    // Don't fight a native scroll, e.g. when the browser brings a focused link into view.
+    if (strip.scrollLeft !== written) return;
+    target = clamp(target);
+    const elapsed = Math.max(0, time - lastTime) / 54;
+    lastTime = time;
+
+    // A damped spring eases in and out; cap its velocity so a new target can't overshoot.
+    const distance = target - position;
+    if (velocity * distance < 0) velocity = 0;
+    if (Math.abs(velocity) > Math.abs(distance)) velocity = distance;
+    const decay = Math.exp(-elapsed);
+    const drift = (velocity - distance) * elapsed;
+    const remaining = (distance - drift) * decay;
+    if (Math.abs(remaining) <= .4 || reducedMotion.matches) {
+      strip.scrollLeft = target;
+      return;
+    }
+    position = target - remaining;
+    velocity = (velocity - drift) * decay;
+    strip.scrollLeft = position;
+    written = strip.scrollLeft;
+    frame = view.requestAnimationFrame(paint);
+  }
+
+  function moveBy(delta) {
+    if (!delta) return false;
+    const at = strip.scrollLeft;
+    if (frame !== null && written !== at) stop();
+    // Add input to the destination, not to the intermediate position on screen.
+    const next = clamp((frame === null ? at : target) + delta);
+    if (frame === null && next === at) return false;
+    target = next;
+    if (reducedMotion.matches) {
+      stop();
+      strip.scrollLeft = target;
+    } else if (frame === null) {
+      position = written = at;
+      velocity = 0;
+      lastTime = view.performance.now();
+      frame = view.requestAnimationFrame(paint);
+    }
+    return true;
+  }
+
+  strip.addEventListener("pointerdown", stop, { passive: true });
   region.addEventListener("wheel", (event) => {
     if (!event.cancelable || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
     const { deltaMode, deltaX, deltaY } = event;
     const delta = Math.abs(deltaY) >= Math.abs(deltaX) ? deltaY : deltaX;
-    if (!delta) return;
     const unit = deltaMode === 1 ? 16 : deltaMode === 2 ? strip.clientWidth : 1;
-    const at = strip.scrollLeft;
-    const target = Math.max(0, Math.min(at + delta * unit, strip.scrollWidth - strip.clientWidth));
-    if (target === at) return;
-    event.preventDefault();
-    strip.scrollLeft = target;
+    if (moveBy(delta * unit)) event.preventDefault();
   }, { passive: false });
+  return { moveBy, stop };
 }
 
 export function bindPhotoWheel(region, move) {
