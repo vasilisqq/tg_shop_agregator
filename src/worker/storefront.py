@@ -1,0 +1,216 @@
+"""Public storefront process. It does not mount or call the operator API."""
+
+from asyncio import Semaphore, timeout
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Annotated
+from uuid import UUID
+
+from asyncpg.exceptions import PostgresError
+from fastapi import FastAPI, HTTPException, Path, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from starlette.concurrency import run_in_threadpool
+from starlette.staticfiles import StaticFiles
+
+from worker.catalog_http import CatalogRequestLog
+from worker.catalog_telegram import valid_telegram_redirect
+from worker.observability import EventLogger, configure_logging
+from worker.preview_storage import read_storefront_photo
+from worker.repositories.storefront_repo import StorefrontRepository
+from worker.schemas.catalog import PreviewAction, PreviewPhotoSize
+from worker.schemas.storefront import (
+    PHOTO_ROUTE,
+    PRODUCT_ROUTE,
+    PRODUCTS_ROUTE,
+    TELEGRAM_ROUTE,
+    StorefrontDetail,
+    StorefrontFilters,
+    StorefrontPage,
+    StorefrontQuery,
+)
+from worker.settings import StorefrontDatabaseSettings, catalog_settings
+from worker.storefront_pages import ASSETS, render_product
+
+log = EventLogger(__name__)
+_HEADERS = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
+        "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    ),
+}
+
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    configure_logging("storefront")
+    app.state.catalog = catalog_settings()
+    engine = create_async_engine(
+        StorefrontDatabaseSettings.from_env().database_url,
+        hide_parameters=True,
+        pool_size=4,
+        max_overflow=0,
+        pool_timeout=2,
+        pool_pre_ping=True,
+        connect_args={"timeout": 3, "server_settings": {"statement_timeout": "4000"}},
+    )
+    app.state.sessions = async_sessionmaker(engine, expire_on_commit=False)
+    app.state.photos = Semaphore(4)
+    try:
+        yield
+    finally:
+        await engine.dispose()
+
+
+app = FastAPI(
+    title="Storefront",
+    lifespan=_lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+    redirect_slashes=False,
+)
+app.add_middleware(CatalogRequestLog, logger=log, headers=_HEADERS)
+app.mount("/js", StaticFiles(directory=ASSETS / "js"), name="storefront-scripts")
+
+
+@app.exception_handler(RequestValidationError)
+async def _invalid_request(
+    _request: Request, _error: RequestValidationError
+) -> JSONResponse:
+    return JSONResponse({"detail": "Invalid request"}, status_code=422)
+
+
+@asynccontextmanager
+async def _snapshot(request: Request) -> AsyncIterator[StorefrontRepository]:
+    settings = request.app.state.catalog
+    sessions = request.app.state.sessions
+    try:
+        async with timeout(6), sessions() as db:
+            await db.execute(
+                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            )
+            yield StorefrontRepository(
+                db, settings.CATALOG_CHANNEL_IDS, settings.S3_PUBLIC_BASE_URL
+            )
+    except (TimeoutError, OSError, PostgresError, DBAPIError, PoolTimeout) as error:
+        log.warning(
+            "storefront.database",
+            outcome="unavailable",
+            error_type=type(error).__name__,
+        )
+        raise HTTPException(status_code=503, detail="Catalog unavailable") from None
+
+
+@app.get("/healthz")
+async def health(request: Request) -> Response:
+    async with _snapshot(request) as catalog:
+        await catalog.db.execute(text("SELECT id FROM posts LIMIT 1"))
+    return Response(status_code=204)
+
+
+@app.api_route("/", methods=["GET", "HEAD"])
+async def index() -> FileResponse:
+    return FileResponse(ASSETS / "index.html", media_type="text/html")
+
+
+@app.api_route("/styles.css", methods=["GET", "HEAD"])
+async def styles() -> FileResponse:
+    return FileResponse(
+        ASSETS / "styles.css",
+        media_type="text/css",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+@app.api_route("/assets/catalog.svg", methods=["GET", "HEAD"])
+async def icon() -> FileResponse:
+    return FileResponse(ASSETS / "assets" / "catalog.svg", media_type="image/svg+xml")
+
+
+@app.get("/products/{post_id:uuid}", response_class=HTMLResponse)
+async def product_page(post_id: UUID, request: Request) -> HTMLResponse:
+    try:
+        async with _snapshot(request) as catalog:
+            detail = await catalog.detail(post_id)
+    except HTTPException as error:
+        if error.status_code != 503:
+            raise
+        return HTMLResponse(
+            render_product(request.query_params, None, status=503), status_code=503
+        )
+    status = 200 if detail is not None else 404
+    return HTMLResponse(
+        render_product(request.query_params, detail, status=status), status_code=status
+    )
+
+
+@app.get(PRODUCTS_ROUTE)
+async def products(
+    query: Annotated[StorefrontQuery, Query()], request: Request
+) -> StorefrontPage:
+    async with _snapshot(request) as catalog:
+        return await catalog.page(query)
+
+
+@app.get("/api/v1/filters")
+async def filters(request: Request) -> StorefrontFilters:
+    async with _snapshot(request) as catalog:
+        return await catalog.filters()
+
+
+@app.get(PRODUCT_ROUTE)
+async def product(post_id: UUID, request: Request) -> StorefrontDetail:
+    async with _snapshot(request) as catalog:
+        detail = await catalog.detail(post_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    return detail
+
+
+@app.get(TELEGRAM_ROUTE)
+async def telegram(post_id: UUID, action: PreviewAction, request: Request) -> Response:
+    async with _snapshot(request) as catalog:
+        actions = await catalog.telegram_actions(post_id)
+    target = actions.seller if action == "seller" else actions.channel
+    if target is None or not valid_telegram_redirect(target, action, public_only=True):
+        raise HTTPException(status_code=404, detail="Not found")
+    return RedirectResponse(target, status_code=303)
+
+
+@app.get(PHOTO_ROUTE)
+async def photo(
+    post_id: UUID,
+    position: Annotated[int, Path(ge=1, le=2**31 - 1)],
+    revision: Annotated[str, Path(pattern=r"^[0-9a-f]{24}$")],
+    request: Request,
+    size: PreviewPhotoSize = "preview",
+) -> Response:
+    async with _snapshot(request) as catalog:
+        key = await catalog.photo_key(post_id, position, revision)
+    if key is None:
+        return Response(status_code=404)
+    # Authorize every request, even a cache hit, and don't hold a DB connection during S3 IO.
+    gate: Semaphore = request.app.state.photos
+    try:
+        async with timeout(2):
+            await gate.acquire()
+    except TimeoutError:
+        return Response(status_code=503)
+    try:
+        image = await run_in_threadpool(
+            read_storefront_photo, key, preview=size == "preview"
+        )
+    finally:
+        gate.release()
+    if image is None:
+        return Response(status_code=502)
+    return Response(image, media_type="image/jpeg")

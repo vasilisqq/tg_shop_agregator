@@ -14,6 +14,7 @@ ENV PATH="/opt/venv/bin:$PATH" PYTHONPATH=/app/src PYTHONUNBUFFERED=1 \
 WORKDIR /app
 COPY --from=deps /opt/venv /opt/venv
 COPY src/worker ./src/worker
+COPY storefront/public ./storefront/public
 COPY bot/src/bot ./bot/src/bot
 COPY alembic.ini ./
 COPY alembic ./alembic

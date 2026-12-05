@@ -42,6 +42,7 @@ services:
       POSTGRES_DB: "${POSTGRES_DATABASE:?Set POSTGRES_DATABASE}"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    networks: [default, storefront_net]
     healthcheck:
       test: ["CMD-SHELL", 'pg_isready -q -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
       interval: 10s
@@ -203,9 +204,42 @@ services:
       timeout: 5s
       retries: 3
 
+  storefront:
+    <<: *app
+    profiles: [storefront]
+    command: ["uvicorn", "worker.storefront:app", "--host", "0.0.0.0", "--port", "8081", "--no-access-log", "--no-proxy-headers", "--limit-concurrency", "64"]
+    environment:
+      <<: *log-env
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DATABASE: "${POSTGRES_DATABASE:?Set POSTGRES_DATABASE}"
+      STOREFRONT_DB_USER: "${STOREFRONT_DB_USER:-storefront_reader}"
+      STOREFRONT_DB_PASSWORD: "${STOREFRONT_DB_PASSWORD:-}"
+      CATALOG_CHANNEL_IDS: "${CATALOG_CHANNEL_IDS:-[]}"
+      S3_PUBLIC_BASE_URL: "${S3_PUBLIC_BASE_URL:-}"
+      S3_ENDPOINT_URL: "${S3_ENDPOINT_URL:-}"
+      S3_REGION: "${S3_REGION:-}"
+      S3_BUCKET: "${S3_BUCKET:-}"
+      STOREFRONT_S3_READ_ACCESS_KEY_ID: "${STOREFRONT_S3_READ_ACCESS_KEY_ID:-}"
+      STOREFRONT_S3_READ_SECRET_ACCESS_KEY: "${STOREFRONT_S3_READ_SECRET_ACCESS_KEY:-}"
+    networks: [storefront_net]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${PILOT_STOREFRONT_PORT:-8081}:8081"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8081/healthz', timeout=8).close()"]
+      interval: 15s
+      timeout: 9s
+      retries: 3
+
 volumes:
   postgres_data:
   rabbitmq_data:
 
 networks:
   monitor_net:
+  storefront_net:

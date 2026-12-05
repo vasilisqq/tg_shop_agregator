@@ -1,7 +1,5 @@
-import { BRANDS, CATEGORIES, PRODUCTS } from "./data.mjs";
-
 export const MAX_QUERY_LENGTH = 100;
-export const MAX_PRICE = 1_000_000;
+export const MAX_PRICE = 999_999_999_999_999;
 export const PAGE_SIZE = 8;
 
 export const DEFAULT_REFINEMENTS = Object.freeze({
@@ -12,100 +10,50 @@ export const DEFAULT_REFINEMENTS = Object.freeze({
   max: null,
 });
 
-export const DEFAULT_FILTERS = Object.freeze({
-  q: "",
-  ...DEFAULT_REFINEMENTS,
-  sort: "newest",
-});
+export const DEFAULT_FILTERS = Object.freeze({ q: "", ...DEFAULT_REFINEMENTS, sort: "newest" });
 
-const filterKeys = Object.keys(DEFAULT_FILTERS);
-const num = new Intl.NumberFormat("ru-RU");
-const plural = new Intl.PluralRules("ru-RU");
-const sizeOrder = ["XS", "S", "M", "L", "XL", "XXL"];
-const sizeRank = (size) => (sizeOrder.includes(size) ? sizeOrder.indexOf(size) : sizeOrder.length);
-
-function collectSizes(products) {
-  return [...new Set(products.flatMap((product) => product.sizes))].sort(
-    (a, b) => sizeRank(a) - sizeRank(b) || a.localeCompare(b, "ru", { numeric: true }),
-  );
-}
-
-const allSizes = collectSizes(PRODUCTS);
-
-export function sizesForCategory(category) {
-  if (category === DEFAULT_REFINEMENTS.category) return [];
-  return collectSizes(PRODUCTS.filter((product) => product.category === category));
-}
-
-function fold(value) {
-  return value.normalize("NFKC").toLowerCase().replaceAll("ё", "е").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-}
-
-const sizeTerms = new Set(allSizes.map(fold));
-const newest = PRODUCTS.map((product) => ({
-  product,
-  searchText: fold([
-    product.name,
-    BRANDS[product.brand],
-    CATEGORIES[product.category],
-    product.categoryLabel,
-    product.keywords,
-    ...product.sizes,
-    product.sizes.includes("Единый") ? "one size универсальный" : "",
-  ].join(" ")),
-  sizes: new Set(product.sizes.map(fold)),
-})).sort((a, b) => b.product.publishedAt.localeCompare(a.product.publishedAt) || b.product.id.localeCompare(a.product.id));
-
-// Keep newest-first order for equal prices and do this work only once.
-const order = {
-  newest,
-  price_asc: [...newest].sort((a, b) => a.product.price - b.product.price),
-  price_desc: [...newest].sort((a, b) => b.product.price - a.product.price),
+const keys = Object.keys(DEFAULT_FILTERS);
+const sorts = new Set(["newest", "price_asc", "price_desc"]);
+const numbers = new Intl.NumberFormat("ru-RU");
+const collator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
+const sizesFirst = ["XXS", "XS", "S", "M", "L", "XL", "XXL", "XXXL"];
+const sizeRank = (size) => {
+  const rank = sizesFirst.indexOf(size.toUpperCase());
+  return rank < 0 ? sizesFirst.length : rank;
 };
 
-export function matchCatalog({ q, category, brand, size, min, max, sort }) {
-  const text = fold(q);
-  if (!text && q.trim()) return [];
-  const terms = text ? text.split(" ") : [];
-  return order[sort].filter((entry) => {
-    const item = entry.product;
-    return (category === "all" || item.category === category)
-      && (!brand || item.brand === brand)
-      && (!size || item.sizes.includes(size))
-      && (min === null || item.price >= min)
-      && (max === null || item.price <= max)
-      && terms.every((term) => sizeTerms.has(term) ? entry.sizes.has(term) : entry.searchText.includes(term));
-  }).map(({ product }) => product);
+export const sortSizes = (sizes) => [...sizes].sort((a, b) => sizeRank(a) - sizeRank(b) || collator.compare(a, b));
+export const cleanQuery = (value) => value.replaceAll("\0", "").slice(0, MAX_QUERY_LENGTH);
+
+function readText(value, maxLength) {
+  const text = (value ?? "").trim();
+  return text.includes("\0") || [...text].length > maxLength ? "" : text;
 }
 
 function parsePrice(value) {
-  return /^\d{1,7}$/.test(value ?? "") && Number(value) <= MAX_PRICE ? Number(value) : null;
+  return /^\d{1,15}$/.test(value ?? "") ? Number(value) : null;
 }
 
 export function readState(params) {
-  const categoryKey = params.get("category");
-  const category = Object.hasOwn(CATEGORIES, categoryKey) ? categoryKey : DEFAULT_REFINEMENTS.category;
-  const brand = params.get("brand");
-  const size = params.get("size");
+  const category = params.get("category");
   const sort = params.get("sort");
-  // Keep older size-only links working without offering a mixed size list in the dialog.
-  const validSizes = category === DEFAULT_REFINEMENTS.category ? allSizes : sizesForCategory(category);
   let min = parsePrice(params.get("min"));
   let max = parsePrice(params.get("max"));
   if (min !== null && max !== null && min > max) min = max = null;
   return {
-    q: (params.get("q") ?? "").trim().slice(0, MAX_QUERY_LENGTH),
-    category,
-    brand: Object.hasOwn(BRANDS, brand) ? brand : "",
-    size: validSizes.includes(size) ? size : "",
+    q: cleanQuery((params.get("q") ?? "").trim()),
+    category: /^[1-9]\d{0,9}$/.test(category ?? "") && Number(category) <= 2_147_483_647 ? category : "all",
+    brand: readText(params.get("brand"), 100),
+    // Keep saved size-only links; the filter dialog doesn't offer new size choices without a category.
+    size: readText(params.get("size"), 32),
     min,
     max,
-    sort: Object.hasOwn(order, sort) ? sort : DEFAULT_FILTERS.sort,
+    sort: sorts.has(sort) ? sort : DEFAULT_FILTERS.sort,
   };
 }
 
-export function writeState(state, params) {
-  for (const key of filterKeys) {
+export function writeState(state, params = new URLSearchParams()) {
+  for (const key of keys) {
     const value = key === "q" ? state.q.trim() : state[key];
     if (value === DEFAULT_FILTERS[key]) params.delete(key);
     else params.set(key, String(value));
@@ -113,10 +61,22 @@ export function writeState(state, params) {
   return params;
 }
 
-export const formatPrice = (price) => `${num.format(price)}\u00a0₽`;
-
-export function formatCount(count, accusative = false) {
-  const form = plural.select(count);
-  const noun = form === "one" ? (accusative ? "позицию" : "позиция") : form === "few" ? "позиции" : "позиций";
-  return `${num.format(count)} ${noun}`;
+export function listingURL(state, offset = 0) {
+  const { q, category, brand, size, min, max, sort } = state;
+  const params = new URLSearchParams({ limit: PAGE_SIZE, offset, sort });
+  if (q.trim()) params.set("q", q.trim());
+  if (category !== "all") params.set("category_id", category);
+  if (brand) params.set("brand", brand);
+  if (size) params.set("size", size);
+  if (min !== null) params.set("min_price", min);
+  if (max !== null) params.set("max_price", max);
+  if (sort !== "newest" || min !== null || max !== null) params.set("currency", "RUB");
+  return `/api/v1/products?${params}`;
 }
+
+export function productURL(id, state) {
+  const params = writeState(state).toString();
+  return `/products/${encodeURIComponent(id)}${params ? `?${params}` : ""}`;
+}
+
+export const formatPrice = (price) => `${numbers.format(price)}\u00a0₽`;

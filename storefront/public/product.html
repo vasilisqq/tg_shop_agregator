@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#151514">
+  <title>$title</title>
+  <link rel="icon" href="/assets/catalog.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/js/product.mjs"></script>
+</head>
+<body>
+  <main class="shell product-page">
+    <a class="button product-back" href="$back"><span aria-hidden="true">←</span> К каталогу</a>
+    $content
+  </main>
+
+  <template id="gallery-controls">
+    <div class="photo-loading photo-message" role="status" hidden>Загружаем фото…</div>
+    <div class="photo-error photo-message" hidden>
+      <p role="status"></p>
+      <button class="button" type="button" data-retry>Повторить</button>
+    </div>
+    <div class="photo-controls">
+      <button class="icon-button" type="button" data-prev aria-label="Предыдущее фото">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>
+      </button>
+      <span class="photo-count" role="status" aria-label="Номер фото"></span>
+      <button class="icon-button" type="button" data-next aria-label="Следующее фото">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
+      </button>
+    </div>
+  </template>
+
+  <dialog class="photo-dialog" id="photo-dialog" aria-label="Полноэкранный просмотр фото">
+    <div class="photo-viewer-stage" data-swipe><span class="photo-frame"></span></div>
+    <button class="icon-button photo-close" type="button" aria-label="Закрыть фото" autofocus>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+    </button>
+  </dialog>
+</body>
+</html>

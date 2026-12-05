@@ -1,6 +1,6 @@
 import re
 from collections import defaultdict
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from urllib.parse import quote, urlsplit
 from uuid import UUID
 
@@ -37,6 +37,7 @@ from worker.schemas.catalog import (
     CatalogChannel,
     CatalogPhoto,
     CatalogPriceEvent,
+    CatalogQuery,
     CatalogSale,
     Currency,
     PreviewChannel,
@@ -153,7 +154,9 @@ class CatalogRepository:
             lots = Post.active
         return and_(self._visible_channel(), lots)
 
-    def _product_query(self, status: PreviewStatus | None = "active"):
+    def _product_query(
+        self, status: PreviewStatus | None = "active", *, load_photos: bool = True
+    ):
         source = aliased(Publication)
         # A lateral join picks one surviving event for this lot, without replacing the base price.
         latest = (
@@ -199,50 +202,61 @@ class CatalogRepository:
             .outerjoin(Category, Category.id == Post.kind)
             .outerjoin(latest, true())
             .where(self._visible(status))
-            .options(selectinload(Publication.photos))
         )
+        if load_photos:
+            statement = statement.options(selectinload(Publication.photos))
         return statement, price
 
-    async def list_products(
+    def _search(self, query: str) -> Iterator[ColumnElement[bool]]:
+        for term in query.split():
+            yield or_(
+                Post.name.icontains(term, autoescape=True),
+                Post.brand.icontains(term, autoescape=True),
+                Post.description.icontains(term, autoescape=True),
+                Category.name.icontains(term, autoescape=True),
+            )
+
+    def _brand_filter(self, value: str) -> ColumnElement[bool]:
+        return func.lower(Post.brand) == func.lower(value)
+
+    def _size_filter(self, value: str) -> ColumnElement[bool]:
+        size = func.unnest(Post.size).column_valued("listed_size")
+        return (
+            select(1)
+            .where(func.lower(size) == func.lower(value))
+            .correlate(Post)
+            .exists()
+        )
+
+    def _comparison_amount(
+        self, price: ColumnElement[str | None], currency: Currency
+    ) -> ColumnElement:
+        return _amount(price, currency)
+
+    def _list_statement(
         self,
-        query: ProductQuery,
+        query: CatalogQuery,
         *,
-        private_photos: bool = False,
+        load_photos: bool = True,
         status: PreviewStatus = "active",
         channel_id: int | None = None,
-    ) -> ProductPage:
-        statement, price = self._product_query(status)
+    ):
+        statement, price = self._product_query(status, load_photos=load_photos)
         if channel_id is not None:
             statement = statement.where(Channel.id == channel_id)
-        for term in (query.q or "").split():
-            statement = statement.where(
-                or_(
-                    Post.name.icontains(term, autoescape=True),
-                    Post.brand.icontains(term, autoescape=True),
-                    Post.description.icontains(term, autoescape=True),
-                    Category.name.icontains(term, autoescape=True),
-                )
-            )
+        if query.q is not None:
+            statement = statement.where(*self._search(query.q))
         if query.category_id is not None:
             statement = statement.where(Post.kind == query.category_id)
         if query.brand is not None:
-            statement = statement.where(
-                func.lower(Post.brand) == func.lower(query.brand)
-            )
-        if query.channel is not None:
+            statement = statement.where(self._brand_filter(query.brand))
+        if query.size is not None:
+            statement = statement.where(self._size_filter(query.size))
+        if isinstance(query, ProductQuery) and query.channel is not None:
             statement = statement.where(
                 func.lower(Channel.username) == query.channel.removeprefix("@").lower()
             )
-        if query.size is not None:
-            size = func.unnest(Post.size).column_valued("listed_size")
-            matched = (
-                select(1)
-                .where(func.lower(size) == func.lower(query.size))
-                .correlate(Post)
-                .exists()
-            )
-            statement = statement.where(matched)
-        if query.on_sale is not None:
+        if isinstance(query, ProductQuery) and query.on_sale is not None:
             # Sales are separate from the effective price and use their own time bounds.
             source = aliased(Publication)
             on_sale = (
@@ -259,7 +273,7 @@ class CatalogRepository:
             )
             statement = statement.where(on_sale if query.on_sale else ~on_sale)
         if query.currency is not None:
-            amount = _amount(price, query.currency)
+            amount = self._comparison_amount(price, query.currency)
             statement = statement.where(amount.is_not(None))
             if query.min_price is not None:
                 statement = statement.where(amount >= query.min_price)
@@ -278,8 +292,18 @@ class CatalogRepository:
             date_order.nulls_last(), Publication.id, Post.position, Post.id
         )
         # Fetch one extra row to detect a next page without a separate COUNT statement.
+        return statement.offset(query.offset).limit(query.limit + 1)
+
+    async def list_products(
+        self,
+        query: ProductQuery,
+        *,
+        private_photos: bool = False,
+        status: PreviewStatus = "active",
+        channel_id: int | None = None,
+    ) -> ProductPage:
         result = await self.db.execute(
-            statement.offset(query.offset).limit(query.limit + 1)
+            self._list_statement(query, status=status, channel_id=channel_id)
         )
         rows = result.all()
         return ProductPage(
@@ -308,6 +332,11 @@ class CatalogRepository:
         return product, "active" if row[0].active else "sold"
 
     async def get_preview_actions(self, post_id: UUID) -> TelegramActions:
+        return await self._telegram_actions(post_id, status=None)
+
+    async def _telegram_actions(
+        self, post_id: UUID, *, status: PreviewStatus | None, public_only: bool = False
+    ) -> TelegramActions:
         # An album's original first message can be gone while the lot survives.
         message_id = (
             select(func.min(Message.id))
@@ -323,7 +352,7 @@ class CatalogRepository:
                 .select_from(Post)
                 .join(Publication, Post.publication_id == Publication.id)
                 .join(Channel, Channel.id == Publication.channel_id)
-                .where(Post.id == post_id, self._visible(None))
+                .where(Post.id == post_id, self._visible(status))
             )
         ).one_or_none()
         if row is None:
@@ -334,6 +363,7 @@ class CatalogRepository:
             channel=username,
             message_id=surviving_id,
             contact=contact if active else None,
+            public_only=public_only,
         )
 
     async def get_preview_photo_key(self, post_id: UUID, position: int) -> str | None:
@@ -390,11 +420,11 @@ class CatalogRepository:
             return f"{self.photo_base}/{quote(key, safe='/')}"
         return None
 
-    async def _products(
-        self, rows: Sequence[_CatalogRow], *, private_photos: bool = False
-    ) -> list[Product]:
+    async def _sales_for(
+        self, rows: Sequence[_CatalogRow]
+    ) -> dict[tuple[int, UUID | None], list[CatalogSale]]:
         if not rows:
-            return []
+            return {}
         ids = {row[0].id for row in rows}
         channels = {row[2].id for row in rows}
         sale_rows = await self.db.execute(
@@ -421,6 +451,12 @@ class CatalogRepository:
                     date_end=sale.date_end,
                 )
             )
+        return sales
+
+    async def _products(
+        self, rows: Sequence[_CatalogRow], *, private_photos: bool = False
+    ) -> list[Product]:
+        sales = await self._sales_for(rows)
         products = []
         for post, publication, channel, category, kind, value, price in rows:
             username = channel.username.removeprefix("@")
@@ -454,7 +490,10 @@ class CatalogRepository:
                     price_event=CatalogPriceEvent(kind=kind, value=value)
                     if kind in ("absolute", "delta") and value is not None
                     else None,
-                    sales=[*sales[channel.id, post.id], *sales[channel.id, None]],
+                    sales=[
+                        *sales.get((channel.id, post.id), []),
+                        *sales.get((channel.id, None), []),
+                    ],
                     channel=CatalogChannel(username=username, title=channel.title),
                     published_at=publication.published_at,
                     source_url=source_url,

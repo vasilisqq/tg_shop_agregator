@@ -1,0 +1,325 @@
+"""Buyer reads: use the existing catalog's visibility, ordering and pricing."""
+
+import re
+from collections import defaultdict
+from collections.abc import Iterator, Sequence
+from hashlib import blake2s
+from unicodedata import normalize
+from uuid import UUID
+
+from sqlalchemy import (
+    Nullable,
+    Select,
+    and_,
+    case,
+    false,
+    func,
+    literal_column,
+    or_,
+    select,
+)
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased, load_only
+from sqlalchemy.sql import ColumnElement, SQLColumnExpression
+
+from worker.catalog_telegram import TelegramActions
+from worker.database.models import (
+    Category,
+    Channel,
+    Message,
+    Post,
+    Publication,
+    PublicationPhoto,
+)
+from worker.repositories.catalog_repo import CatalogRepository, _CatalogRow, _photo_key
+from worker.schemas.catalog import (
+    DISPLAY_CONTACT_PATTERN,
+    MAX_CATALOG_OFFSET,
+    Currency,
+    display_text,
+)
+from worker.schemas.storefront import (
+    PHOTO_ROUTE,
+    StorefrontCard,
+    StorefrontCategory,
+    StorefrontDetail,
+    StorefrontFilters,
+    StorefrontPage,
+    StorefrontQuery,
+)
+
+_CARD_COLUMNS = (Post.id, Post.brand, Post.size, Post.seller)
+_MAX_PHOTOS = 10  # Telegram album limit.
+_TRIM = " \t\n\r\v\f\u00a0\u202f"
+
+
+def _search_text(value: SQLColumnExpression[str | None]) -> ColumnElement[str]:
+    return func.replace(
+        func.lower(func.normalize(value, literal_column("NFKC"))), "ё", "е"
+    )
+
+
+def _safe(
+    value: SQLColumnExpression[str | None], limit: int = 200
+) -> ColumnElement[bool]:
+    # Don't let search or facet filtering match a contact in a mis-extracted field.
+    seller = func.lower(func.btrim(Post.seller, _TRIM))
+    return and_(
+        func.length(value) <= limit,
+        value.bool_op("!~*")(DISPLAY_CONTACT_PATTERN),
+        or_(seller == "", func.strpos(func.lower(value), seller) == 0),
+    )
+
+
+def _revision(key: str) -> str:
+    # Album positions can be reused; a saved link must not resolve to a replacement frame.
+    return blake2s(key.encode(), digest_size=12).hexdigest()
+
+
+class StorefrontRepository(CatalogRepository):
+    def __init__(
+        self, db: AsyncSession, channel_ids: Sequence[int], photo_base: str = ""
+    ):
+        super().__init__(db, channel_ids, photo_base)
+
+    def _search(self, query: str) -> Iterator[ColumnElement[bool]]:
+        terms = re.findall(
+            r"[^\W_]+", normalize("NFKC", query).lower().replace("ё", "е")
+        )
+        if not terms:
+            yield false()
+        for term in dict.fromkeys(terms):
+            size = func.unnest(Post.size).column_valued("search_size")
+            size_matches = (
+                select(1)
+                .where(
+                    _safe(size, 40), _search_text(size).contains(term, autoescape=True)
+                )
+                .correlate(Post)
+                .exists()
+            )
+            yield or_(
+                size_matches,
+                *(
+                    and_(
+                        _safe(value),
+                        _search_text(value).contains(term, autoescape=True),
+                    )
+                    for value in (Post.name, Post.brand, Category.name)
+                ),
+            )
+
+    def _brand_filter(self, value: str) -> ColumnElement[bool]:
+        return and_(
+            _safe(Post.brand, 100),
+            func.lower(func.btrim(Post.brand, _TRIM)) == func.lower(value),
+        )
+
+    def _size_filter(self, value: str) -> ColumnElement[bool]:
+        size = func.unnest(Post.size).column_valued("listed_size")
+        return (
+            select(1)
+            .where(
+                _safe(size, 32),
+                func.lower(func.btrim(size, _TRIM)) == func.lower(value),
+            )
+            .correlate(Post)
+            .exists()
+        )
+
+    def _comparison_amount(
+        self, price: ColumnElement[str | None], currency: Currency
+    ) -> ColumnElement:
+        return case((_safe(price), super()._comparison_amount(price, currency)))
+
+    def _lots[*T](self, statement: Select[*T]) -> Select[*T]:
+        return (
+            statement.select_from(Post)
+            .join(Publication, Publication.id == Post.publication_id)
+            .join(Channel, Channel.id == Publication.channel_id)
+            .where(self._visible())
+        )
+
+    async def filters(self) -> StorefrontFilters:
+        result = await self.db.stream(
+            self._lots(
+                select(
+                    Nullable(Category.id),
+                    Nullable(Category.name),
+                    Post.brand,
+                    Post.size,
+                    Post.seller,
+                )
+            )
+            .outerjoin(Category, Category.id == Post.kind)
+            .distinct()
+        )
+        categories: dict[int, str] = {}
+        brands: dict[str, str] = {}
+        sizes: dict[int, dict[str, str]] = defaultdict(dict)
+
+        def add(choices: dict[str, str], text: str) -> None:
+            key = text.lower()
+            choices[key] = min(choices.get(key, text), text)
+
+        async for id_, category, brand, values, seller in result:
+            if label := display_text(brand, seller, 100):
+                add(brands, label.strip())
+            if id_ is not None and (name := display_text(category, seller)):
+                categories[id_] = name
+                for value in (values or [])[:12]:
+                    if size := display_text(value, seller, 32):
+                        add(sizes[id_], size.strip())
+        return StorefrontFilters(
+            categories=[
+                StorefrontCategory(id=id_, name=name, sizes=sorted(sizes[id_].values()))
+                for id_, name in sorted(
+                    categories.items(), key=lambda entry: (entry[1].lower(), entry[0])
+                )
+            ],
+            brands=sorted(brands.values(), key=str.lower),
+        )
+
+    def _photo_statement(self):
+        sibling = aliased(Post)
+        has_other_lots = (
+            select(1)
+            .where(sibling.publication_id == Publication.id, sibling.id != Post.id)
+            .correlate(Publication, Post)
+            .exists()
+        )
+        return (
+            self._lots(
+                select(Post.id, PublicationPhoto.position, PublicationPhoto.s3_key)
+            )
+            .join(PublicationPhoto, PublicationPhoto.publication_id == Publication.id)
+            .join(
+                Message,
+                and_(
+                    Message.publication_id == Publication.id,
+                    Message.id == PublicationPhoto.message_id,
+                ),
+            )
+            .where(
+                Message.deleted.is_(False),
+                or_(
+                    PublicationPhoto.post_id == Post.id,
+                    and_(
+                        PublicationPhoto.post_id.is_(None),
+                        Publication.text_type.is_distinct_from("multiple_clothes"),
+                        ~has_other_lots,
+                    ),
+                ),
+            )
+        )
+
+    async def _photo_paths(self, ids: list[UUID], limit: int) -> dict[UUID, list[str]]:
+        if not ids:
+            return {}
+        photos: dict[UUID, list[str]] = defaultdict(list)
+        rows = await self.db.execute(
+            self._photo_statement()
+            .where(Post.id.in_(ids))
+            .order_by(PublicationPhoto.position)
+        )
+        for id_, position, raw_key in rows:
+            if len(photos[id_]) < limit and (
+                key := _photo_key(self.photo_base, raw_key)
+            ):
+                photos[id_].append(
+                    PHOTO_ROUTE.format(
+                        post_id=id_, position=position, revision=_revision(key)
+                    )
+                )
+        return photos
+
+    async def photo_key(
+        self, post_id: UUID, position: int, revision: str
+    ) -> str | None:
+        row = (
+            await self.db.execute(
+                self._photo_statement().where(
+                    Post.id == post_id,
+                    PublicationPhoto.position == position,
+                )
+            )
+        ).one_or_none()
+        key = _photo_key(self.photo_base, row[2]) if row else None
+        return key if key and _revision(key) == revision else None
+
+    async def _cards(
+        self, rows: Sequence[_CatalogRow], photos: dict[UUID, list[str]]
+    ) -> list[StorefrontCard]:
+        sales = await self._sales_for(rows)
+        cards = []
+        for post, _, channel, category, kind, value, price in rows:
+            seller = post.seller
+            lot_sales = [
+                *sales.get((channel.id, post.id), []),
+                *sales.get((channel.id, None), []),
+            ]
+            cards.append(
+                StorefrontCard(
+                    id=post.id,
+                    brand=display_text(post.brand, seller),
+                    category=display_text(category.name, seller) if category else None,
+                    price=display_text(price, seller),
+                    price_change=display_text(value, seller)
+                    if kind == "delta"
+                    else None,
+                    size=[
+                        s
+                        for item in (post.size or [])[:12]
+                        if (s := display_text(item, seller, 40))
+                    ],
+                    sales=list(
+                        dict.fromkeys(
+                            label
+                            for sale in lot_sales[:8]
+                            if (label := display_text(sale.value, seller, 40))
+                        )
+                    ),
+                    cover=next(iter(photos.get(post.id, [])), None),
+                )
+            )
+        return cards
+
+    async def page(self, query: StorefrontQuery) -> StorefrontPage:
+        statement = self._list_statement(query, load_photos=False).options(
+            load_only(*_CARD_COLUMNS, raiseload=True)
+        )
+        result = (await self.db.execute(statement)).all()
+        rows = result[: query.limit]
+        photos = await self._photo_paths([row[0].id for row in rows], 1)
+        next_offset = query.offset + query.limit
+        return StorefrontPage(
+            items=await self._cards(rows, photos),
+            next_offset=next_offset
+            if len(result) > query.limit and next_offset <= MAX_CATALOG_OFFSET
+            else None,
+        )
+
+    async def detail(self, post_id: UUID) -> StorefrontDetail | None:
+        statement, _ = self._product_query(load_photos=False)
+        row = (
+            await self.db.execute(
+                statement.where(Post.id == post_id).options(
+                    load_only(*_CARD_COLUMNS, Post.measures, raiseload=True)
+                )
+            )
+        ).one_or_none()
+        if row is None:
+            return None
+        photos = await self._photo_paths([post_id], _MAX_PHOTOS)
+        (card,) = await self._cards([row], photos)
+        actions = await self.telegram_actions(post_id)
+        return StorefrontDetail(
+            card=card,
+            measures=display_text(row[0].measures, row[0].seller, 2000),
+            photos=photos.get(post_id, []),
+            can_contact=actions.seller is not None,
+            can_open_source=actions.channel is not None,
+        )
+
+    async def telegram_actions(self, post_id: UUID) -> TelegramActions:
+        return await self._telegram_actions(post_id, status="active", public_only=True)

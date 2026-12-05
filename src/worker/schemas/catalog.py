@@ -13,23 +13,22 @@ type PreviewStatus = Literal["active", "sold"]
 type PreviewAction = Literal["seller", "channel"]
 type PreviewPhotoSize = Literal["original", "preview"]
 PreviewChannelId = Annotated[int, Field(ge=-(2**63), lt=0)]
+MAX_CATALOG_OFFSET = 10_000
 
 
-class ProductQuery(BaseModel):
+class CatalogQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     q: str | None = Field(None, min_length=1, max_length=100)
     category_id: int | None = Field(None, ge=1, le=2**31 - 1)
     brand: str | None = Field(None, min_length=1, max_length=100)
     size: str | None = Field(None, min_length=1, max_length=32)
-    channel: str | None = Field(None, pattern=r"^@?[A-Za-z0-9_]{1,64}$")
-    on_sale: bool | None = None
     currency: Currency | None = None
     min_price: Decimal | None = Field(None, ge=0, max_digits=17, decimal_places=2)
     max_price: Decimal | None = Field(None, ge=0, max_digits=17, decimal_places=2)
     sort: CatalogSort = "newest"
     limit: int = Field(24, ge=1, le=100)
-    offset: int = Field(0, ge=0, le=10_000)
+    offset: int = Field(0, ge=0, le=MAX_CATALOG_OFFSET)
 
     @field_validator("q", "brand", "size")
     @classmethod
@@ -53,6 +52,11 @@ class ProductQuery(BaseModel):
         ):
             raise ValueError("min_price cannot exceed max_price")
         return self
+
+
+class ProductQuery(CatalogQuery):
+    channel: str | None = Field(None, pattern=r"^@?[A-Za-z0-9_]{1,64}$")
+    on_sale: bool | None = None
 
 
 class CatalogCategory(BaseModel):
@@ -129,9 +133,8 @@ _PREVIEW_PHOTO_PATH = re.compile(
         position=r"([1-9][0-9]{0,9})",
     )
 )
-_CONTACT = re.compile(
-    r"@\w+|https?://|(?:t|wa)\.me/|(?:\d[\s().+\-]*){9}\d", re.IGNORECASE
-)
+DISPLAY_CONTACT_PATTERN = r"@\w+|https?://|(?:t|wa)\.me/|(?:\d[\s().+\-]*){9}\d"
+_CONTACT = re.compile(DISPLAY_CONTACT_PATTERN, re.IGNORECASE)
 _PHOTO_AUTHORITY = re.compile(
     r"(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::[0-9]{1,5})?", re.IGNORECASE | re.ASCII
 )
@@ -171,6 +174,19 @@ def preview_image_origin(url: str) -> str | None:
     return "'self'" if parse_preview_photo_path(url) is not None else photo_origin(url)
 
 
+def display_text(value: str | None, seller: str, max_length: int = 200) -> str | None:
+    contact = seller.strip().casefold()
+    if (
+        value is None
+        or len(value) > max_length
+        or not value.strip()
+        or (contact and contact in value.casefold())
+        or _CONTACT.search(value)
+    ):
+        return None
+    return value
+
+
 class PreviewCard(BaseModel):
     """Only display fields; no seller, source URL, channel metadata or caption."""
 
@@ -189,18 +205,8 @@ class PreviewCard(BaseModel):
 
     @classmethod
     def from_product(cls, card: Product, *, status: PreviewStatus = "active") -> Self:
-        seller = card.seller.strip().casefold()
-
         def display(value: str | None, max_length: int = 200) -> str | None:
-            if (
-                value is None
-                or len(value) > max_length
-                or not value.strip()
-                or (seller and seller in value.casefold())
-                or _CONTACT.search(value)
-            ):
-                return None
-            return value
+            return display_text(value, card.seller, max_length)
 
         event = card.price_event
         return cls(

@@ -40,6 +40,13 @@ class DatabaseSettings(ServiceSettings):
         ).render_as_string(hide_password=False)
 
 
+class StorefrontDatabaseSettings(DatabaseSettings):
+    POSTGRES_USER: str = Field(min_length=1, validation_alias="STOREFRONT_DB_USER")
+    POSTRES_PASSWORD: SecretStr = Field(
+        min_length=1, validation_alias="STOREFRONT_DB_PASSWORD"
+    )
+
+
 class RabbitSettings(ServiceSettings):
     RABBITMQ_DEFAULT_USER: str
     RABBITMQ_DEFAULT_PASS: SecretStr
@@ -72,6 +79,15 @@ class PreviewStorageSettings(ServiceSettings):
     S3_BUCKET: str
     S3_ACCESS_KEY_ID: SecretStr
     S3_SECRET_ACCESS_KEY: SecretStr
+
+
+class StorefrontStorageSettings(PreviewStorageSettings):
+    S3_ACCESS_KEY_ID: SecretStr = Field(
+        min_length=1, validation_alias="STOREFRONT_S3_READ_ACCESS_KEY_ID"
+    )
+    S3_SECRET_ACCESS_KEY: SecretStr = Field(
+        min_length=1, validation_alias="STOREFRONT_S3_READ_SECRET_ACCESS_KEY"
+    )
 
 
 class UsageSettings(ServiceSettings):

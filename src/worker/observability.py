@@ -115,7 +115,7 @@ def configure_logging(component: str) -> None:
         )
     )
     logging.basicConfig(level=level or logging.INFO, handlers=[handler], force=True)
-    if component == "api":
+    if component in ("api", "storefront"):
         # Uvicorn uses its own handlers; its access/trace logs bypass the root filter.
         for name in ("uvicorn.access", "uvicorn.asgi"):
             logging.getLogger(name).disabled = True

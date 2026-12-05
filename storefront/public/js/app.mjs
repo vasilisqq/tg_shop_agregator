@@ -1,101 +1,95 @@
-import { BRANDS, CATEGORIES } from "./data.mjs";
 import {
-  DEFAULT_REFINEMENTS, MAX_PRICE, MAX_QUERY_LENGTH, PAGE_SIZE,
-  formatCount, formatPrice, matchCatalog, readState, sizesForCategory, writeState,
+  DEFAULT_REFINEMENTS, MAX_PRICE, cleanQuery, formatPrice, listingURL, productURL,
+  readState, sortSizes, writeState,
 } from "./catalog.mjs";
 
 const byId = (id) => document.getElementById(id);
 const search = byId("search");
 const sortControl = byId("sort-control");
-const sortOptions = sortControl.querySelectorAll('input[name="sort"]');
 const grid = byId("items");
-const resultCount = byId("result-count");
-const filterSummary = byId("filter-summary");
+const status = byId("result-count");
 const filterButton = byId("filter-button");
 const filterReset = byId("filter-reset");
-const filterNumber = byId("filter-number");
-const searchClear = byId("search-clear");
-const searchShortcut = byId("search-shortcut");
-const empty = byId("empty");
-const moreRow = byId("more-row");
-const moreLabel = byId("more-label");
-const cardTemplate = byId("card-template");
 const filterDialog = byId("filter-dialog");
-const productDialog = byId("product-dialog");
-const productPhoto = byId("product-photo");
-const photoDialog = byId("photo-dialog");
-const fullscreenPhoto = byId("fullscreen-photo");
 const filterForm = byId("filter-form");
-const filterFields = byId("filter-fields");
 const categoryField = byId("filter-category");
 const brandField = byId("filter-brand");
 const sizeField = byId("filter-size");
 const minField = byId("min-price");
 const maxField = byId("max-price");
-const priceError = byId("price-error");
 const apply = byId("apply-filters");
-const photoSizes = "(min-width: 1440px) 316px, (min-width: 1100px) 22vw, (min-width: 700px) 30vw, 46vw";
+const more = byId("more");
+const cardTemplate = byId("card-template");
 
 let state = readState(new URLSearchParams(location.search));
-let matches = matchCatalog(state);
-let visibleLimit = PAGE_SIZE;
-let renderedIds = "";
-let urlTimer;
-let openedProduct;
-const cards = new Map();
+let nextOffset = null;
+let pageRequest;
+let searchTimer;
+let facets;
+let facetStatus;
+const visibleIds = new Set();
 
-function setChoices(field, choices) {
-  field.replaceChildren(...choices.map(([value, caption]) => new Option(caption, value)));
-}
-
-setChoices(categoryField, Object.entries(CATEGORIES));
-setChoices(brandField, [["", "Все бренды"], ...Object.entries(BRANDS)]);
 minField.max = maxField.max = String(MAX_PRICE);
-search.maxLength = MAX_QUERY_LENGTH;
 
-function writePhoto(image, item, sizes) {
-  const base = `assets/photos/${item.photo}`;
-  image.alt = item.alt;
-  image.sizes = sizes;
-  image.srcset = `${base}-320.webp 320w, ${base}-400.webp 400w, ${base}-640.webp 640w`;
-  image.src = `${base}-320.webp`;
-}
-
-function showPhoto(frame, item, sizes) {
-  if (frame.dataset.product === item.id) return;
-  const image = new Image(640, 800);
-  image.decoding = "async";
-  writePhoto(image, item, sizes);
-  frame.replaceChildren(image);
-  frame.dataset.product = item.id;
-}
-
-function updateText(element, value) {
+function setText(element, value) {
   if (element.textContent !== value) element.textContent = value;
 }
 
-function cardFor(item) {
-  if (cards.has(item.id)) return cards.get(item.id).element;
+async function json(url, signal) {
+  const response = await fetch(url, { signal, headers: { Accept: "application/json" }, cache: "no-store" });
+  if (!response.ok) throw new Error("Catalog unavailable");
+  return response.json();
+}
+
+function cardFor(item, index) {
   const card = cardTemplate.content.firstElementChild.cloneNode(true);
-  const trigger = card.querySelector(".card-open");
-  const brand = BRANDS[item.brand];
-  const price = formatPrice(item.price);
-  trigger.dataset.product = item.id;
-  trigger.textContent = item.categoryLabel;
-  trigger.setAttribute("aria-label", `Открыть карточку: ${item.categoryLabel}, ${brand}, ${price}`);
-  card.querySelector(".card-brand").textContent = brand;
-  card.querySelector(".card-sizes").textContent = item.sizes.join(" · ");
+  const link = card.querySelector(".card-open");
+  const category = item.category || "Объявление";
+  const price = item.price || "Итоговая цена не указана";
+  link.href = productURL(item.id, state);
+  link.textContent = category;
+  link.setAttribute("aria-label", `Открыть карточку: ${[category, item.brand, price].filter(Boolean).join(", ")}`);
+  const brand = card.querySelector(".card-brand");
+  brand.textContent = item.brand ?? "";
+  brand.hidden = !item.brand;
+  card.querySelector(".card-sizes").textContent = item.size.join(" · ");
   card.querySelector(".card-price").textContent = price;
-  writePhoto(card.querySelector("img"), item, photoSizes);
-  cards.set(item.id, { element: card, item });
+  if (item.price_change && !item.price) {
+    const change = card.querySelector(".price-change");
+    change.textContent = `Изменение: ${item.price_change}`;
+    change.hidden = false;
+  }
+  if (item.sales.length) {
+    const chips = card.querySelector(".sale-chips");
+    for (const sale of item.sales) {
+      const li = document.createElement("li");
+      li.textContent = `Акция ${sale}`;
+      chips.append(li);
+    }
+    chips.hidden = false;
+  }
+  const image = card.querySelector("img");
+  const placeholder = card.querySelector(".photo-placeholder");
+  if (item.cover) {
+    image.addEventListener("error", () => {
+      image.hidden = true;
+      placeholder.textContent = "Фото недоступно";
+      placeholder.hidden = false;
+    }, { once: true });
+    if (index < 4) image.loading = "eager";
+    image.src = item.cover;
+    image.hidden = false;
+  } else {
+    placeholder.hidden = false;
+  }
   return card;
 }
 
 function activeDetails() {
   const { category, brand, size, min, max } = state;
   const details = [];
-  if (category !== DEFAULT_REFINEMENTS.category) details.push(CATEGORIES[category]);
-  if (brand) details.push(BRANDS[brand]);
+  if (category !== "all") details.push(categoryFor(category)?.name ?? (facets ? "Недоступная категория" : "Категория"));
+  if (brand) details.push(brand);
   if (size) details.push(size === "Единый" ? "Единый размер" : `Размер ${size}`);
   if (min !== null && max !== null) details.push(`${formatPrice(min)} — ${formatPrice(max)}`);
   else if (min !== null) details.push(`от ${formatPrice(min)}`);
@@ -103,55 +97,114 @@ function activeDetails() {
   return details;
 }
 
-function render() {
+function renderControls() {
   if (search.value !== state.q) search.value = state.q;
-  for (const option of sortOptions) option.checked = option.value === state.sort;
-  searchClear.hidden = !state.q;
-  searchShortcut.hidden = Boolean(state.q);
+  for (const option of sortControl.querySelectorAll('input[name="sort"]')) option.checked = option.value === state.sort;
+  byId("search-clear").hidden = !state.q;
+  byId("search-shortcut").hidden = Boolean(state.q);
   const details = activeDetails();
-  filterReset.hidden = filterNumber.hidden = filterSummary.hidden = details.length === 0;
-  updateText(filterNumber, String(details.length));
-  updateText(filterSummary, details.join(" · "));
-  updateText(resultCount, formatCount(matches.length));
+  const number = byId("filter-number");
+  const summary = byId("filter-summary");
+  filterReset.hidden = number.hidden = summary.hidden = details.length === 0;
+  setText(number, String(details.length));
+  setText(summary, details.join(" · "));
+}
 
-  const visible = matches.slice(0, visibleLimit);
-  const ids = visible.map(({ id }) => id).join(",");
-  if (ids !== renderedIds) {
-    // Reuse the same cards and images when a search is narrowed or cleared.
-    grid.replaceChildren(...visible.map(cardFor));
-    renderedIds = ids;
+function renderEmpty() {
+  const narrowed = Boolean(state.q.trim() || activeDetails().length);
+  const priceSort = state.sort !== "newest";
+  const title = narrowed ? "Ничего не найдено" : priceSort ? "Нет товаров с ценой в рублях" : "Пока нет товаров";
+  setText(byId("empty-title"), title);
+  setText(byId("empty-text"), narrowed
+    ? "Попробуйте другой запрос или сбросьте фильтры."
+    : priceSort ? "Выберите «Новые», чтобы увидеть товары с другими ценами." : "Загляните сюда чуть позже.");
+  byId("empty-reset").hidden = !narrowed;
+  byId("empty").hidden = false;
+  setText(status, title);
+}
+
+async function loadPage(offset) {
+  const request = pageRequest = new AbortController();
+  grid.setAttribute("aria-busy", "true");
+  if (offset) {
+    more.disabled = true;
+    setText(byId("more-label"), "Загружаем…");
+    byId("more-error").hidden = true;
   }
-  empty.hidden = matches.length !== 0;
-  const remaining = matches.length - visible.length;
-  moreRow.hidden = remaining <= 0;
-  if (remaining > 0) updateText(moreLabel, `Показать ещё ${Math.min(remaining, PAGE_SIZE)}`);
+  try {
+    const page = await json(listingURL(state, offset), request.signal);
+    if (request !== pageRequest) return;
+    const cards = [];
+    for (const item of page.items) {
+      if (visibleIds.has(item.id)) continue;
+      const card = cardFor(item, visibleIds.size);
+      visibleIds.add(item.id);
+      cards.push(card);
+    }
+    grid.append(...cards);
+    nextOffset = page.next_offset;
+    byId("more-row").hidden = nextOffset === null;
+    if (visibleIds.size) setText(status, `Показано товаров: ${visibleIds.size}`);
+    else renderEmpty();
+    if (offset) {
+      const nextLink = cards[0]?.querySelector(".card-open");
+      if (nextLink) nextLink.focus();
+      else if (nextOffset === null) grid.lastElementChild?.querySelector(".card-open").focus();
+    }
+  } catch {
+    if (request !== pageRequest) return;
+    if (offset) byId("more-error").hidden = false;
+    else {
+      byId("catalog-error").hidden = false;
+      setText(status, "Не удалось загрузить каталог");
+    }
+  } finally {
+    if (request === pageRequest) {
+      pageRequest = undefined;
+      grid.removeAttribute("aria-busy");
+      byId("loading").hidden = true;
+      more.disabled = false;
+      setText(byId("more-label"), "Показать ещё");
+    }
+  }
 }
 
 function syncURL() {
-  clearTimeout(urlTimer);
   const url = new URL(location.href);
   writeState(state, url.searchParams);
   if (url.href !== location.href) history.replaceState(history.state, "", url);
 }
 
+function refresh(typing = false) {
+  pageRequest?.abort();
+  pageRequest = undefined;
+  clearTimeout(searchTimer);
+  nextOffset = null;
+  visibleIds.clear();
+  grid.replaceChildren();
+  for (const id of ["empty", "catalog-error", "more-row", "more-error"]) byId(id).hidden = true;
+  grid.setAttribute("aria-busy", "true");
+  byId("loading").hidden = false;
+  setText(status, "Загружаем товары");
+  const start = () => {
+    syncURL();
+    void loadPage(0);
+  };
+  if (typing) searchTimer = setTimeout(start, 240);
+  else start();
+}
+
 function changeFilters(patch, typing = false) {
   if (Object.entries(patch).every(([key, value]) => state[key] === value)) return;
   state = { ...state, ...patch };
-  matches = matchCatalog(state);
-  visibleLimit = PAGE_SIZE;
-  render();
-  if (typing) {
-    clearTimeout(urlTimer);
-    urlTimer = setTimeout(syncURL, 220);
-  } else {
-    syncURL();
-  }
+  renderControls();
+  refresh(typing);
 }
 
 sortControl.addEventListener("change", ({ target }) => changeFilters({ sort: target.value }));
-search.addEventListener("input", () => changeFilters({ q: search.value }, true));
+search.addEventListener("input", () => changeFilters({ q: cleanQuery(search.value) }, true));
 search.addEventListener("change", syncURL);
-searchClear.addEventListener("click", () => {
+byId("search-clear").addEventListener("click", () => {
   changeFilters({ q: "" });
   search.focus();
 });
@@ -163,12 +216,14 @@ byId("empty-reset").addEventListener("click", () => {
   changeFilters({ q: "", ...DEFAULT_REFINEMENTS });
   search.focus();
 });
-byId("more").addEventListener("click", () => {
-  const next = grid.children.length;
-  visibleLimit += PAGE_SIZE;
-  render();
-  grid.children[next]?.querySelector(".card-open").focus();
+byId("catalog-retry").addEventListener("click", () => {
+  refresh();
+  search.focus({ preventScroll: true });
 });
+more.addEventListener("click", () => {
+  if (nextOffset !== null && !pageRequest) void loadPage(nextOffset);
+});
+
 byId("back-to-top").addEventListener("click", (event) => {
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
   event.preventDefault();
@@ -178,39 +233,80 @@ byId("back-to-top").addEventListener("click", (event) => {
 });
 
 window.addEventListener("popstate", () => {
-  clearTimeout(urlTimer);
-  state = readState(new URLSearchParams(location.search));
-  matches = matchCatalog(state);
-  visibleLimit = PAGE_SIZE;
-  render();
+  const next = readState(new URLSearchParams(location.search));
+  changeFilters(next);
+  if (state.category !== "all" && !facetStatus) void loadFacets();
 });
 
 document.addEventListener("keydown", (event) => {
   if (event.key !== "/" || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
-  if (document.querySelector("dialog[open]") || event.target.closest("input:not([type=radio]), textarea, [contenteditable]")) return;
+  if (filterDialog.open || event.target.closest("input:not([type=radio]), textarea, [contenteditable]")) return;
   event.preventDefault();
   search.focus();
 });
 
-function fillSizeField(size) {
-  const category = categoryField.value;
-  const sizes = sizesForCategory(category);
-  sizeField.disabled = sizes.length === 0;
-  if (category === DEFAULT_REFINEMENTS.category) {
-    // Display a legacy size-only selection without letting users pick a new size here.
-    setChoices(sizeField, [[size, size || "Сначала выберите категорию"]]);
-  } else {
-    setChoices(sizeField, [["", sizes.length ? "Любой" : "Нет размеров"], ...sizes.map((value) => [value, value])]);
-    sizeField.value = sizes.includes(size) ? size : "";
-  }
+function categoryFor(id) {
+  return facets?.categories.find((category) => String(category.id) === id);
 }
 
-function fillFilterForm(filters) {
-  categoryField.value = filters.category;
-  brandField.value = filters.brand;
-  fillSizeField(filters.size);
-  minField.value = filters.min ?? "";
-  maxField.value = filters.max ?? "";
+function setChoices(field, choices, value) {
+  const fragment = document.createDocumentFragment();
+  for (const [key, label] of choices) fragment.append(new Option(label, key));
+  field.replaceChildren(fragment);
+  field.value = value;
+}
+
+function availableValue(values, value) {
+  return values.find((item) => item.toLowerCase() === value.toLowerCase());
+}
+
+function fillSize(size, keepSaved = false) {
+  const category = categoryField.value;
+  const sizes = sortSizes(categoryFor(category)?.sizes ?? []);
+  if (category === "all") {
+    sizeField.disabled = true;
+    setChoices(sizeField, [[size, size || "Сначала выберите категорию"]], size);
+    return;
+  }
+  const choices = [["", sizes.length ? "Любой" : "Нет размеров"], ...sizes.map((value) => [value, value])];
+  const available = availableValue(sizes, size);
+  if (size && !available && keepSaved) choices.push([size, size]);
+  setChoices(sizeField, choices, available ?? (keepSaved ? size : ""));
+  sizeField.disabled = !facets || (!sizes.length && !sizeField.value);
+}
+
+function fillChoices({ category, brand, size }) {
+  const categories = [["all", "Все категории"], ...(facets?.categories ?? []).map(({ id, name }) => [String(id), name])];
+  if (category !== "all" && !categoryFor(category)) categories.push([category, "Недоступная категория"]);
+  setChoices(categoryField, categories, category);
+  const brands = facets?.brands ?? [];
+  const chosenBrand = availableValue(brands, brand);
+  const brandOptions = [["", "Все бренды"], ...brands.map((value) => [value, value])];
+  if (brand && !chosenBrand) brandOptions.push([brand, brand]);
+  setChoices(brandField, brandOptions, chosenBrand ?? brand);
+  categoryField.disabled = brandField.disabled = !facets;
+  fillSize(size, true);
+}
+
+function renderFacetStatus() {
+  byId("filter-load").hidden = facetStatus === "ready";
+  byId("filter-retry").hidden = facetStatus !== "error";
+  setText(byId("filter-status"), facetStatus === "error" ? "Не удалось загрузить варианты фильтров." : "Загружаем варианты…");
+}
+
+async function loadFacets() {
+  if (facetStatus === "loading" || facets) return;
+  facetStatus = "loading";
+  renderFacetStatus();
+  try {
+    facets = await json("/api/v1/filters");
+    facetStatus = "ready";
+    if (filterDialog.open) fillChoices({ category: categoryField.value, brand: brandField.value, size: sizeField.value });
+    renderControls();
+  } catch {
+    facetStatus = "error";
+  }
+  renderFacetStatus();
   updateDraft();
 }
 
@@ -225,23 +321,36 @@ function updateDraft() {
     : reversed ? "Цена «до» не может быть меньше цены «от»." : "";
   minField.setAttribute("aria-invalid", String(minInvalid || reversed));
   maxField.setAttribute("aria-invalid", String(maxInvalid || reversed));
-  updateText(priceError, error);
+  setText(byId("price-error"), error);
   apply.disabled = Boolean(error);
   if (error) return null;
   return { category: categoryField.value, brand: brandField.value, size: sizeField.value, min, max };
+}
+
+function fillFilterForm(filters) {
+  fillChoices(filters);
+  minField.value = filters.min ?? "";
+  maxField.value = filters.max ?? "";
+  updateDraft();
 }
 
 filterButton.addEventListener("click", () => {
   fillFilterForm(state);
   filterButton.focus({ preventScroll: true });
   filterDialog.showModal();
-  filterFields.scrollTop = 0;
+  byId("filter-fields").scrollTop = 0;
+  void loadFacets();
 });
 categoryField.addEventListener("change", () => {
-  fillSizeField(categoryField.value === DEFAULT_REFINEMENTS.category ? "" : sizeField.value);
+  fillSize(categoryField.value === "all" ? "" : sizeField.value);
+  updateDraft();
 });
 filterForm.addEventListener("input", updateDraft);
 byId("clear-draft").addEventListener("click", () => fillFilterForm(DEFAULT_REFINEMENTS));
+byId("filter-retry").addEventListener("click", () => {
+  void loadFacets();
+  filterDialog.querySelector("[data-close]").focus({ preventScroll: true });
+});
 filterForm.addEventListener("submit", (event) => {
   event.preventDefault();
   const patch = updateDraft();
@@ -250,44 +359,14 @@ filterForm.addEventListener("submit", (event) => {
     filterDialog.close();
   }
 });
-
-function openProduct(item) {
-  updateText(byId("product-category"), item.categoryLabel);
-  updateText(byId("product-title"), BRANDS[item.brand]);
-  updateText(byId("product-price"), formatPrice(item.price));
-  updateText(byId("product-measures"), item.measures ?? "");
-  byId("product-sizes").replaceChildren(...item.sizes.map((size) => {
-    const chip = document.createElement("li");
-    chip.textContent = size;
-    return chip;
-  }));
-  byId("product-sizes-row").hidden = !item.sizes.length;
-  byId("product-measures-row").hidden = !item.measures;
-  byId("product-specs").hidden = !item.sizes.length && !item.measures;
-  showPhoto(productPhoto, item, "(max-width: 699px) calc(60vw - 32px), 280px");
-  openedProduct = item;
-  productDialog.showModal();
-  productDialog.scrollTop = 0;
-}
-
-grid.addEventListener("click", ({ target }) => {
-  const trigger = target.closest("button[data-product]");
-  if (trigger) openProduct(cards.get(trigger.dataset.product).item);
+filterDialog.querySelector("[data-close]").addEventListener("click", () => filterDialog.close());
+filterDialog.addEventListener("click", (event) => {
+  if (event.target !== filterDialog) return;
+  const { left, right, top, bottom } = filterDialog.getBoundingClientRect();
+  if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) filterDialog.close();
 });
 
-byId("expand-photo").addEventListener("click", () => {
-  showPhoto(fullscreenPhoto, openedProduct, "(min-aspect-ratio: 4/5) 80dvh, 100vw");
-  photoDialog.showModal();
-});
-
-for (const dialog of [filterDialog, productDialog, photoDialog]) {
-  dialog.querySelector("[data-close]").addEventListener("click", () => dialog.close());
-  dialog.addEventListener("click", (event) => {
-    if (event.target !== dialog) return;
-    const { left, right, top, bottom } = dialog.getBoundingClientRect();
-    if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) dialog.close();
-  });
-}
-
-render();
+renderControls();
 byId("catalog-ui").hidden = false;
+refresh();
+if (state.category !== "all") void loadFacets();

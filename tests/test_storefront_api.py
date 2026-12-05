@@ -1,0 +1,138 @@
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from asyncpg.exceptions import InvalidPasswordError
+from httpx import ASGITransport, AsyncClient
+from pydantic import ValidationError
+
+from worker.settings import StorefrontDatabaseSettings, StorefrontStorageSettings
+from worker.storefront import app
+
+pytestmark = pytest.mark.asyncio
+
+
+async def test_storefront_serves_only_public_routes_and_assets(monkeypatch):
+    def unexpected(_request):
+        raise AssertionError("No database access")
+
+    monkeypatch.setattr("worker.storefront._snapshot", unexpected)
+    async with AsyncClient(
+        transport=ASGITransport(app), base_url="https://catalog.test"
+    ) as web:
+        home = await web.get("/")
+        assert home.status_code == 200 and "/js/app.mjs" in home.text
+        assert "data.mjs" not in home.text
+        assert "frame-ancestors 'none'" in home.headers["Content-Security-Policy"]
+        for path in (
+            "/styles.css",
+            "/assets/catalog.svg",
+            "/js/app.mjs",
+            "/js/product.mjs",
+        ):
+            asset = await web.get(path)
+            assert asset.status_code == 200
+            assert asset.headers["X-Content-Type-Options"] == "nosniff"
+        for path in (
+            "/usage",
+            "/worker-status",
+            "/catalog",
+            "/channels",
+            "/docs",
+            "/openapi.json",
+            "/api/v1/preview",
+            "/api/v1/preview/active",
+            "/api/v1/preview/sold",
+            f"/api/v1/preview/cards/{uuid4()}",
+            "/js/data.mjs",
+            "/product.html",
+            "/assets/photos/leather-320.webp",
+        ):
+            assert (await web.get(path)).status_code == 404
+        assert (await web.post("/api/v1/products")).status_code == 405
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/v1/products/?limit=5",  # Disabled slash redirects, even behind TLS termination.
+        "/api/v1/products?secret_marker=raw_value",
+        "/api/v1/products?currency=secret_marker",
+        "/api/v1/products?sort=price_asc",
+        "/api/v1/products?brand=%00secret_marker",
+        "/api/v1/products?limit=25",
+        "/api/v1/products?offset=10001",
+        "/api/v1/products/secret_marker",
+        f"/api/v1/products/{uuid4()}/photos/1/secret_marker",
+    ],
+)
+async def test_public_validation_does_not_echo_request(path, caplog):
+    async with AsyncClient(
+        transport=ASGITransport(app), base_url="https://catalog.test"
+    ) as web:
+        response = await web.get(path)
+    if path.startswith("/api/v1/products/?"):
+        assert response.status_code == 404
+    else:
+        assert response.status_code == 422 and response.json() == {
+            "detail": "Invalid request"
+        }
+    assert response.headers["Cache-Control"] == "no-store"
+    assert "secret_marker" not in response.text and "secret_marker" not in caplog.text
+
+
+@pytest.mark.parametrize("failure", [OSError, InvalidPasswordError])
+async def test_db_error_has_safe_html_or_json_and_a_request_id(
+    monkeypatch, caplog, failure
+):
+    @asynccontextmanager
+    async def failed_db():
+        raise failure("secret_db_error_marker")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(app.state, "sessions", failed_db, raising=False)
+    monkeypatch.setattr(app.state, "catalog", SimpleNamespace(), raising=False)
+    async with AsyncClient(
+        transport=ASGITransport(app), base_url="https://catalog.test"
+    ) as web:
+        reply = await web.get("/api/v1/products")
+        html = await web.get(f"/products/{uuid4()}")
+        health = await web.get("/healthz")
+    assert reply.status_code == html.status_code == health.status_code == 503
+    assert reply.json() == {"detail": "Catalog unavailable"}
+    assert "Не удалось загрузить товар" in html.text and "Повторить" in html.text
+    assert (
+        "secret_db_error_marker" not in html.text
+        and "secret_db_error_marker" not in caplog.text
+    )
+    assert reply.headers["X-Request-ID"]
+
+
+async def test_storefront_credentials_cannot_fall_back_to_worker_credentials(
+    monkeypatch,
+):
+    for key, value in {
+        "POSTGRES_HOST": "localhost",
+        "POSTGRES_PORT": "5432",
+        "POSTGRES_DATABASE": "fixture",
+        "POSTGRES_USER": "writer",
+        "POSTRES_PASSWORD": "writer-secret", #pragma: allowlist secret
+        "S3_ENDPOINT_URL": "https://storage.invalid",
+        "S3_REGION": "auto",
+        "S3_BUCKET": "fixture",
+        "S3_ACCESS_KEY_ID": "writer",
+        "S3_SECRET_ACCESS_KEY": "writer-secret", #pragma: allowlist secret
+    }.items():
+        monkeypatch.setenv(key, value)
+    for key in (
+        "STOREFRONT_DB_USER",
+        "STOREFRONT_DB_PASSWORD",
+        "STOREFRONT_S3_READ_ACCESS_KEY_ID",
+        "STOREFRONT_S3_READ_SECRET_ACCESS_KEY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    with pytest.raises(ValidationError):
+        StorefrontDatabaseSettings(_env_file=None)
+    with pytest.raises(ValidationError):
+        StorefrontStorageSettings(_env_file=None)

@@ -23,6 +23,8 @@ def test_private_channel_source_link_and_draft_are_normalized(contact):
     assert parse_qs(parts.query)["text"][0].endswith(f"\n{source}")
     assert valid_telegram_redirect(actions.channel, "channel")
     assert valid_telegram_redirect(actions.seller, "seller")
+    assert not valid_telegram_redirect(actions.channel, "channel", public_only=True)
+    assert not valid_telegram_redirect(actions.seller, "seller", public_only=True)
 
 
 @pytest.mark.parametrize(

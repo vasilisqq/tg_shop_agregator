@@ -19,7 +19,7 @@ from PIL import Image, ImageOps
 
 from worker.observability import EventLogger, elapsed_ms
 from worker.schemas.catalog import JPEG_START, PREVIEW_PHOTO_MAX_BYTES, photo_origin
-from worker.settings import PreviewStorageSettings
+from worker.settings import PreviewStorageSettings, StorefrontStorageSettings
 
 log = EventLogger(__name__)
 _PREVIEW_EDGE = 768
@@ -30,7 +30,7 @@ class _PhotoCache:
     """Bounded in-process LRU, never a cache of per-card authorization decisions."""
 
     def __init__(self, max_bytes: int = 32 * 1024 * 1024, ttl: int = 120):
-        self._entries: OrderedDict[tuple[str, bool], tuple[float, bytes]] = (
+        self._entries: OrderedDict[tuple[str, bool | None], tuple[float, bytes]] = (
             OrderedDict()
         )
         self._bytes = 0
@@ -38,7 +38,7 @@ class _PhotoCache:
         self._ttl = ttl
         self._lock = Lock()
 
-    def get(self, key: tuple[str, bool]) -> bytes | None:
+    def get(self, key: tuple[str, bool | None]) -> bytes | None:
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
@@ -51,7 +51,7 @@ class _PhotoCache:
             self._entries.move_to_end(key)
             return data
 
-    def put(self, key: tuple[str, bool], data: bytes) -> None:
+    def put(self, key: tuple[str, bool | None], data: bytes) -> None:
         if len(data) > self._max_bytes:
             return
         with self._lock:
@@ -65,6 +65,7 @@ class _PhotoCache:
 
 
 _PHOTOS = _PhotoCache()
+_STOREFRONT_PHOTOS = _PhotoCache()
 
 
 class _InvalidJPEG(ValueError):
@@ -73,7 +74,15 @@ class _InvalidJPEG(ValueError):
 
 @cache
 def _reader():
-    settings = PreviewStorageSettings.from_env()
+    return _make_reader(PreviewStorageSettings.from_env())
+
+
+@cache
+def _storefront_reader():
+    return _make_reader(StorefrontStorageSettings.from_env())
+
+
+def _make_reader(settings: PreviewStorageSettings):
     origin = photo_origin(settings.S3_ENDPOINT_URL)
     if origin is None or not origin.startswith("https://"):
         raise ValueError("Private preview requires an HTTPS S3 endpoint")
@@ -94,8 +103,8 @@ def _reader():
     return client, settings.S3_BUCKET
 
 
-def _fetch_jpeg(key: str) -> bytes:
-    client, bucket = _reader()
+def _fetch_jpeg(key: str, *, storefront: bool) -> bytes:
+    client, bucket = _storefront_reader() if storefront else _reader()
     started = perf_counter()
     result = client.get_object(Bucket=bucket, Key=key)
     with closing(result["Body"]) as body:
@@ -114,17 +123,23 @@ def _fetch_jpeg(key: str) -> bytes:
     return data
 
 
-def _thumbnail(data: bytes) -> bytes:
+def _encode_jpeg(data: bytes, *, preview: bool) -> bytes:
     bounds = (_PREVIEW_EDGE, _PREVIEW_EDGE)
     try:
         with Image.open(BytesIO(data), formats=("JPEG",)) as image:
             if image.width * image.height > _MAX_PIXELS:
                 raise _InvalidJPEG
-            image.draft("RGB", bounds)
+            if preview:
+                image.draft("RGB", bounds)
             ImageOps.exif_transpose(image, in_place=True)
-            image.thumbnail(bounds, Image.Resampling.LANCZOS)
+            if preview:
+                image.thumbnail(bounds, Image.Resampling.LANCZOS)
             with image.convert("RGB") as rgb, BytesIO() as output:
-                rgb.save(output, "JPEG", quality=78, optimize=True)
+                # Public full-size JPEGs must not copy EXIF, comments or other metadata.
+                rgb.info.clear()
+                rgb.save(output, "JPEG", quality=78 if preview else 90, optimize=True)
+                if output.tell() > PREVIEW_PHOTO_MAX_BYTES:
+                    raise _InvalidJPEG
                 return output.getvalue()
     except (Image.DecompressionBombError, OSError) as error:
         raise _InvalidJPEG from error
@@ -152,19 +167,33 @@ def _reason(error: Exception) -> str:
 
 
 def read_preview_photo(key: str, *, preview: bool = False) -> bytes | None:
-    if (cached := _PHOTOS.get((key, preview))) is not None:
+    return _read_photo(key, preview=preview, storefront=False)
+
+
+def read_storefront_photo(key: str, *, preview: bool = True) -> bytes | None:
+    return _read_photo(key, preview=preview, storefront=True)
+
+
+def _read_photo(key: str, *, preview: bool, storefront: bool) -> bytes | None:
+    photos = _STOREFRONT_PHOTOS if storefront else _PHOTOS
+    if (cached := photos.get((key, preview))) is not None:
         return cached
     started = perf_counter()
     try:
-        original = _PHOTOS.get((key, False)) if preview else None
+        original_ref = (key, None if storefront else False)
+        original = photos.get(original_ref)
         fetched = original is None
         if original is None:
-            original = _fetch_jpeg(key)
-        image = _thumbnail(original) if preview else original
+            original = _fetch_jpeg(key, storefront=storefront)
+        image = (
+            _encode_jpeg(original, preview=preview)
+            if preview or storefront
+            else original
+        )
         if fetched:
-            _PHOTOS.put((key, False), original)
-        if preview:
-            _PHOTOS.put((key, True), image)
+            photos.put(original_ref, original)
+        if preview or storefront:
+            photos.put((key, preview), image)
         return image
     except (BotoCoreError, ClientError, OSError, ValueError) as error:
         log.warning(

@@ -6,17 +6,15 @@
   <meta name="theme-color" content="#151514">
   <meta name="description" content="Каталог одежды, обуви и аксессуаров.">
   <title>Каталог вещей</title>
-  <link rel="icon" href="assets/catalog.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css">
-  <link rel="modulepreload" href="js/catalog.mjs">
-  <link rel="modulepreload" href="js/data.mjs">
-  <script type="module" src="js/app.mjs"></script>
+  <link rel="icon" href="/assets/catalog.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="modulepreload" href="/js/catalog.mjs">
+  <script type="module" src="/js/app.mjs"></script>
 </head>
 <body id="top">
   <svg class="svg-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <symbol id="arrow-down" viewBox="0 0 24 24"><path d="M12 4v15m-6-6 6 6 6-6"/></symbol>
     <symbol id="arrow-up" viewBox="0 0 24 24"><path d="M12 20V5m-6 6 6-6 6 6"/></symbol>
-    <symbol id="expand-icon" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5m0 6v5h-5m-6 0H4v-5"/></symbol>
     <symbol id="search-icon" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.75"/><path d="m15 15 4 4"/></symbol>
     <symbol id="sliders" viewBox="0 0 24 24"><path d="M4 7h8m0-3v6m0-3h8M4 17h4m0-3v6m0-3h12"/></symbol>
     <symbol id="close-icon" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
@@ -48,8 +46,9 @@
               </button>
             </div>
           </div>
-          <fieldset class="sort-control" id="sort-control" aria-controls="items">
+          <fieldset class="sort-control" id="sort-control" aria-controls="items" aria-describedby="price-sort-hint">
             <legend class="visually-hidden">Сортировка</legend>
+            <p class="visually-hidden" id="price-sort-hint">По цене сравниваются только товары с указанной суммой в рублях.</p>
             <div class="sort-options">
               <label class="choice">
                 <input class="visually-hidden" type="radio" name="sort" value="newest" checked>
@@ -69,17 +68,24 @@
         <p class="filter-summary" id="filter-summary" hidden></p>
         <p class="visually-hidden" id="result-count" role="status"></p>
         <div class="grid" id="items"></div>
+        <p class="catalog-loading" id="loading" hidden>Загружаем товары…</p>
         <div class="empty-state" id="empty" hidden>
           <svg class="icon" aria-hidden="true"><use href="#search-icon"/></svg>
-          <h2 class="section-title">Ничего не найдено</h2>
-          <p>Попробуйте другой запрос или сбросьте фильтры.</p>
+          <h2 class="section-title" id="empty-title"></h2>
+          <p id="empty-text"></p>
           <button class="button" id="empty-reset" type="button">Сбросить поиск и фильтры</button>
+        </div>
+        <div class="empty-state" id="catalog-error" hidden>
+          <h2 class="section-title">Не удалось загрузить каталог</h2>
+          <p>Попробуйте ещё раз.</p>
+          <button class="button" id="catalog-retry" type="button">Повторить</button>
         </div>
         <div class="more-row" id="more-row" hidden>
           <button class="button" id="more" type="button" aria-controls="items">
             <span id="more-label">Показать ещё</span><svg class="icon" aria-hidden="true"><use href="#arrow-down"/></svg>
           </button>
         </div>
+        <p class="load-more-error" id="more-error" role="status" hidden>Не удалось загрузить ещё товары. Попробуйте снова.</p>
       </div>
       <noscript><p class="fallback">Включите JavaScript, чтобы просматривать карточки и пользоваться поиском.</p></noscript>
     </section>
@@ -92,15 +98,18 @@
   <template id="card-template">
     <article class="card">
       <div class="card-media">
-        <img width="320" height="400" loading="lazy" decoding="async" fetchpriority="low" alt="">
-        <span class="card-brand"></span>
+        <img width="320" height="400" loading="lazy" decoding="async" alt="" hidden>
+        <span class="photo-placeholder" hidden>Нет фото</span>
+        <span class="card-brand" hidden></span>
       </div>
       <div class="card-body">
         <div class="card-meta-row">
-          <h2><button class="card-open" type="button" aria-haspopup="dialog" aria-controls="product-dialog"></button></h2>
+          <h2><a class="card-open"></a></h2>
           <span class="card-sizes"></span>
         </div>
         <p class="card-price"></p>
+        <p class="price-change" hidden></p>
+        <ul class="product-sizes sale-chips" role="list" hidden></ul>
       </div>
     </article>
   </template>
@@ -140,6 +149,10 @@
           </div>
           <p class="price-error" id="price-error" aria-live="polite"></p>
         </fieldset>
+        <div class="filter-load" id="filter-load" hidden>
+          <p id="filter-status" role="status"></p>
+          <button class="text-button" type="button" id="filter-retry" hidden>Повторить</button>
+        </div>
       </div>
       <div class="dialog-actions">
         <button class="text-button" id="clear-draft" type="button">Очистить</button>
@@ -148,38 +161,5 @@
     </form>
   </dialog>
 
-  <dialog class="dialog product-dialog" id="product-dialog" aria-labelledby="product-category product-title">
-    <button class="icon-button dialog-close product-close" type="button" data-close aria-label="Закрыть карточку" autofocus>
-      <svg class="icon" aria-hidden="true"><use href="#close-icon"/></svg>
-    </button>
-    <div class="product-layout">
-      <button class="product-media" id="expand-photo" type="button" aria-label="Открыть фото на весь экран" aria-haspopup="dialog" aria-controls="photo-dialog">
-        <span id="product-photo"></span>
-        <span class="photo-expand" aria-hidden="true"><svg class="icon"><use href="#expand-icon"/></svg></span>
-      </button>
-      <div class="product-info">
-        <p class="product-category" id="product-category"></p>
-        <h2 id="product-title"></h2>
-        <p class="product-price" id="product-price"></p>
-        <div class="product-specs" id="product-specs">
-          <div id="product-sizes-row">
-            <h3>Размеры</h3>
-            <ul class="product-sizes" id="product-sizes" role="list"></ul>
-          </div>
-          <div id="product-measures-row" hidden>
-            <h3>Замеры</h3>
-            <p id="product-measures"></p>
-          </div>
-        </div>
-      </div>
-    </div>
-  </dialog>
-
-  <dialog class="photo-dialog" id="photo-dialog" aria-label="Полноэкранный просмотр фото">
-    <div id="fullscreen-photo"></div>
-    <button class="icon-button photo-close" type="button" data-close aria-label="Закрыть фото" autofocus>
-      <svg class="icon" aria-hidden="true"><use href="#close-icon"/></svg>
-    </button>
-  </dialog>
 </body>
 </html>

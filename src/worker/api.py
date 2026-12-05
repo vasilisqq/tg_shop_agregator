@@ -1,4 +1,4 @@
-from asyncio import CancelledError, timeout
+from asyncio import timeout
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from ipaddress import ip_address
@@ -11,17 +11,10 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import MutableHeaders
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from worker.observability import (
-    EventLogger,
-    configure_logging,
-    elapsed_ms,
-    log_context,
-    request_id,
-)
+from worker.catalog_http import CatalogRequestLog
+from worker.observability import EventLogger, configure_logging, elapsed_ms
 from worker.preview_storage import read_preview_photo
 from worker.repositories.catalog_repo import CatalogRepository
 from worker.schemas.catalog import (
@@ -50,80 +43,7 @@ from worker.schemas.catalog import (
 from worker.settings import catalog_settings
 
 log = EventLogger(__name__)
-_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"})
 _PREVIEW_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
-
-
-class CatalogRequestLog:
-    def __init__(self, app: ASGIApp):
-        self.app = app
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-
-        started = perf_counter()
-        id_ = request_id()  # Don't echo a caller-supplied request ID into the logs.
-        method = scope["method"] if scope["method"] in _HTTP_METHODS else "OTHER"
-        status: int | None = None
-
-        def route_template() -> str:
-            # An unmatched path or a malformed SKU may itself contain confidential input.
-            return getattr(scope.get("route"), "path", "unmatched")
-
-        async def send_with_id(message: Message) -> None:
-            nonlocal status
-            if message["type"] == "http.response.start":
-                status = message["status"]
-                MutableHeaders(scope=message)["X-Request-ID"] = id_
-            await send(message)
-
-        with log_context(request_id=id_, method=method):
-            try:
-                await self.app(scope, receive, send_with_id)
-            except CancelledError:
-                log.info(
-                    "catalog.request",
-                    route=route_template(),
-                    outcome="cancelled",
-                    elapsed_ms=elapsed_ms(started),
-                )
-                raise
-            except Exception as error:  # noqa: BLE001 - exception envelopes can contain search input or row data
-                log.error(
-                    "catalog.request",
-                    route=route_template(),
-                    outcome="failed",
-                    status=500 if status is None else status,
-                    response_started=status is not None,
-                    error_type=type(error).__name__,
-                    elapsed_ms=elapsed_ms(started),
-                )
-                if status is not None:
-                    # A second response would corrupt the protocol. Let the server end the stream.
-                    raise RuntimeError(
-                        "Catalog response failed after headers were sent"
-                    ) from None
-                await JSONResponse(
-                    {"detail": "Internal Server Error"},
-                    status_code=500,
-                    headers={"Cache-Control": "no-store"},
-                )(scope, receive, send_with_id)
-            else:
-                route = route_template()
-                report = (
-                    log.debug if route == "/healthz" and status == 200 else log.info
-                )
-                report(
-                    "catalog.request",
-                    route=route,
-                    status=status,
-                    outcome="rejected"
-                    if status is not None and status >= 400
-                    else "completed",
-                    elapsed_ms=elapsed_ms(started),
-                )
 
 
 @asynccontextmanager
@@ -146,7 +66,7 @@ if getenv("CATALOG_LOOPBACK_ONLY") == "1":
         allowed_hosts=hosts,
         www_redirect=False,
     )
-app.add_middleware(CatalogRequestLog)
+app.add_middleware(CatalogRequestLog, logger=log)
 
 
 @asynccontextmanager

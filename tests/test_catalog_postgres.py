@@ -15,7 +15,8 @@ import pytest
 import pytest_asyncio
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from telethon.tl import types as tl
 from telethon.tl.patched import Message as TelegramMessage
@@ -31,6 +32,7 @@ from worker.database.models import (
     Post,
     PriceEvent,
     Publication,
+    PublicationPhoto,
 )
 from worker.repositories.channel_repo import ChannelRepository
 from worker.repositories.publication_repo import PublicationRepository
@@ -52,11 +54,13 @@ from worker.schemas.catalog import (
 )
 from worker.schemas.image import ImageSnap, StoredPhoto
 from worker.schemas.messages import MessageSnap
+from worker.schemas.storefront import PRODUCTS_ROUTE
 from worker.scripts import backfill_price_events
 from worker.services import pricing
 from worker.services.pricing import PricingAnalysis, make_event
 from worker.services.publication_service import PublicationService
 from worker.services.telegram_client_service import ChannelMessages
+from worker.storefront import app as storefront_app
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -154,6 +158,40 @@ async def http(monkeypatch):
         yield client, settings
 
 
+@pytest_asyncio.fixture
+async def storefront(db, database_url, monkeypatch):
+    role_sql = Path(__file__).resolve().parents[1] / "docs" / "storefront-reader.sql"
+    async with db() as session:
+        for statement in role_sql.read_text().strip().rstrip(";").split(";"):
+            await session.execute(text(statement))
+
+    url = make_url(database_url).set(username="storefront_reader")
+    settings = SimpleNamespace(CATALOG_CHANNEL_IDS=[], S3_PUBLIC_BASE_URL="")
+    monkeypatch.setattr("worker.storefront.configure_logging", lambda _: None)
+    monkeypatch.setattr("worker.storefront.catalog_settings", lambda: settings)
+    monkeypatch.setattr(
+        "worker.storefront.StorefrontDatabaseSettings.from_env",
+        lambda: SimpleNamespace(database_url=url),
+    )
+    async with storefront_app.router.lifespan_context(storefront_app):
+        async with storefront_app.state.sessions() as reader:
+            assert await reader.scalar(text("SHOW transaction_read_only")) == "on"
+            assert not await reader.scalar(
+                text("SELECT has_table_privilege('posts', 'UPDATE')")
+            )
+            assert not await reader.scalar(
+                text("SELECT has_column_privilege('messages', 'text', 'SELECT')")
+            )
+            assert not await reader.scalar(
+                text("SELECT has_column_privilege('posts', 'description', 'SELECT')")
+            )
+        async with AsyncClient(
+            transport=ASGITransport(storefront_app, client=("203.0.113.10", 12345)),
+            base_url="https://storefront.test",
+        ) as client:
+            yield client, settings
+
+
 def card(name, price, *, brand="Test", size="M"):
     return ClothDescription(
         name=name,
@@ -171,6 +209,339 @@ async def test_catalog_health_reads_the_migrated_database(db, http):
     response = await client.get("/healthz")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+async def test_public_storefront_visibility_filters_prices_actions_and_current_photos(
+    db, storefront, monkeypatch
+):
+    api, settings = storefront
+    shop = Channel(
+        id=-1000000000201, username="public_shop", title="Public", live_enabled=True
+    )
+    hidden = Channel(
+        id=-1000000000202, username="hidden_shop", title="Hidden", live_enabled=True
+    )
+    inactive = Channel(
+        id=-1000000000203,
+        username="left_shop",
+        title="Left",
+        live_enabled=True,
+        is_active=False,
+    )
+    joined = Channel(id=-1000000000204, username="joined_shop", title="Joined")
+    without_link = Channel(
+        id=-1000000000205, username="", title="No public link", live_enabled=True
+    )
+    coat = card("Тёмная куртка", "4 500 ₽", brand="Acme", size="42").model_copy(
+        update={
+            "description": "private_description_marker",
+            "measures": "Длина 74 см\nРукав 61 см",
+        }
+    )
+    trousers = card("Брюки", "€80", brand="Step", size="32").model_copy(
+        update={"sailer": "@one или @two"}
+    )
+    redacted = card("Товар @raw_marker", "3000", brand="@raw_marker").model_copy(
+        update={
+            "sailer": "@raw_marker",
+            "measures": "Пишите @raw_marker",
+            "size": ["S", "+79991112233"],
+        }
+    )
+    async with db() as session:
+        session.add_all(
+            [
+                shop,
+                hidden,
+                inactive,
+                joined,
+                without_link,
+                Category(id=731, name="Куртки"),
+                Category(id=732, name="Брюки"),
+                Category(id=733, name="Не публикуем"),
+            ]
+        )
+        service = PublicationService(session)
+        album = await service.save(
+            [
+                snap(shop, n, "private_source_marker" if n == 40 else None)
+                for n in range(40, 44)
+            ],
+            "multiple_clothes",
+            cards=[coat, trousers],
+            category_ids={1: 731, 2: 732},
+            photos=[
+                StoredPhoto(n, 100 + n, f"secret-object/{n}.jpg", lot)
+                for n, lot in zip(
+                    range(40, 44),
+                    (1, 2, 1, None),
+                    strict=True,
+                )
+            ],
+        )
+        assert album is not None
+        for channel, item, kind in (
+            (shop, card("Sold", "150 ₽", brand="SoldOnly", size="70"), 733),
+            (shop, card("Escape", "120 ₽", brand="<b>Example</b> & Co"), 731),
+            (hidden, card("Hidden", "100 ₽", brand="HiddenOnly", size="55"), 733),
+            (inactive, card("Inactive", "100 ₽"), 733),
+            (joined, card("Joined", "100 ₽"), 733),
+            (without_link, redacted, 732),
+        ):
+            msg = 44 if item.name == "Sold" else 45
+            await service.save(
+                [snap(channel, msg, "source", date=FIRST + timedelta(minutes=1))],
+                "cloth_description",
+                cards=[item],
+                category_ids={1: kind},
+                photos=[],
+            )
+        await service.save(
+            [snap(shop, 46, "Продано", reply=44)], "sold", cards=[], photos=[]
+        )
+        for n, analysis, message, kind in (
+            (47, Price(value="3\u202f100 ₽", kind="absolute"), "3\u202f100 ₽", "price"),
+            (
+                48,
+                Sale(value="-10%", is_all=True, date_start=None, date_end=None),
+                "Скидка 10 процентов",
+                "sale",
+            ),
+        ):
+            reply = 40 if n == 47 else None
+            # Replies to multi-lot sources are deliberately ambiguous; bind this fixture explicitly to the coat.
+            event = make_event(
+                analysis, message, shop, n, reply_ids=(reply,) if reply else ()
+            )
+            assert event is not None
+            await service.save(
+                [
+                    snap(
+                        shop, n, message, date=FIRST + timedelta(minutes=n), reply=reply
+                    )
+                ],
+                kind,
+                cards=[],
+                photos=[],
+                pricing=PricingAnalysis(event),
+            )
+        ids = dict(
+            (
+                await session.execute(
+                    select(Post.name, Post.id)
+                    .join(
+                        Publication,
+                        Publication.id == Post.publication_id,
+                    )
+                    .where(
+                        Publication.channel_id.in_(
+                            (
+                                shop.id,
+                                hidden.id,
+                                inactive.id,
+                                joined.id,
+                                without_link.id,
+                            )
+                        )
+                    )
+                )
+            ).all()
+        )
+        await session.execute(
+            update(PriceEvent)
+            .where(
+                PriceEvent.kind == "absolute",
+                PriceEvent.source_publication_id.in_(
+                    select(Publication.id).where(Publication.channel_id == shop.id)
+                ),
+            )
+            .values(post_id=ids[coat.name])
+        )
+
+    assert (await api.get("/healthz")).status_code == 204
+    assert (await api.get(PRODUCTS_ROUTE)).json() == {"items": [], "next_offset": None}
+    assert (await api.get("/api/v1/filters")).json() == {"categories": [], "brands": []}
+    settings.CATALOG_CHANNEL_IDS = [shop.id, inactive.id, joined.id, without_link.id]
+
+    async def page(**params):
+        response = await api.get(PRODUCTS_ROUTE, params=params)
+        assert response.status_code == 200, response.text
+        assert response.headers["Cache-Control"] == "no-store"
+        for marker in ("private_", "raw_marker", "demo_contact", "secret-object"):
+            assert marker not in response.text
+        return response.json()
+
+    def item_ids(rows):
+        return [UUID(row["id"]) for row in rows["items"]]
+
+    assert set(item_ids(await page())) == {
+        ids[name] for name in (coat.name, trousers.name, redacted.name, "Escape")
+    }
+    first = await page(limit=1)
+    second = await page(limit=1, offset=first["next_offset"])
+    assert first["next_offset"] == 1 and item_ids(first) != item_ids(second)
+    assert (await page(offset=3))["next_offset"] is None
+    assert item_ids(
+        await page(
+            q="42 ТЕМНАЯ / ＡＣＭＥ",
+            category_id=731,
+            brand="aCmE",
+            size="42",
+            min_price=3100,
+            max_price=3100,
+            sort="price_desc",
+            currency="RUB",
+        )
+    ) == [ids[coat.name]]
+    assert item_ids(await page(currency="RUB", sort="price_asc")) == [
+        ids["Escape"],
+        ids[coat.name],
+    ]
+    assert item_ids(await page(currency="EUR", sort="price_asc")) == [
+        ids[trousers.name]
+    ]
+    for query in (
+        "private_description_marker",
+        "private_source_marker",
+        "raw_marker",
+        "?!",
+    ):
+        assert item_ids(await page(q=query)) == []
+    filters = (await api.get("/api/v1/filters")).json()
+    assert filters == {
+        "categories": [
+            {"id": 732, "name": "Брюки", "sizes": ["32", "S"]},
+            {"id": 731, "name": "Куртки", "sizes": ["42", "M"]},
+        ],
+        "brands": ["<b>Example</b> & Co", "Acme", "Step"],
+    }
+
+    def detail_url(name):
+        return f"{PRODUCTS_ROUTE}/{ids[name]}"
+
+    for name in ("Hidden", "Inactive", "Joined", "Sold"):
+        assert (await api.get(detail_url(name))).status_code == 404
+        assert (await api.get(f"/products/{ids[name]}")).status_code == 404
+
+    detail = await api.get(detail_url(coat.name))
+    assert detail.status_code == 200
+    data = detail.json()
+    assert (
+        data["measures"] == coat.measures
+        and data["can_contact"]
+        and data["can_open_source"]
+    )
+    assert data["card"]["price"] == "3\u202f100 ₽" and data["card"]["sales"] == ["-10%"]
+    cover, other = data["photos"]
+    assert cover == data["card"]["cover"]
+    assert set(data["card"]) == {
+        "id",
+        "brand",
+        "category",
+        "price",
+        "price_change",
+        "size",
+        "sales",
+        "cover",
+    }
+    assert set(data) == {"card", "measures", "photos", "can_contact", "can_open_source"}
+    for marker in ("private_", "demo_contact", "secret-object", "t.me"):
+        assert marker not in detail.text
+    assert (await api.get(detail_url(trousers.name))).json()["can_contact"] is False
+    redacted_detail = (await api.get(detail_url(redacted.name))).json()
+    assert (
+        redacted_detail["measures"] is None and redacted_detail["card"]["brand"] is None
+    )
+    assert (
+        redacted_detail["card"]["size"] == ["S"]
+        and redacted_detail["card"]["price"] == "3000"
+    )
+    assert not redacted_detail["can_contact"] and not redacted_detail["can_open_source"]
+    markup = await api.get(
+        f"/products/{ids[coat.name]}?q=куртка&size=42&unrelated=value"
+    )
+    assert (
+        markup.status_code == 200
+        and "Замеры" in markup.text
+        and "Длина 74 см" in markup.text
+    )
+    assert cover in markup.text and "unrelated=value" not in markup.text
+    escaped = (await api.get(f"/products/{ids['Escape']}")).text
+    assert (
+        "&lt;b&gt;Example&lt;/b&gt; &amp; Co" in escaped
+        and "<b>Example</b>" not in escaped
+    )
+
+    telegram = await api.get(detail_url(coat.name) + "/telegram/seller")
+    assert telegram.status_code == 303
+    assert urlsplit(telegram.headers["Location"]).path == "/demo_contact"
+    assert (
+        await api.get(detail_url(trousers.name) + "/telegram/seller")
+    ).status_code == 404
+    assert (
+        await api.get(detail_url(redacted.name) + "/telegram/channel")
+    ).status_code == 404
+
+    jpeg = JPEG_START + b"public fixture"
+    reader = Mock(return_value=jpeg)
+    monkeypatch.setattr("worker.storefront.read_storefront_photo", reader)
+    assert (await api.get(cover)).content == jpeg
+    assert (await api.get(other, params={"size": "original"})).headers[
+        "Content-Type"
+    ] == "image/jpeg"
+    assert (
+        await api.get(cover.replace(str(ids[coat.name]), str(ids[trousers.name])))
+    ).status_code == 404
+    unassigned = other.rsplit("/", 2)[0] + "/4/" + other.rsplit("/", 1)[1]
+    assert (await api.get(unassigned)).status_code == 404
+    async with db() as session:
+        await session.execute(
+            update(Message)
+            .where(Message.publication_id == album, Message.id == 40)
+            .values(deleted=True)
+        )
+        await session.execute(
+            update(PublicationPhoto)
+            .where(
+                PublicationPhoto.publication_id == album,
+                PublicationPhoto.position == 3,
+            )
+            .values(s3_key="secret-object/replaced.jpg")
+        )
+    assert (
+        (await api.get(cover)).status_code == (await api.get(other)).status_code == 404
+    )
+    fresh = (await api.get(detail_url(coat.name))).json()
+    (replacement,) = fresh["photos"]
+    assert replacement != other and fresh["card"]["cover"] == replacement
+    assert (await api.get(detail_url(coat.name) + "/telegram/channel")).headers[
+        "Location"
+    ] == "https://t.me/public_shop/41"
+
+    async with db() as session:
+        await session.execute(
+            update(Message)
+            .where(Message.channel_id == shop.id, Message.id == 47)
+            .values(deleted=True)
+        )
+    assert (await api.get(detail_url(coat.name))).json()["card"]["price"] == "4 500 ₽"
+    settings.CATALOG_CHANNEL_IDS.remove(shop.id)
+    assert (await api.get(replacement)).status_code == 404
+    settings.CATALOG_CHANNEL_IDS.append(shop.id)
+    async with db() as session:
+        await session.execute(
+            update(Post).where(Post.id == ids[coat.name]).values(active=False)
+        )
+    for url in (
+        detail_url(coat.name),
+        replacement,
+        detail_url(coat.name) + "/telegram/seller",
+    ):
+        assert (await api.get(url)).status_code == 404
+    assert [call.kwargs for call in reader.call_args_list] == [
+        {"preview": True},
+        {"preview": False},
+    ]
 
 
 async def test_deleted_post_restores_previous_price_and_base_via_real_queries(

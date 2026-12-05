@@ -13,6 +13,15 @@
 !bot/src
 !bot/src/bot
 !bot/src/bot/**
+!storefront
+!storefront/public
+!storefront/public/*.html
+!storefront/public/styles.css
+!storefront/public/js
+!storefront/public/js/*.mjs
+!storefront/public/assets
+!storefront/public/assets/catalog.svg
+storefront/public/assets/photos
 **/.*
 **/__pycache__
 **/*.py[cod]
