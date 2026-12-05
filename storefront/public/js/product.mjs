@@ -1,5 +1,6 @@
-import { bindPhotoSwipe, bindPhotoWheel, createSwipeTrack, loopedIndex } from "./photo-swipe.mjs";
+import { bindFilmstripWheel, bindPhotoSwipe, bindPhotoWheel, loopedIndex } from "./photo-swipe.mjs";
 
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const gallery = document.querySelector("#product-gallery");
 if (gallery) bindGallery(gallery);
 
@@ -10,268 +11,248 @@ function bindGallery(gallery) {
     preview: entry.dataset.preview,
     original: `${entry.dataset.preview}?size=original`,
     label: `Фото ${i + 1} из ${entries.length}`,
-    image: null,
   }));
-  const carousel = gallery.querySelector(".photo-carousel");
-  const dialog = document.querySelector("#photo-dialog");
-  const close = dialog.querySelector(".photo-close");
-  const opener = carousel.querySelector(".product-media");
-  const controls = document.querySelector("#gallery-controls");
-  const multiple = photos.length > 1;
-  const [inline, fullscreen] = [carousel, dialog].map((parent) => {
-    parent.append(controls.content.cloneNode(true));
-    parent.querySelector(".photo-controls").hidden = !multiple;
-    return {
-      parent,
-      stage: parent.querySelector("[data-swipe]"),
-      frame: parent.querySelector(".photo-frame"),
-      error: parent.querySelector(".photo-error"),
-      loading: parent.querySelector(".photo-loading"),
-      count: parent.querySelector(".photo-count"),
-      index: null,
-      finishSlide: null,
-      swipe: null,
-    };
+  const controls = document.querySelector("#gallery-controls").content;
+  bindFilmstrip(gallery.querySelector(".photo-carousel"), photos, controls, bindViewer(photos, controls));
+}
+
+function onSettled(image, done) {
+  if (image.complete) {
+    queueMicrotask(done);
+    return;
+  }
+  image.onload = image.onerror = () => {
+    image.onload = image.onerror = null;
+    done();
+  };
+}
+
+function requestImage(url, alt, priority) {
+  const image = new Image();
+  image.decoding = "async";
+  image.fetchPriority = priority;
+  image.draggable = false;
+  image.alt = alt;
+  image.src = url;
+  return image;
+}
+
+function bindArrowKeys(region, move) {
+  region.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const step = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
+    if (step && move(step) !== false) event.preventDefault();
   });
+}
 
-  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
-  let active = inline;
-  let index = 0;
-  let direction = 0;
+function bindFilmstrip(carousel, photos, controls, viewer) {
+  const strip = carousel.querySelector(".photo-strip");
+  const track = strip.querySelector(".photo-strip-track");
+  const first = track.querySelector("a");
+  const settled = [];
+  let requested = 1;
+  let rendered = 0;
   let pending = 0;
-  let original;
+  let updateArrows = () => {};
 
-  function onSettled(image, done) {
-    if (image.complete) {
-      queueMicrotask(done);
-      return;
-    }
-    image.onload = image.onerror = () => {
-      image.onload = image.onerror = null;
-      done();
+  if (photos.length > 1) {
+    const nav = carousel.appendChild(controls.querySelector(".photo-controls").cloneNode(true));
+    const previous = nav.querySelector("[data-prev]");
+    const next = nav.querySelector("[data-next]");
+    nav.querySelector(".photo-count").remove();
+    const limit = () => strip.scrollWidth - strip.clientWidth;
+
+    updateArrows = () => {
+      nav.hidden = limit() <= 0;
+      previous.setAttribute("aria-disabled", String(strip.scrollLeft <= 0));
+      next.setAttribute("aria-disabled", String(strip.scrollLeft >= limit()));
     };
-  }
-
-  function requestImage(url, alt, priority) {
-    const image = new Image();
-    image.decoding = "async";
-    image.fetchPriority = priority;
-    image.draggable = false;
-    image.alt = alt;
-    image.src = url;
-    return image;
-  }
-
-  const ready = (image) => image?.complete && image.naturalWidth > 0;
-
-  function showImage(view, image) {
-    const previous = view.frame.lastElementChild;
-    if (previous === image) return;
-    view.finishSlide?.();
-    const slide = direction && view.index !== index && ready(previous) && image
-      && !reducedMotion.matches && typeof image.animate === "function";
-    view.index = image ? index : null;
-    if (!slide) {
-      view.frame.replaceChildren(...(image ? [image] : []));
-      return;
+    function move(step) {
+      const at = strip.scrollLeft;
+      const target = Math.max(0, Math.min(at + step * strip.clientWidth * .7, limit()));
+      if (at === target) return false;
+      strip.scrollTo({ left: target, behavior: reducedMotion.matches ? "instant" : "smooth" });
+      return true;
     }
 
-    const shift = 100 * direction;
-    const still = { transform: "translateX(0)" };
-    const timing = { duration: 240, easing: "cubic-bezier(.22,.7,.22,1)", fill: "both" };
-    previous.setAttribute("aria-hidden", "true");
-    view.frame.append(image);
-    const leaving = previous.animate([still, { transform: `translateX(${-shift}%)` }], timing);
-    const entering = image.animate([{ transform: `translateX(${shift}%)` }, still], timing);
-    view.finishSlide = () => {
-      entering.onfinish = null;
-      entering.cancel();
-      leaving.cancel();
-      previous.remove();
-      previous.removeAttribute("aria-hidden");
-      view.finishSlide = null;
-    };
-    entering.onfinish = () => {
-      view.finishSlide();
-      if (view === active) paint();
-    };
+    previous.addEventListener("click", () => move(-1));
+    next.addEventListener("click", () => move(1));
+    bindArrowKeys(carousel, move);
+    bindFilmstripWheel(carousel, strip);
+    strip.addEventListener("scroll", updateArrows, { passive: true });
+    if (typeof ResizeObserver === "function") new ResizeObserver(updateArrows).observe(strip);
+    updateArrows();
   }
 
-  function paint() {
-    const view = active;
-    if (view.swipe) {
-      view.swipe.track.refresh();
-      return;
-    }
-    const preview = photos[index].image;
-    const full = view === fullscreen ? original : undefined;
-    const shown = ready(full) ? full : ready(preview) ? preview : null;
-    const selected = full ?? preview;
-    const failed = selected?.complete && !selected.naturalWidth;
-    if (shown) {
-      // Upgrade the same slide to its original after it has finished moving.
-      if (!view.finishSlide || view.index !== index) showImage(view, shown);
-    } else if (failed) {
-      showImage(view, null);
-    }
-    // While the next photo loads, leave the current one visible and tappable.
-    const shownIndex = view.frame.lastElementChild ? view.index ?? index : index;
-    if (view === inline) opener.setAttribute("href", photos[shownIndex].original);
-    view.loading.hidden = Boolean(shown || failed);
-    view.error.hidden = !failed;
-    if (failed) {
-      const copy = full ? "Фото в полном размере не загрузилось" : "Фото не загрузилось";
-      const label = view.error.querySelector("p");
-      if (label.textContent !== copy) label.textContent = copy;
-    }
-    const count = photos[shownIndex].label;
-    if (view.count.textContent !== count) view.count.textContent = count;
+  function prepareLink(link, index) {
+    if (!viewer) return;
+    link.setAttribute("aria-haspopup", "dialog");
+    link.setAttribute("aria-controls", viewer.id);
+    link.addEventListener("click", (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      event.preventDefault();
+      viewer.open(index, link);
+    });
   }
 
-  function keepPreview(photo, image) {
-    // Move the loaded image node rather than reassign a no-store URL on every swipe.
-    photo.image = image;
+  function render(index, image) {
+    if (index === 0 && image.naturalWidth) return;
+    const link = index === 0 ? first : document.createElement("a");
+    if (image.naturalWidth) {
+      link.append(image);
+    } else {
+      const note = document.createElement("span");
+      note.className = "photo-strip-unavailable";
+      note.textContent = "Фото не загрузилось";
+      link.replaceChildren(note);
+    }
+    if (index === 0) return;
+    link.className = "photo-strip-item";
+    link.href = photos[index].original;
+    link.setAttribute("aria-label", `Открыть ${photos[index].label.toLowerCase()} на весь экран`);
+    prepareLink(link, index);
+    track.append(link);
+  }
+
+  function watch(index, image) {
     pending += 1;
     onSettled(image, () => {
+      settled[index] = image;
       pending -= 1;
-      if (active.swipe || photo === photos[index]) paint();
+      // Add photos on the right only, so a late load cannot shift an existing seam.
+      while (settled[rendered]) {
+        render(rendered, settled[rendered]);
+        rendered += 1;
+      }
+      updateArrows();
       preload();
     });
   }
 
   function preload() {
-    const nearby = [index, loopedIndex(index, 1, photos.length), loopedIndex(index, -1, photos.length)];
-    while (pending < 3) {
-      const next = nearby.map((i) => photos[i]).find((photo) => !photo.image)
-        ?? photos.find((photo) => !photo.image);
-      if (!next) return;
-      keepPreview(next, requestImage(next.preview, next.label, next === photos[index] ? "high" : "low"));
+    while (pending < 3 && requested < photos.length) {
+      const index = requested++;
+      const photo = photos[index];
+      watch(index, requestImage(photo.preview, photo.label, "low"));
     }
   }
 
-  function forgetOriginal() {
+  prepareLink(first, 0);
+  watch(0, first.querySelector("img"));
+  preload();
+}
+
+function bindViewer(photos, controls) {
+  const dialog = document.querySelector("#photo-dialog");
+  if (typeof dialog.showModal !== "function") return null;
+  dialog.append(controls.cloneNode(true));
+  const frame = dialog.querySelector(".photo-frame");
+  const close = dialog.querySelector(".photo-close");
+  const error = dialog.querySelector(".photo-error");
+  const loading = dialog.querySelector(".photo-loading");
+  const count = dialog.querySelector(".photo-count");
+  const multiple = photos.length > 1;
+  dialog.querySelector(".photo-controls").hidden = !multiple;
+  error.querySelector("p").textContent = "Фото в полном размере не загрузилось";
+
+  let index = 0;
+  let opener;
+  let original;
+  let finishSlide;
+
+  function show(image, step) {
+    const previous = frame.lastElementChild;
+    finishSlide?.();
+    if (!step || !previous || reducedMotion.matches || typeof image.animate !== "function") {
+      frame.replaceChildren(image);
+      return;
+    }
+    const shift = 100 * step;
+    const still = { transform: "translateX(0)" };
+    const timing = { duration: 240, easing: "cubic-bezier(.22,.7,.22,1)", fill: "both" };
+    previous.setAttribute("aria-hidden", "true");
+    frame.append(image);
+    const leaving = previous.animate([still, { transform: `translateX(${-shift}%)` }], timing);
+    const entering = image.animate([{ transform: `translateX(${shift}%)` }, still], timing);
+    finishSlide = () => {
+      entering.onfinish = null;
+      entering.cancel();
+      leaving.cancel();
+      previous.remove();
+      finishSlide = null;
+    };
+    entering.onfinish = finishSlide;
+  }
+
+  function cancelOriginal() {
     if (!original) return;
     original.onload = original.onerror = null;
-    // Cancel an in-flight request, but let a displayed original slide out.
-    if (!original.isConnected) original.removeAttribute("src");
+    original.removeAttribute("src");
     original = undefined;
   }
 
-  function select(retry = false) {
+  function load(step = 0) {
     const photo = photos[index];
-    forgetOriginal();
-    if (active === fullscreen) {
-      const image = original = requestImage(photo.original, photo.label, "high");
-      onSettled(image, () => {
-        if (active === fullscreen && original === image) paint();
-      });
-    } else if (retry && photo.image?.complete && !photo.image.naturalWidth) {
-      photo.image = null;
-    }
-    preload();
-    paint();
-  }
-
-  function move(step) {
-    if (!multiple) return;
-    active.swipe?.track.finish();
-    index = loopedIndex(index, step, photos.length);
-    direction = step;
-    select();
-  }
-
-  function startSwipe(view) {
-    if (view !== active) return false;
-    view.swipe?.track.finish();
-    view.finishSlide?.();
-    const from = view.frame.lastElementChild ? view.index ?? index : index;
-    const track = createSwipeTrack(view.frame, (step) => {
-      const number = loopedIndex(from, step, photos.length);
-      const preview = photos[number].image;
-      if (ready(preview)) return preview;
-      return view === fullscreen && number === index && ready(original) ? original : null;
-    }, (step, image) => {
-      view.swipe = null;
-      if (step) view.index = image ? loopedIndex(from, step, photos.length) : null;
-      if (view === active) paint();
-    });
-    view.swipe = { from, track };
-    view.error.hidden = view.loading.hidden = true;
-    return true;
-  }
-
-  function snapSwipe(view, step) {
-    if (!view.swipe) return;
-    const { from, track } = view.swipe;
-    if (step) {
-      index = loopedIndex(from, step, photos.length);
-      direction = 0;
-      select(); // Only a committed swipe requests an original in the viewer.
-    }
-    track.snap(step, reducedMotion.matches);
-  }
-
-  function openFullscreen() {
-    if (active === fullscreen) return;
-    inline.swipe?.track.finish();
-    inline.finishSlide?.();
-    if (inline.frame.lastElementChild) index = inline.index ?? index;
-    direction = 0;
-    dialog.showModal();
-    active = fullscreen;
-    select();
-  }
-
-  inline.index = 0;
-  keepPreview(photos[0], inline.frame.querySelector("img"));
-  preload();
-  paint();
-  if (typeof dialog.showModal === "function") {
-    opener.setAttribute("aria-haspopup", "dialog");
-    opener.setAttribute("aria-controls", dialog.id);
-    opener.addEventListener("click", (event) => {
-      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-      event.preventDefault();
-      openFullscreen();
-    });
-  }
-  close.addEventListener("click", () => dialog.close());
-  dialog.addEventListener("close", () => {
-    active = inline;
-    fullscreen.swipe?.track.finish();
-    fullscreen.finishSlide?.();
-    fullscreen.frame.replaceChildren();
-    fullscreen.index = null;
-    forgetOriginal();
-    direction = 0;
-    paint();
-    opener.focus({ preventScroll: true });
-  });
-
-  for (const view of [inline, fullscreen]) {
-    view.parent.querySelector("[data-prev]").addEventListener("click", () => move(-1));
-    view.parent.querySelector("[data-next]").addEventListener("click", () => move(1));
-    view.error.querySelector("[data-retry]").addEventListener("click", () => {
-      (active === fullscreen ? close : opener).focus({ preventScroll: true });
-      select(true);
-    });
-    if (multiple) {
-      bindPhotoWheel(view.parent, move);
-      bindPhotoSwipe(view.stage, {
-        start: () => startSwipe(view),
-        drag: (distance) => view.swipe?.track.drag(distance),
-        snap: (step) => snapSwipe(view, step),
-      });
-      bindTouchTaps(view.parent);
-    }
-    view.parent.addEventListener("keydown", (event) => {
-      if (!multiple || event.altKey || event.ctrlKey || event.metaKey) return;
-      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-        event.preventDefault();
-        move(event.key === "ArrowLeft" ? -1 : 1);
+    cancelOriginal();
+    loading.hidden = false;
+    error.hidden = true;
+    const image = original = requestImage(photo.original, photo.label, "high");
+    onSettled(image, () => {
+      if (!dialog.open || image !== original) return;
+      original = undefined;
+      loading.hidden = true;
+      if (image.naturalWidth) {
+        show(image, step);
+        count.textContent = photo.label;
+      } else {
+        error.hidden = false;
       }
     });
   }
+
+  function move(step) {
+    if (!dialog.open) return;
+    index = loopedIndex(index, step, photos.length);
+    load(step);
+  }
+
+  close.addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => {
+    if (dialog.open) return;
+    cancelOriginal();
+    finishSlide?.();
+    frame.replaceChildren();
+    opener.focus({ preventScroll: true });
+  });
+  error.querySelector("[data-retry]").addEventListener("click", () => {
+    close.focus({ preventScroll: true });
+    load();
+  });
+  if (multiple) {
+    dialog.querySelector("[data-prev]").addEventListener("click", () => move(-1));
+    dialog.querySelector("[data-next]").addEventListener("click", () => move(1));
+    bindArrowKeys(dialog, move);
+    bindPhotoWheel(dialog, move);
+    bindPhotoSwipe(dialog.querySelector("[data-swipe]"), {
+      start: () => dialog.open,
+      snap: (step) => { if (step) move(step); },
+    });
+    bindTouchTaps(dialog);
+  }
+
+  return {
+    id: dialog.id,
+    open(photoIndex, link) {
+      if (dialog.open) return;
+      finishSlide?.();
+      frame.replaceChildren();
+      count.textContent = "";
+      index = photoIndex;
+      opener = link;
+      dialog.showModal();
+      load();
+    },
+  };
 }
 
 function bindTouchTaps(container) {
@@ -282,7 +263,7 @@ function bindTouchTaps(container) {
     && Math.hypot(touch.clientX - start.x, touch.clientY - start.y) <= 10;
 
   container.addEventListener("touchstart", (event) => {
-    const control = event.target.closest("a.product-media, button");
+    const control = event.target.closest("button");
     const touch = event.touches[0];
     tap = control && event.touches.length === 1
       ? { control, id: touch.identifier, x: touch.clientX, y: touch.clientY, at: event.timeStamp }

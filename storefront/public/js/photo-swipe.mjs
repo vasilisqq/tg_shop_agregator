@@ -9,6 +9,21 @@ export function swipeStep(distance, elapsed, width) {
   return travel >= threshold || flick ? (distance < 0 ? 1 : -1) : 0;
 }
 
+export function bindFilmstripWheel(region, strip) {
+  region.addEventListener("wheel", (event) => {
+    if (!event.cancelable || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+    const { deltaMode, deltaX, deltaY } = event;
+    const delta = Math.abs(deltaY) >= Math.abs(deltaX) ? deltaY : deltaX;
+    if (!delta) return;
+    const unit = deltaMode === 1 ? 16 : deltaMode === 2 ? strip.clientWidth : 1;
+    const at = strip.scrollLeft;
+    const target = Math.max(0, Math.min(at + delta * unit, strip.scrollWidth - strip.clientWidth));
+    if (target === at) return;
+    event.preventDefault();
+    strip.scrollLeft = target;
+  }, { passive: false });
+}
+
 export function bindPhotoWheel(region, move) {
   const threshold = 32;
   const pause = 160;
@@ -73,7 +88,7 @@ export function bindPhotoSwipe(stage, { start, drag, snap }) {
       if (!start()) { press = null; return; }
       press.dragging = swiped = true;
     }
-    drag(dx);
+    drag?.(dx);
   });
   stage.addEventListener("pointerup", (event) => {
     if (press?.id !== event.pointerId) return;
@@ -81,7 +96,7 @@ export function bindPhotoSwipe(stage, { start, drag, snap }) {
     press = null;
     if (!start.dragging) return;
     const dx = event.clientX - start.x;
-    drag(dx);
+    drag?.(dx);
     snap(swipeStep(dx, event.timeStamp - start.at, start.width));
   });
   for (const name of ["pointercancel", "lostpointercapture"]) {
@@ -93,79 +108,4 @@ export function bindPhotoSwipe(stage, { start, drag, snap }) {
       event.stopImmediatePropagation();
     }
   }, true);
-}
-
-const shift = (distance) => `translate3d(${distance}px, 0, 0)`;
-
-export function createSwipeTrack(frame, neighborAt, onFinish) {
-  const center = frame.lastElementChild;
-  const width = frame.getBoundingClientRect().width;
-  const track = frame.ownerDocument.createElement("span");
-  track.className = "photo-swipe-track";
-  if (center) track.append(center);
-  frame.append(track);
-
-  let neighbor = null;
-  let side = 0;
-  let offset = 0;
-  let step = 0;
-  let motion;
-  let finished = false;
-
-  function resetNeighbor() {
-    neighbor?.style.removeProperty("transform");
-    neighbor?.removeAttribute("aria-hidden");
-  }
-
-  function refresh() {
-    if (!side) return;
-    const next = neighborAt(side);
-    if (next !== neighbor) {
-      resetNeighbor();
-      neighbor?.remove();
-      neighbor = next;
-      if (neighbor) {
-        neighbor.setAttribute("aria-hidden", "true");
-        track.append(neighbor);
-      }
-    }
-    // With two photos the same node can sit on either side, even mid-drag.
-    if (neighbor) neighbor.style.transform = `translateX(${side * 100}%)`;
-  }
-
-  function finish() {
-    if (finished) return;
-    finished = true;
-    if (motion) {
-      motion.onfinish = null;
-      motion.cancel();
-    }
-    resetNeighbor();
-    const shown = step ? neighbor : center;
-    frame.replaceChildren(...(shown ? [shown] : []));
-    onFinish(step, shown);
-  }
-
-  return {
-    refresh,
-    finish,
-    drag(distance) {
-      offset = Math.max(-width, Math.min(width, distance));
-      if (offset) side = offset < 0 ? 1 : -1;
-      refresh();
-      track.style.transform = shift(offset);
-    },
-    snap(selection, reducedMotion) {
-      step = selection;
-      const target = -step * width;
-      if (reducedMotion || Math.abs(offset - target) < 1 || typeof track.animate !== "function") {
-        finish();
-        return;
-      }
-      motion = track.animate([{ transform: shift(offset) }, { transform: shift(target) }], {
-        duration: 210, easing: "cubic-bezier(.2,.7,.22,1)", fill: "forwards",
-      });
-      motion.onfinish = finish;
-    },
-  };
 }

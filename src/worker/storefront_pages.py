@@ -23,14 +23,16 @@ def _gallery(photos: list[str]) -> str:
         return '<div class="product-media photo-placeholder">Нет фото</div>'
     first = escape(photos[0])
     entries = "".join(f'<span data-preview="{escape(url)}"></span>' for url in photos)
+    single = " data-single" if len(photos) == 1 else ""
     return (
         '<figure class="product-gallery" id="product-gallery" aria-label="Фотографии товара">'
         '<div class="photo-carousel">'
-        f'<a class="product-media" data-swipe href="{first}?size=original" '
-        'aria-label="Открыть фото на весь экран">'
-        '<span class="photo-frame"><img decoding="async" fetchpriority="high" draggable="false" '
-        f'src="{first}" alt="Фото 1 из {len(photos)}"></span></a>'
-        f"</div><template>{entries}</template></figure>"
+        f'<div class="product-media photo-strip"{single}><div class="photo-strip-track">'
+        f'<a class="photo-strip-item" href="{first}?size=original" '
+        f'aria-label="Открыть фото 1 из {len(photos)} на весь экран">'
+        '<img decoding="async" fetchpriority="high" draggable="false" '
+        f'src="{first}" alt="Фото 1 из {len(photos)}"></a>'
+        f"</div></div></div><template>{entries}</template></figure>"
     )
 
 

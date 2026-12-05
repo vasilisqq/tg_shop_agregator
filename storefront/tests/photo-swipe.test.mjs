@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { bindPhotoSwipe, bindPhotoWheel, loopedIndex, swipeStep } from "../public/js/photo-swipe.mjs";
+import { bindFilmstripWheel, bindPhotoSwipe, bindPhotoWheel, loopedIndex, swipeStep } from "../public/js/photo-swipe.mjs";
 
 test("photo navigation wraps both ways, including with only two shots", () => {
   assert.equal(loopedIndex(0, -1, 3), 2);
@@ -17,10 +17,10 @@ test("the swipe threshold adapts to the gallery width and accepts quick flicks",
   assert.equal(swipeStep(-25, 30, 300), 0);
 });
 
-function wheel() {
+function wheel(bind = (region, move) => bindPhotoWheel(region, move)) {
   const region = new EventTarget();
   const steps = [];
-  bindPhotoWheel(region, (step) => steps.push(step));
+  bind(region, (step) => steps.push(step));
   return {
     steps,
     leave: () => region.dispatchEvent(new Event("pointerleave")),
@@ -32,6 +32,35 @@ function wheel() {
     },
   };
 }
+
+test("the filmstrip follows every wheel delta without rounding to a photo", () => {
+  const strip = { clientWidth: 320, scrollWidth: 640, scrollLeft: 0 };
+  const { scroll } = wheel((region) => bindFilmstripWheel(region, strip));
+  assert.equal(scroll(0, 13), false);
+  assert.equal(strip.scrollLeft, 13);
+  assert.equal(scroll(20, 17), false);
+  assert.equal(strip.scrollLeft, 30);
+  assert.equal(scroll(40, 2, { deltaX: -12 }), false);
+  assert.equal(strip.scrollLeft, 18);
+  assert.equal(scroll(60, 1, { deltaMode: 1 }), false);
+  assert.equal(strip.scrollLeft, 34);
+});
+
+test("filmstrip wheel input does not trap zoom, single photos, or scrolling past an edge", () => {
+  const strip = { clientWidth: 320, scrollWidth: 550, scrollLeft: 0 };
+  const { scroll } = wheel((region) => bindFilmstripWheel(region, strip));
+  assert.equal(scroll(0, -30), true);
+  assert.equal(scroll(20, 80, { ctrlKey: true }), true);
+  assert.equal(strip.scrollLeft, 0);
+  assert.equal(scroll(40, 1, { deltaMode: 2 }), false);
+  assert.equal(strip.scrollLeft, 230);
+  assert.equal(scroll(60, 100), true);
+  assert.equal(scroll(80, -100), false);
+  assert.equal(strip.scrollLeft, 130);
+  strip.scrollLeft = 0;
+  strip.scrollWidth = strip.clientWidth;
+  assert.equal(scroll(100, 80), true);
+});
 
 test("a trackpad burst accumulates small deltas and ignores momentum after one photo", () => {
   const { steps, scroll } = wheel();
