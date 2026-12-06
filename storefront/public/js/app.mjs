@@ -102,12 +102,10 @@ function renderControls() {
   if (search.value !== state.q) search.value = state.q;
   for (const option of sortControl.querySelectorAll('input[name="sort"]')) option.checked = option.value === state.sort;
   byId("search-clear").hidden = !state.q;
-  byId("search-shortcut").hidden = Boolean(state.q);
+  // byId("search-shortcut").hidden = Boolean(state.q);
   const details = activeDetails();
-  const number = byId("filter-number");
   const summary = byId("filter-summary");
-  filterReset.hidden = number.hidden = summary.hidden = details.length === 0;
-  setText(number, String(details.length));
+  filterReset.hidden = summary.hidden = details.length === 0;
   setText(summary, details.join(" · "));
 }
 
@@ -348,13 +346,6 @@ byId("back-to-top").addEventListener("click", (event) => {
 window.addEventListener("popstate", () => {
   const next = readState(new URLSearchParams(location.search));
   changeFilters(next);
-});
-
-document.addEventListener("keydown", (event) => {
-  if (event.key !== "/" || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
-  if (filterDialog.open || event.target.closest("input:not([type=radio]), textarea, [contenteditable]")) return;
-  event.preventDefault();
-  search.focus();
 });
 
 function setChoices(field, choices, value) {

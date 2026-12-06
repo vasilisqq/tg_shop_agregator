@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#151514">
   <meta name="description" content="Каталог одежды, обуви и аксессуаров.">
-  <title>Каталог вещей</title>
+  <title>Каталог</title>
   <link rel="icon" href="/assets/catalog.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
   <link rel="modulepreload" href="/js/catalog.mjs">
@@ -40,7 +40,6 @@
   <a class="skip-link" id="catalog-skip" href="#catalog" hidden>К каталогу</a>
   <main class="shell">
     <section class="catalog" id="catalog" aria-labelledby="catalog-title" tabindex="-1">
-      <h1 class="visually-hidden" id="catalog-title">Каталог</h1>
       <div class="catalog-startup" id="startup">
         <div class="startup-scene" aria-hidden="true">
           <div class="startup-stack">
@@ -80,22 +79,16 @@
           <div class="search-tools">
             <div class="search" role="search" aria-label="Поиск по каталогу">
               <svg class="icon" aria-hidden="true"><use href="#search-icon"/></svg>
-              <label class="visually-hidden" for="search">Бренд, название или размер</label>
-              <input id="search" type="search" placeholder="Поиск по вещам" maxlength="100" autocomplete="off" aria-controls="items" aria-keyshortcuts="/">
-              <kbd id="search-shortcut" aria-hidden="true">/</kbd>
+              <!-- <label class="visually-hidden" for="search">Бренд, название или размер</label> -->
+              <input id="search" type="search" placeholder="Поиск" maxlength="100" autocomplete="off" aria-label="Поиск по каталогу" aria-controls="items">
+              <!-- <kbd id="search-shortcut" aria-hidden="true">/</kbd> -->
               <button class="icon-button search-clear" id="search-clear" type="button" aria-label="Очистить поиск" hidden>
                 <svg class="icon" aria-hidden="true"><use href="#close-icon"/></svg>
               </button>
             </div>
-            <div class="filter-tools">
-              <button class="button filter-button" id="filter-button" type="button" aria-haspopup="dialog" aria-controls="filter-dialog">
-                <svg class="icon" aria-hidden="true"><use href="#sliders"/></svg>
-                Фильтры <span class="filter-number" id="filter-number" hidden></span>
-              </button>
-              <button class="icon-button filter-reset" id="filter-reset" type="button" aria-label="Сбросить фильтры" title="Сбросить фильтры" hidden>
-                <svg class="icon" aria-hidden="true"><use href="#close-icon"/></svg>
-              </button>
-            </div>
+            <button class="filter-button" id="filter-button" type="button" aria-label="Фильтры" aria-haspopup="dialog" aria-controls="filter-dialog">
+              <svg class="icon" aria-hidden="true"><use href="#sliders"/></svg>
+            </button>
           </div>
           <fieldset class="sort-control" id="sort-control" aria-controls="items" aria-describedby="price-sort-hint">
             <legend class="visually-hidden">Сортировка</legend>
@@ -116,7 +109,12 @@
             </div>
           </fieldset>
         </div>
-        <p class="filter-summary" id="filter-summary" hidden></p>
+        <div class="catalog-refinements">
+          <p class="filter-summary" id="filter-summary" hidden></p>
+          <button class="icon-button filter-reset" id="filter-reset" type="button" aria-label="Сбросить фильтры" title="Сбросить фильтры" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#close-icon"/></svg>
+          </button>
+        </div>
         <p class="visually-hidden" id="result-count" role="status"></p>
         <div class="grid" id="items"></div>
         <p class="catalog-loading" id="loading" hidden>Загружаем товары…</p>
