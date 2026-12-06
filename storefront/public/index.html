@@ -99,9 +99,14 @@
                 <svg class="icon" aria-hidden="true"><use href="#close-icon"/></svg>
               </button>
             </div>
-            <button class="filter-button" id="filter-button" type="button" aria-label="Фильтры" aria-haspopup="dialog" aria-controls="filter-dialog">
-              <svg class="icon" aria-hidden="true"><use href="#sliders"/></svg>
-            </button>
+            <div class="filter-tools">
+              <button class="filter-button" id="filter-button" type="button" aria-label="Фильтры" aria-haspopup="dialog" aria-controls="filter-dialog">
+                <svg class="icon" aria-hidden="true"><use href="#sliders"/></svg>
+              </button>
+              <button class="icon-button filter-reset" id="filter-reset" type="button" aria-label="Сбросить фильтры" title="Сбросить фильтры" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#close-icon"/></svg>
+              </button>
+            </div>
           </div>
           <fieldset class="sort-control" id="sort-control" aria-controls="items" aria-describedby="price-sort-hint">
             <legend class="visually-hidden">Сортировка</legend>
@@ -122,12 +127,7 @@
             </div>
           </fieldset>
         </div>
-        <div class="catalog-refinements">
-          <p class="filter-summary" id="filter-summary" hidden></p>
-          <button class="icon-button filter-reset" id="filter-reset" type="button" aria-label="Сбросить фильтры" title="Сбросить фильтры" hidden>
-            <svg class="icon" aria-hidden="true"><use href="#close-icon"/></svg>
-          </button>
-        </div>
+        <p class="filter-summary" id="filter-summary" hidden></p>
         <p class="visually-hidden" id="result-count" role="status"></p>
         <div class="grid" id="items"></div>
         <p class="catalog-loading" id="loading" hidden>Загружаем товары…</p>

@@ -372,13 +372,28 @@ img { display: block; max-width: 100%; }
 }
 
 .icon-button:hover { border-color: var(--dim); background: var(--hover); }
-.search-clear, .search-clear:hover, .filter-reset, .filter-reset:hover { border: 0; background: none; }
+.search-clear, .search-clear:hover { border: 0; background: none; }
 .search-clear { color: var(--muted); }
-.search-clear:focus-visible, .filter-button:focus-visible, .filter-reset:focus-visible { outline-offset: -4px; }
+.search-clear:focus-visible, .filter-button:focus-visible { outline-offset: -4px; }
 .search-clear .icon { width: 17px; height: 17px; }
 
+.filter-tools { position: relative; flex: none; }
 .filter-button { border: 0; background: none; color: var(--dim); }
-.filter-reset { color: #ff8585; }
+.filter-reset {
+  position: absolute;
+  z-index: 1;
+  inset-block-start: -8px;
+  inset-inline-end: -8px;
+  width: 28px;
+  height: 28px;
+  border: 2px solid var(--bg);
+  border-radius: 50%;
+  background: #391e22;
+  color: #ff8585;
+}
+
+.filter-reset:hover { border-color: var(--bg); background: #54272d; }
+.filter-reset:focus-visible { outline-offset: 1px; }
 .filter-reset .icon { width: 16px; height: 16px; stroke-width: 2.2; }
 
 @media (hover: hover) {
@@ -388,15 +403,8 @@ img { display: block; max-width: 100%; }
   .filter-reset:hover { color: #ffb0b0; }
 }
 
-.catalog-refinements:has(.filter-summary:not([hidden])) {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  margin-block: -12px 6px;
-}
-
 .filter-summary {
-  min-width: 0;
+  margin-block: -6px 14px;
   padding-inline-start: 9px;
   border-inline-start: 2px solid var(--control-line);
   overflow-wrap: anywhere;
