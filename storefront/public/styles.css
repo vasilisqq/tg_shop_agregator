@@ -543,7 +543,21 @@ img { display: block; max-width: 100%; }
 .empty-state p, .fallback { color: var(--muted); }
 .empty-state .button { margin-top: 7px; }
 .fallback { margin-top: 16px; }
-.catalog-loading { padding: clamp(30px, 6vw, 68px) 0; color: var(--muted); text-align: center; }
+.catalog-loading { display: grid; justify-items: center; padding-block: clamp(30px, 6vw, 68px); }
+.catalog-loading::before {
+  content: "";
+  width: 26px;
+  height: 26px;
+  border: 2px solid var(--line);
+  border-top-color: var(--muted);
+  border-radius: 50%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .catalog-loading::before { animation: catalog-spin .8s linear infinite; }
+  @keyframes catalog-spin { to { transform: rotate(1turn); } }
+}
+
 .feed-end { min-block-size: 1px; overflow-anchor: none; }
 .feed-message { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 12px; padding: 24px 0 0; color: var(--muted); text-align: center; }
 
