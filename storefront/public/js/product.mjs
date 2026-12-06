@@ -4,6 +4,7 @@ import { bindFilmstripScroll, bindPhotoSwipe, bindPhotoWheel, loopedIndex } from
 const PREVIEW_STARTUP_BUDGET = 1200;
 const PREVIEW_SLOTS = 3;
 const PHOTO_TIMEOUT = 20_000;
+const BOX_OPEN_DURATION = 540;
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const gallery = document.querySelector("#product-gallery");
 if (gallery) void startProduct(gallery);
@@ -13,11 +14,31 @@ async function startProduct(gallery) {
   let album;
   try {
     album = bindGallery(gallery);
+    openStartupBox(startup);
     await waitUpTo(album.lead, PREVIEW_STARTUP_BUDGET);
   } finally {
     startup.hidden = true;
   }
   album.viewer?.startPreload();
+}
+
+function openStartupBox(startup) {
+  const lid = startup.querySelector("[data-box-lid]");
+  if (!lid || reducedMotion.matches) return;
+
+  let start;
+  function draw(now) {
+    if (startup.hidden || reducedMotion.matches) return;
+    start ??= now;
+    const progress = Math.min((now - start) / BOX_OPEN_DURATION, 1);
+    const angle = (48 - 138 * (1 - progress) ** 3) * Math.PI / 180;
+    // Project the two moving corners around the fixed SVG hinge: (60, 68) to (211, 75).
+    const x = -7 * Math.cos(angle) + 51 * Math.sin(angle);
+    const y = -92 * Math.cos(angle) - 34 * Math.sin(angle);
+    lid.setAttribute("d", `M${(60 + x).toFixed(2)} ${(68 + y).toFixed(2)} ${(211 + x).toFixed(2)} ${(75 + y).toFixed(2)} 211 75 60 68Z`);
+    if (progress < 1) requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
 }
 
 function bindGallery(gallery) {

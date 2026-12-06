@@ -16,15 +16,28 @@
 <body id="top">
   <div class="product-startup" id="product-startup" hidden>
     <div class="startup-scene" aria-hidden="true">
-      <div class="lot-objects">
-        <div class="lot-box-face lot-box-floor"></div>
-        <div class="lot-box-face lot-box-back"></div>
-        <div class="lot-box-face lot-box-side lot-box-left"></div>
-        <div class="lot-box-face lot-box-side lot-box-right"></div>
-        <div class="lot-box-face lot-box-front"></div>
-        <div class="lot-box-face lot-box-lid"></div>
-        <div class="lot-tag"></div>
-      </div>
+      <svg class="lot-art" viewBox="0 -36 250 284" fill="none" focusable="false">
+        <defs>
+          <linearGradient id="lot-wall" x2=".7" y2="1"><stop stop-color="#615c51"/><stop offset="1" stop-color="#302d27"/></linearGradient>
+          <linearGradient id="lot-side" x2=".5" y2="1"><stop stop-color="#554f44"/><stop offset="1" stop-color="#2e2b26"/></linearGradient>
+          <linearGradient id="lot-lid" x2=".7" y2="1"><stop stop-color="#777063"/><stop offset="1" stop-color="#3b3730"/></linearGradient>
+          <linearGradient id="lot-tag" x2=".8" y2="1"><stop stop-color="#90897b"/><stop offset="1" stop-color="#48443b"/></linearGradient>
+        </defs>
+        <g stroke="#8e8574" stroke-linejoin="round">
+          <path d="M19 168 170 175 221 141 70 134Z" fill="#39352e"/>
+          <path d="M60 68 211 75 221 141 70 134Z" fill="url(#lot-side) #444038"/>
+          <path d="M9 102 60 68 70 134 19 168Z" fill="url(#lot-side) #444038"/>
+          <path data-box-lid d="M9 102 160 109 211 75 60 68Z" fill="url(#lot-lid) #595348"/>
+          <path d="M160 109 211 75 221 141 170 175Z" fill="url(#lot-side) #444038"/>
+          <path d="M9 102 160 109 170 175 19 168Z" fill="url(#lot-wall) #444038"/>
+        </g>
+        <path d="M23 115 146 121" stroke="#c2b59b" stroke-opacity=".36"/>
+        <g transform="translate(116 94) rotate(11 25 35)">
+          <path d="M11 .5h28l10.5 14V65a4.5 4.5 0 0 1-4.5 4.5H5A4.5 4.5 0 0 1 .5 65V14.5Z" fill="url(#lot-tag) #625c50" stroke="#b6aa94" stroke-opacity=".63"/>
+          <circle cx="25" cy="14" r="4" fill="#292721" stroke="#a59c89"/>
+          <path d="M10 43h30m-30 11h30" stroke="#c2b59b" stroke-opacity=".5"/>
+        </g>
+      </svg>
     </div>
     <div class="startup-track" role="progressbar" aria-label="Загрузка карточки"></div>
   </div>

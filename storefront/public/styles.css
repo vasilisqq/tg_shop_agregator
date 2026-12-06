@@ -147,11 +147,12 @@ img { display: block; max-width: 100%; }
   place-items: center;
   width: min(100%, 420px);
   height: clamp(166px, 36vh, 306px);
-  perspective: 780px;
   background: radial-gradient(ellipse at 52% 46%, #514b3c50, transparent 66%);
 }
 
-.startup-scene::before {
+.catalog-startup .startup-scene { perspective: 780px; }
+
+.catalog-startup .startup-scene::before {
   content: "";
   position: absolute;
   inset: auto 15% 0;
@@ -235,85 +236,8 @@ img { display: block; max-width: 100%; }
 
 .startup-print { display: block; width: 100%; }
 
-.lot-objects {
-  --box-width: clamp(106px, min(41vw, 36vh), 174px);
-  --box-depth: calc(var(--box-width) * .62);
-  --half-depth: calc(var(--box-depth) / 2);
-  position: relative;
-  width: var(--box-width);
-  aspect-ratio: 5 / 2;
-  transform: translate(-10%, 12%) rotateX(-24deg) rotateY(-25deg) rotateZ(-8deg);
-  transform-style: preserve-3d;
-}
-
-.lot-box-face {
-  position: absolute;
-  border: 1px solid #a49b8570;
-  border-block-start-color: #c6b99d94;
-}
-
-.lot-box-front {
-  inset: 0;
-  background: linear-gradient(145deg, #615c51, #3b3832 49%, #292724);
-  transform: translateZ(var(--half-depth));
-}
-
-.lot-box-back {
-  inset: 0;
-  background: linear-gradient(165deg, #4e4a40, #242320);
-  transform: translateZ(calc(-1 * var(--half-depth)));
-}
-
-.lot-box-side { inset-block: 0; width: var(--box-depth); background: linear-gradient(120deg, #554f44, #282622); }
-.lot-box-left { left: 0; transform-origin: left; transform: translateZ(var(--half-depth)) rotateY(90deg); }
-.lot-box-right { right: 0; transform-origin: right; transform: translateZ(var(--half-depth)) rotateY(-90deg); }
-.lot-box-floor {
-  inset: auto 0 0;
-  height: var(--box-depth);
-  background: linear-gradient(125deg, #36332d, #24231f);
-  transform-origin: bottom;
-  transform: translateZ(var(--half-depth)) rotateX(90deg);
-}
-
-.lot-box-lid {
-  inset: auto 0 100%;
-  height: var(--box-depth);
-  border-radius: 6px 6px 0 0;
-  background: linear-gradient(140deg, #777063, #444038 59%, #302d27);
-  transform-origin: bottom;
-  transform: translateZ(calc(-1 * var(--half-depth))) rotateX(48deg);
-}
-
-.lot-box-front::after, .lot-box-lid::after {
-  content: "";
-  position: absolute;
-  inset: 18% 9% 18%;
-  border-block-start: 1px solid #c2b59b40;
-}
-
-.lot-tag {
-  position: absolute;
-  inset: -38% auto auto 77%;
-  width: 32%;
-  aspect-ratio: 5 / 7;
-  border: 1px solid #b6aa94a0;
-  border-radius: 5px;
-  clip-path: polygon(22% 0, 78% 0, 100% 21%, 100% 100%, 0 100%, 0 21%);
-  background: linear-gradient(152deg, #90897b, #605b50 49%, #39362f);
-  transform: translateZ(calc(var(--half-depth) * 1.48)) rotateY(12deg) rotateZ(15deg);
-}
-
-.lot-tag::before, .lot-tag::after { content: ""; position: absolute; }
-.lot-tag::before {
-  inset: 13% auto auto 42%;
-  width: 16%;
-  aspect-ratio: 1;
-  border: 1px solid #a59c89;
-  border-radius: 50%;
-  background: #211f1c;
-}
-
-.lot-tag::after { inset: 61% 20% 23%; border-block: 1px solid #c2b59b80; }
+/* The box is painted in one SVG, without separate 3D planes or a shadow layer. */
+.lot-art { display: block; width: clamp(142px, min(58vw, 47vh), 244px); max-width: 100%; height: 100%; }
 
 .startup-track {
   width: min(52%, 164px);
@@ -337,9 +261,8 @@ img { display: block; max-width: 100%; }
 @media (prefers-reduced-motion: no-preference) {
   .startup-stack { animation: startup-float 4.4s ease-in-out infinite; }
   .startup-plate { animation: startup-unfold .7s cubic-bezier(.16, .7, .25, 1) var(--unfold-delay) backwards; }
-  .lot-objects { animation: lot-float 4.4s ease-in-out infinite; }
-  .lot-box-lid { animation: lot-open .72s cubic-bezier(.16, .7, .25, 1); }
   .startup-track::before { animation: startup-scan 1.05s ease-in-out infinite alternate; }
+  .product-startup:not(.product-preview-startup) .startup-track::before { animation-name: product-wait; transform: translateX(0); }
   #catalog-ui:not([hidden]) { animation: catalog-arrive .24s ease-out; }
 
   @keyframes startup-float {
@@ -348,12 +271,7 @@ img { display: block; max-width: 100%; }
   @keyframes startup-unfold {
     from { transform: translate3d(0, 4%, calc(var(--plate-z) / 3)) rotateZ(0); }
   }
-  @keyframes lot-float {
-    50% { transform: translate(-10%, 5%) rotateX(-30deg) rotateY(13deg) rotateZ(-2deg); }
-  }
-  @keyframes lot-open {
-    from { transform: translateZ(calc(-1 * var(--half-depth))) rotateX(-90deg); }
-  }
+  @keyframes product-wait { to { opacity: .55; } }
   @keyframes startup-scan {
     from { transform: translateX(0); }
     to { transform: translateX(150%); }
