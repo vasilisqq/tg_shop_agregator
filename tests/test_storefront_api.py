@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+from html import escape
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -9,8 +10,10 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
 from worker.repositories.storefront_repo import _detail_text
+from worker.schemas.storefront import StorefrontCard, StorefrontDetail
 from worker.settings import StorefrontDatabaseSettings, StorefrontStorageSettings
 from worker.storefront import _PhotoLoader, app
+from worker.storefront_pages import render_product
 
 pytestmark = pytest.mark.asyncio
 
@@ -35,6 +38,40 @@ async def test_public_detail_omits_contact_and_link_text(value):
     assert _detail_text(value, seller, 2000) is None
     clean = "Хлопок с подкладкой.\nСостояние 8.5/10."
     assert _detail_text(clean, seller, 2000) == clean
+
+
+@pytest.mark.parametrize(
+    ("measures", "is_short"),
+    [
+        ("42 × 28 × 14 см", True),
+        ("Плечи 47 см\nДлина 64 см", False),
+        ("Плечи 47 см, длина 64 см, полуобхват груди 54 см, рукав 60 см", False),
+    ],
+)
+async def test_product_page_keeps_long_details_below_the_overview(measures, is_short):
+    detail = StorefrontDetail(
+        card=StorefrontCard(
+            id=uuid4(), brand=None, category=None, price="2 900 ₽", price_change=None,
+            size=["M"], sales=[], cover=None,
+        ),
+        name="Свитер",
+        description="Шерсть & хлопок.\n\nВторой абзац.",
+        measures=measures,
+        photos=[],
+        can_contact=False,
+        can_open_source=False,
+    )
+    markup = render_product({}, detail)
+    first, notes = markup.split('<div class="product-details">')
+    assert '<div class="product-overview">' in first
+    assert "<h1>Свитер</h1>" in first and "<li>M</li>" in first
+    assert "<h2>Описание</h2>" not in first
+    assert markup.count("<h2>Замеры</h2>") == 1
+    assert f"<h2>Замеры</h2><p>{escape(measures)}</p>" in (first if is_short else notes)
+    assert "<h2>Описание</h2><p>Шерсть &amp; хлопок.\n\nВторой абзац.</p>" in notes
+    assert '<div class="product-details">' not in render_product(
+        {}, detail.model_copy(update={"description": None, "measures": measures if is_short else None})
+    )
 
 
 async def test_storefront_serves_only_public_routes_and_assets(monkeypatch):

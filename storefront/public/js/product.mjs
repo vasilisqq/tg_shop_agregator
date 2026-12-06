@@ -132,6 +132,7 @@ function bindFilmstrip(carousel, photos, controls, viewer) {
   let updateArrows = () => {};
 
   if (scrolling) {
+    strip.dataset.uniformHeight = "";
     const nav = carousel.appendChild(controls.querySelector(".photo-controls").cloneNode(true));
     const previous = nav.querySelector("[data-prev]");
     const next = nav.querySelector("[data-next]");

@@ -11,6 +11,7 @@ from worker.schemas.storefront import TELEGRAM_ROUTE, StorefrontDetail
 
 ASSETS = Path(__file__).resolve().parents[2] / "storefront" / "public"
 _FILTERS = ("q", "category", "brand", "size", "min", "max", "sort")
+_SHORT_MEASURE_LIMIT = 48
 
 
 @cache
@@ -85,29 +86,33 @@ def _product_content(detail: StorefrontDetail) -> tuple[str, str]:
     )
     sizes = "".join(f"<li>{escape(size)}</li>" for size in card.size)
     size_row = (
-        f'<div><h2>Размеры</h2><ul class="product-sizes" role="list">{sizes}</ul></div>'
+        f'<div class="product-size-group"><h2>Размеры</h2>'
+        f'<ul class="product-sizes" role="list">{sizes}</ul></div>'
         if sizes
         else ""
     )
-    measures = (
-        f"<div><h2>Замеры</h2><p>{escape(detail.measures)}</p></div>"
-        if detail.measures
-        else ""
-    )
+    short_measures = long_measures = ""
+    if measure_text := detail.measures:
+        row = f'<div class="product-measures"><h2>Замеры</h2><p>{escape(measure_text)}</p></div>'
+        if len(measure_text) <= _SHORT_MEASURE_LIMIT and measure_text.splitlines() == [measure_text]:
+            short_measures = row
+        else:
+            long_measures = row
     description = (
         f'<div class="product-description"><h2>Описание</h2><p>{escape(detail.description)}</p></div>'
         if detail.description
         else ""
     )
-    specs = (
-        f'<div class="product-specs">{size_row}{measures}{description}</div>'
-        if size_row or measures or description
+    details = (
+        f'<div class="product-details">{long_measures}{description}</div>'
+        if long_measures or description
         else ""
     )
     return title, (
-        f'<article class="product-layout">{_gallery(detail.photos)}'
+        f'<article class="product-layout"><div class="product-overview">{_gallery(detail.photos)}'
         f'<div class="product-info">{category}<h1>{escape(title)}</h1>{brand}'
-        f'<p class="product-price">{price}</p>{change}{sales}{links}{specs}</div></article>'
+        f'<p class="product-price">{price}</p>{change}{sales}{links}{size_row}{short_measures}</div></div>'
+        f"{details}</article>"
     )
 
 
