@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 from worker.schemas.storefront import TELEGRAM_ROUTE, StorefrontDetail
 
 ASSETS = Path(__file__).resolve().parents[2] / "storefront" / "public"
-_FILTERS = ("q", "category", "brand", "size", "min", "max", "sort")
+_FILTERS = ("q", "category", "brand", "unbranded", "size", "min", "max", "sort")
 _SHORT_MEASURE_LIMIT = 48
 
 

@@ -5,6 +5,7 @@ export const PAGE_SIZE = 12;
 export const DEFAULT_REFINEMENTS = Object.freeze({
   category: "all",
   brand: "",
+  unbranded: false,
   size: "",
   min: null,
   max: null,
@@ -63,6 +64,7 @@ function parsePrice(value) {
 
 export function readState(params) {
   const category = params.get("category");
+  const brand = readText(params.get("brand"), 100);
   const sort = params.get("sort");
   let min = parsePrice(params.get("min"));
   let max = parsePrice(params.get("max"));
@@ -70,7 +72,8 @@ export function readState(params) {
   return {
     q: cleanQuery((params.get("q") ?? "").trim()),
     category: /^[1-9]\d{0,9}$/.test(category ?? "") && Number(category) <= 2_147_483_647 ? category : "all",
-    brand: readText(params.get("brand"), 100),
+    brand,
+    unbranded: !brand && params.get("unbranded") === "1",
     // Keep saved size-only links; the filter dialog doesn't offer new size choices without a category.
     size: readText(params.get("size"), 32),
     min,
@@ -83,17 +86,18 @@ export function writeState(state, params = new URLSearchParams()) {
   for (const key of keys) {
     const value = key === "q" ? state.q.trim() : state[key];
     if (value === DEFAULT_FILTERS[key]) params.delete(key);
-    else params.set(key, String(value));
+    else params.set(key, key === "unbranded" ? "1" : String(value));
   }
   return params;
 }
 
 export function listingURL(state, offset = 0) {
-  const { q, category, brand, size, min, max, sort } = state;
+  const { q, category, brand, unbranded, size, min, max, sort } = state;
   const params = new URLSearchParams({ limit: PAGE_SIZE, offset, sort });
   if (q.trim()) params.set("q", q.trim());
   if (category !== "all") params.set("category_id", category);
   if (brand) params.set("brand", brand);
+  else if (unbranded) params.set("unbranded", "1");
   if (size) params.set("size", size);
   if (min !== null) params.set("min_price", min);
   if (max !== null) params.set("max_price", max);

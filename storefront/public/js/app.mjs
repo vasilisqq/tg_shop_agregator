@@ -12,6 +12,8 @@ import { bindPullRefresh } from "./pull-refresh.mjs";
 const STARTUP_PRELOAD_BUDGET = 1200;
 const LEAD_COVERS = 4;
 const FEED_LOOKAHEAD = 640;
+const UNBRANDED = Symbol("unbranded");
+const UNBRANDED_LABEL = "Без бренда";
 
 const byId = (id) => document.getElementById(id);
 const search = byId("search");
@@ -105,13 +107,14 @@ function cardFor(item, filters) {
 }
 
 function activeDetails() {
-  const { category, brand, size, min, max } = state;
+  const { category, brand, unbranded, size, min, max } = state;
   const details = [];
   if (category !== "all") {
     const path = facets?.categories.path(category).map(({ name }) => name).join(" › ");
     details.push(path || (facets ? "Недоступная категория" : "Категория"));
   }
-  if (brand) details.push(brand);
+  if (unbranded) details.push(UNBRANDED_LABEL);
+  else if (brand) details.push(brand);
   if (size) details.push(size === "Единый" ? "Единый размер" : `Размер ${size}`);
   if (min !== null && max !== null) details.push(`${formatPrice(min)} — ${formatPrice(max)}`);
   else if (min !== null) details.push(`от ${formatPrice(min)}`);
@@ -456,12 +459,17 @@ function updateBrandAvailability() {
   // Older facet responses lack branch brands; an unknown category has no matches.
   const unrestricted = category === "all" || (branch && !branch.brands);
   const allowed = new Set(unrestricted ? facets.brands : branch?.brands);
-  brandPicker.setAvailability((brand) => !brand || allowed.has(brand));
+  const hasUnbranded = category === "all" ? facets.hasUnbranded : branch?.has_unbranded;
+  brandPicker.setAvailability((brand) => brand === UNBRANDED ? hasUnbranded : !brand || allowed.has(brand));
 }
 
 function updateCategoryAvailability() {
   if (!facets) return;
   const brand = brandPicker.value;
+  if (brand === UNBRANDED) {
+    categoryPicker.setAvailability((id) => facets.categories.get(id).has_unbranded);
+    return;
+  }
   const known = facets.brands.includes(brand);
   categoryPicker.setAvailability((id) => !brand || (
     known && (facets.categories.get(id).brands?.includes(brand) ?? true)
@@ -482,16 +490,27 @@ function fillSize(size, keepSaved = false) {
   sizePicker.reset(choices, selected, !facets || (!sizes.length && !selected));
 }
 
-function fillChoices({ category, brand, size }) {
+function fillChoices({ category, brand, unbranded, size }) {
   categoryPicker.reset(facets?.categories, category);
   const brands = facets?.brands ?? [];
   const chosenBrand = availableValue(brands, brand);
-  const brandOptions = [["", "Все бренды"], ...brands.map((value) => [value, value])];
+  const brandOptions = [["", "Все бренды"], [UNBRANDED, UNBRANDED_LABEL], ...brands.map((value) => [value, value])];
   if (brand && !chosenBrand) brandOptions.push([brand, brand]);
-  brandPicker.reset(brandOptions, chosenBrand ?? brand, !facets);
+  brandPicker.reset(brandOptions, unbranded ? UNBRANDED : chosenBrand ?? brand, !facets);
   updateBrandAvailability();
   updateCategoryAvailability();
   fillSize(size, true);
+}
+
+function readChoices() {
+  const selected = brandPicker.value;
+  const unbranded = selected === UNBRANDED;
+  return {
+    category: categoryPicker.value,
+    brand: unbranded ? "" : selected,
+    unbranded,
+    size: sizePicker.value,
+  };
 }
 
 function renderFacetStatus() {
@@ -506,10 +525,10 @@ function loadFacets() {
   renderFacetStatus();
   facetRequest = (async () => {
     try {
-      const { categories, brands } = await json("/api/v1/filters");
-      facets = { categories: indexCategories(categories), brands };
+      const { categories, brands, has_unbranded } = await json("/api/v1/filters");
+      facets = { categories: indexCategories(categories), brands, hasUnbranded: has_unbranded };
       facetStatus = "ready";
-      if (filterDialog.open) fillChoices({ category: categoryPicker.value, brand: brandPicker.value, size: sizePicker.value });
+      if (filterDialog.open) fillChoices(readChoices());
       renderControls();
     } catch {
       facetStatus = "error";
@@ -536,7 +555,7 @@ function updateDraft() {
   setText(byId("price-error"), error);
   apply.disabled = Boolean(error);
   if (error) return null;
-  return { category: categoryPicker.value, brand: brandPicker.value, size: sizePicker.value, min, max };
+  return { ...readChoices(), min, max };
 }
 
 function fillFilterForm(filters) {

@@ -19,6 +19,23 @@ test("API requests combine search and refinements and carry the next offset", ()
   });
 });
 
+test("unbranded is a separate shareable mode that combines with other refinements", () => {
+  const params = new URLSearchParams("q=худи&category=2&unbranded=1&size=XL&min=0&sort=price_asc");
+  const state = readState(params);
+  assert.equal(state.brand, "");
+  assert.equal(state.unbranded, true);
+  assert.equal(writeState(state).toString(), params.toString());
+  assert.deepEqual(Object.fromEntries(new URL(listingURL(state), "https://store.test").searchParams), {
+    q: "худи", category_id: "2", unbranded: "1", size: "XL", min_price: "0",
+    sort: "price_asc", limit: String(PAGE_SIZE), offset: "0", currency: "RUB",
+  });
+  assert.equal(writeState({ ...state, ...DEFAULT_REFINEMENTS }, params).has("unbranded"), false);
+
+  const named = readState(new URLSearchParams("brand=unbranded&unbranded=1"));
+  assert.equal(named.unbranded, false);
+  assert.equal(writeState(named).toString(), "brand=unbranded");
+});
+
 test("price sorting and ranges explicitly select RUB, independently of each other", () => {
   assert.ok(listingURL({ ...DEFAULT_FILTERS, sort: "price_asc" }).endsWith("&currency=RUB"));
   assert.ok(listingURL({ ...DEFAULT_FILTERS, max: 0 }).endsWith("&max_price=0&currency=RUB"));
@@ -87,7 +104,7 @@ test("URLs round-trip and clearing filters preserves search, sorting and other p
 test("product URLs have a UUID path and carry catalog selection back to the listing", () => {
   const id = "5915f772-62b8-4a3b-b39b-324cab33138a";
   assert.equal(productURL(id, DEFAULT_FILTERS), `/products/${id}`);
-  const state = { ...DEFAULT_FILTERS, q: "Брюки", category: "12", size: "32" };
+  const state = { ...DEFAULT_FILTERS, q: "Брюки", category: "12", unbranded: true, size: "32" };
   const link = new URL(productURL(id, state), "https://store.test");
   assert.equal(link.pathname, `/products/${id}`);
   assert.deepEqual(readState(link.searchParams), state);

@@ -80,11 +80,11 @@ SAMPLES = (
         ["Единый"],
         "42 × 28 × 14 см",
     ),
-    ("hoodie", "Худи Heavyweight", "NULL FORM", 21, 8600, ["L", "XL"], None),
+    ("hoodie", "Худи Heavyweight", None, 21, 8600, ["L", "XL"], None),
     ("cargo", "Брюки Utility Cargo", "DISTRICT 09", 31, 9900, ["32", "34"], None),
     ("combat", "Ботинки Combat", "NORTH SIGNAL", 42, 15600, ["43"], "Стелька 28 см"),
     ("knit", "Шерстяной свитер", "MUTE EDITION", 22, 6400, ["M"], None),
-    ("beanie", "Шапка Rib Knit", "NULL FORM", 52, 2900, ["Единый"], None),
+    ("beanie", "Шапка Rib Knit", None, 52, 2900, ["Единый"], None),
     ("tee", "Футболка Box Fit", "DISTRICT 09", 23, 3500, ["L"], None),
     ("frames", "Очки Frame 02", "OBJECT SYSTEM", 53, 4600, ["Единый"], None),
     ("wide", "Свободные брюки", "MUTE EDITION", 32, 7200, ["S"], None),
@@ -119,7 +119,7 @@ class DemoLot:
 def _make_lot(
     asset: str,
     name: str,
-    brand: str,
+    brand: str | None,
     category_id: int,
     price: int,
     sizes: list[str],
@@ -195,6 +195,7 @@ def _matches(lot: DemoLot, query: StorefrontQuery) -> bool:
         (query.q and not all(word in searchable for word in query.q.casefold().split()))
         or (query.category_id and not _category_matches(query.category_id, lot))
         or (query.brand and query.brand.casefold() != (card.brand or "").casefold())
+        or (query.unbranded and card.brand is not None)
         or (
             query.size
             and query.size.casefold() not in {size.casefold() for size in card.size}
@@ -271,6 +272,7 @@ def filters() -> StorefrontFilters:
                 name=name,
                 sizes=sorted({size for card in cards for size in card.size}),
                 brands=sorted({brand for card in cards if (brand := card.brand)}),
+                has_unbranded=any(card.brand is None for card in cards),
             )
         )
     return StorefrontFilters(
@@ -278,6 +280,7 @@ def filters() -> StorefrontFilters:
         brands=sorted(
             {brand for lot in LOTS.values() if (brand := lot.detail.card.brand)}
         ),
+        has_unbranded=any(lot.detail.card.brand is None for lot in LOTS.values()),
     )
 
 

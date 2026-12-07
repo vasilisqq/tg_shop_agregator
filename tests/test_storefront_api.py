@@ -102,7 +102,6 @@ async def test_unavailable_product_has_a_neutral_page_and_keeps_the_catalog_filt
 
     async def detail(post_id):
         assert post_id == lot_id
-        return None
 
     @asynccontextmanager
     async def snapshot(_request):
@@ -114,7 +113,13 @@ async def test_unavailable_product_has_a_neutral_page_and_keeps_the_catalog_filt
     ) as web:
         html = await web.get(
             f"/products/{lot_id}",
-            params={"q": "Acme & Co", "category": "731", "size": "M", "sort": "price_asc"},
+            params={
+                "q": "Acme & Co",
+                "category": "731",
+                "unbranded": "1",
+                "size": "M",
+                "sort": "price_asc",
+            },
         )
         detail_json = await web.get(f"/api/v1/products/{lot_id}")
 
@@ -122,7 +127,10 @@ async def test_unavailable_product_has_a_neutral_page_and_keeps_the_catalog_filt
     assert html.headers["Cache-Control"] == "no-store"
     assert "Объявление уже неактуально" in html.text
     assert "Возможно, товар уже продан или ссылка больше не действует." in html.text
-    assert 'href="/?q=Acme+%26+Co&amp;category=731&amp;size=M&amp;sort=price_asc"' in html.text
+    assert (
+        'href="/?q=Acme+%26+Co&amp;category=731&amp;unbranded=1&amp;size=M&amp;sort=price_asc"'
+        in html.text
+    )
     assert 'id="product-startup" hidden' in html.text
     main = html.text.split('<main class="shell product-page">', 1)[1].split("</main>", 1)[0]
     assert all(marker not in main for marker in ("product-gallery", "product-actions", "Повторить"))

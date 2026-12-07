@@ -1,9 +1,9 @@
 """The buyer-facing contract; never serialize the legacy Product model here."""
 
-from typing import Literal
+from typing import Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from worker.schemas.catalog import CatalogQuery
 
@@ -17,6 +17,13 @@ type StorefrontPhotoSize = Literal["cover", "preview", "original"]
 
 class StorefrontQuery(CatalogQuery):
     limit: int = Field(8, ge=1, le=24)
+    unbranded: bool = False
+
+    @model_validator(mode="after")
+    def validate_brand_mode(self) -> Self:
+        if self.unbranded and self.brand is not None:
+            raise ValueError("brand and unbranded cannot be combined")
+        return self
 
 
 class StorefrontCard(BaseModel):
@@ -51,8 +58,10 @@ class StorefrontCategory(BaseModel):
     parent_id: int | None
     sizes: list[str]
     brands: list[str]
+    has_unbranded: bool
 
 
 class StorefrontFilters(BaseModel):
     categories: list[StorefrontCategory]
     brands: list[str]
+    has_unbranded: bool

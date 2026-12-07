@@ -95,7 +95,7 @@ async function checkDesktop(browser, origin) {
     await categoryChoice("Обувь").click();
     await brand.press("ArrowDown");
     assert.deepEqual(await brandList.locator('[aria-disabled="true"] span').allTextContents(),
-      ["DISTRICT 09", "MUTE EDITION", "NULL FORM", "OBJECT SYSTEM"]);
+      ["Без бренда", "DISTRICT 09", "MUTE EDITION", "NULL FORM", "OBJECT SYSTEM"]);
     await brandList.getByRole("option", { name: "OBJECT SYSTEM" }).click({ force: true });
     assert.equal(await brand.locator(".filter-value").textContent(), "Все бренды");
     await brand.press("o");
@@ -252,6 +252,61 @@ async function checkSavedFilters(browser, origin) {
   }
 }
 
+async function checkUnbranded(browser, origin) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  try {
+    const catalog = `${origin}/?${new URLSearchParams({ q: "худи", sort: "price_asc" })}`;
+    const requests = [];
+    page.on("request", (request) => {
+      if (listings(new URL(request.url()))) requests.push(request);
+    });
+    await page.goto(catalog);
+    const card = page.locator(".card-open").first();
+    await card.waitFor();
+    const filters = page.getByRole("button", { name: "Фильтры", exact: true });
+    const category = page.locator("#filter-category");
+    const choice = (name) => page.getByRole("button", { name, exact: true });
+    const brand = page.getByRole("combobox", { name: "Бренд" });
+    await filters.click();
+    await brand.press("ArrowDown");
+    await brand.press("ArrowDown");
+    assert.equal(await activeOption(brand), "Без бренда");
+    await brand.press("Enter");
+    await category.click();
+    assert.equal(await choice("Обувь").isDisabled(), true);
+    await choice("Подкатегории: Верх").click();
+    assert.equal(await choice("Худи").isEnabled(), true);
+    assert.equal(await choice("Футболка").isDisabled(), true);
+    await choice("Верх").click();
+    await page.getByRole("combobox", { name: "Размер" }).click();
+    await page.getByRole("option", { name: "XL", exact: true }).click();
+    assert.equal(page.url(), catalog);
+    assert.equal(requests.length, 1, "do not apply the unbranded draft automatically");
+
+    const request = page.waitForRequest((entry) => listings(new URL(entry.url())));
+    await choice("Применить").click();
+    const params = new URL((await request).url()).searchParams;
+    assert.deepEqual([params.get("category_id"), params.get("unbranded"), params.get("brand"), params.get("size"), params.get("q"), params.get("sort")],
+      ["2", "1", null, "XL", "худи", "price_asc"]);
+    await card.waitFor();
+    assert.equal(new URL(await card.getAttribute("href"), origin).searchParams.get("unbranded"), "1");
+    assert.match(await page.locator("#filter-summary").textContent(), /Без бренда/);
+
+    await page.reload();
+    await card.waitFor();
+    await filters.click();
+    await brand.click();
+    const brandList = page.getByRole("listbox", { name: "Бренд" });
+    assert.equal(await brandList.getByRole("option", { name: "Без бренда", selected: true }).isEnabled(), true);
+    await brand.press("Escape");
+    await page.keyboard.press("Escape");
+    await choice("Сбросить фильтры").click();
+    assert.equal(page.url(), catalog, "reset removes the flag without changing search or sort");
+  } finally {
+    await page.close();
+  }
+}
+
 async function check() {
   const origin = process.argv[2] ?? "http://127.0.0.1:8090";
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE });
@@ -259,7 +314,8 @@ async function check() {
     await checkDesktop(browser, origin);
     await checkTouch(browser, origin);
     await checkSavedFilters(browser, origin);
-    console.log("Category and brand availability works with keyboard and touch without changing when filters apply.");
+    await checkUnbranded(browser, origin);
+    console.log("Brand availability, including unbranded, works with keyboard and touch and applies only on submit.");
   } finally {
     await browser.close();
   }

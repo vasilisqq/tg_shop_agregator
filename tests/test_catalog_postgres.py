@@ -381,7 +381,11 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
 
     assert (await api.get("/healthz")).status_code == 204
     assert (await api.get(PRODUCTS_ROUTE)).json() == {"items": [], "next_offset": None}
-    assert (await api.get("/api/v1/filters")).json() == {"categories": [], "brands": []}
+    assert (await api.get("/api/v1/filters")).json() == {
+        "categories": [],
+        "brands": [],
+        "has_unbranded": False,
+    }
     settings.CATALOG_CHANNEL_IDS = [shop.id, inactive.id, joined.id, without_link.id]
 
     async def page(**params):
@@ -438,6 +442,7 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
                 "parent_id": None,
                 "sizes": ["32", "S"],
                 "brands": ["Step"],
+                "has_unbranded": False,
             },
             {
                 "id": 731,
@@ -445,9 +450,11 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
                 "parent_id": None,
                 "sizes": ["42", "M"],
                 "brands": ["<b>Example</b> & Co", "Acme"],
+                "has_unbranded": False,
             },
         ],
         "brands": ["<b>Example</b> & Co", "Acme", "Step"],
+        "has_unbranded": False,
     }
 
     def detail_url(name):
@@ -770,7 +777,11 @@ async def test_storefront_category_branches_use_only_visible_lots(db, storefront
 
     settings.CATALOG_CHANNEL_IDS = []
     assert await brands(8810) == []
-    assert (await api.get("/api/v1/filters")).json() == {"categories": [], "brands": []}
+    assert (await api.get("/api/v1/filters")).json() == {
+        "categories": [],
+        "brands": [],
+        "has_unbranded": False,
+    }
 
 
 async def test_deleted_post_restores_previous_price_and_base_via_real_queries(
@@ -1796,3 +1807,98 @@ async def test_late_listing_and_bounded_backfill_without_telegram(
             )
             is True
         )
+
+
+async def test_storefront_unbranded_matches_blank_public_lots_and_category_branches(
+    db, storefront
+):
+    api, settings = storefront
+    shop = Channel(
+        id=-1000000000230, username="blank_shop", title="Blank", live_enabled=True
+    )
+    hidden = Channel(
+        id=-1000000000231, username="blank_hidden", title="Hidden", live_enabled=True
+    )
+    settings.CATALOG_CHANNEL_IDS = [shop.id]
+    async with db() as session:
+        session.add_all(
+            [
+                shop,
+                hidden,
+                Category(id=8940, name="Трикотаж"),
+                Category(id=8941, name="Верх", parent_id=8940),
+                Category(id=8942, name="Джемперы", parent_id=8941),
+                Category(id=8943, name="Худи", parent_id=8940),
+            ]
+        )
+        service = PublicationService(session)
+        lots = (
+            (
+                shop,
+                8942,
+                card("Плотный джемпер", "3 000 ₽", brand=None).model_copy(
+                    update={"size": []}
+                ),
+            ),
+            (shop, 8942, card("Лёгкий джемпер", "2 500 ₽", brand=" \t\u00a0\u202f")),
+            (shop, 8942, card("Тонкий джемпер", "2 000 ₽", brand="", size="L")),
+            (shop, 8943, card("Худи", "1 500 ₽", brand="Acme")),
+            (
+                shop,
+                8943,
+                card("Худи со скрытым брендом", "1 250 ₽", brand="@raw_brand_marker"),
+            ),
+            (hidden, 8943, card("Скрытое худи", "1 100 ₽", brand=None)),
+            (shop, 8943, card("Проданное худи", "1 000 ₽", brand=None)),
+        )
+        for msg, (channel, kind, item) in enumerate(lots, start=1):
+            publication = await service.save(
+                [snap(channel, msg, "source")],
+                "cloth_description",
+                cards=[item],
+                category_ids={1: kind},
+                photos=[],
+            )
+            assert publication is not None
+            if item.name == "Проданное худи":
+                await session.execute(
+                    update(Post)
+                    .where(Post.publication_id == publication)
+                    .values(active=False)
+                )
+
+    response = await api.get("/api/v1/filters")
+    assert response.status_code == 200 and "raw_brand_marker" not in response.text
+    filters = response.json()
+    assert filters["has_unbranded"] is True and filters["brands"] == ["Acme"]
+    assert {
+        category["id"]: category["has_unbranded"] for category in filters["categories"]
+    } == {8940: True, 8941: True, 8942: True, 8943: False}
+
+    async def page(**params):
+        response = await api.get(PRODUCTS_ROUTE, params=params)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    by_price = {"currency": "RUB", "sort": "price_desc"}
+    first = await page(unbranded=1, limit=2, **by_price)
+    assert [
+        (item["price"], item["brand"], item["size"]) for item in first["items"]
+    ] == [
+        ("3 000 ₽", None, []),
+        ("2 500 ₽", None, ["M"]),
+    ]
+    assert first["next_offset"] == 2
+    second = await page(unbranded=1, limit=2, offset=first["next_offset"], **by_price)
+    assert [item["price"] for item in second["items"]] == ["2 000 ₽"]
+    assert second["next_offset"] is None
+
+    combined = await page(
+        unbranded=1, category_id=8940, q="джемпер", size="M", **by_price
+    )
+    assert [item["price"] for item in combined["items"]] == ["2 500 ₽"]
+    assert (await page(unbranded=1, category_id=8943))["items"] == []
+    assert [item["brand"] for item in (await page(brand="Acme"))["items"]] == ["Acme"]
+    assert (
+        await api.get(PRODUCTS_ROUTE, params={"unbranded": "1", "brand": "Acme"})
+    ).status_code == 422

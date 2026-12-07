@@ -76,6 +76,10 @@ def _safe(
     )
 
 
+def _unbranded() -> ColumnElement[bool]:
+    return func.coalesce(func.btrim(Post.brand, _TRIM), "") == ""
+
+
 def _revision(key: str) -> str:
     # Album positions can be reused; a saved link must not resolve to a replacement frame.
     return blake2s(key.encode(), digest_size=12).hexdigest()
@@ -193,11 +197,15 @@ class StorefrontRepository(CatalogRepository):
             return path
 
         result = await self.db.stream(
-            self._lots(select(Post.kind, Post.brand, Post.size, Post.seller)).distinct()
+            self._lots(
+                select(Post.kind, Post.brand, Post.size, Post.seller, _unbranded())
+            ).distinct()
         )
         categories: dict[int, str] = {}
         brands: dict[str, str] = {}
         branch_brands: dict[int, set[str]] = defaultdict(set)
+        unbranded_branches: set[int] = set()
+        has_unbranded = False
         direct_sizes: dict[int, dict[str, str]] = defaultdict(dict)
 
         def add(choices: dict[str, str], text: str) -> str:
@@ -205,7 +213,8 @@ class StorefrontRepository(CatalogRepository):
             choices[key] = min(choices.get(key, text), text)
             return key
 
-        async for kind, brand, values, seller in result:
+        async for kind, brand, values, seller, unbranded in result:
+            has_unbranded |= unbranded
             label = display_text(brand, seller, 100)
             brand_key = add(brands, label.strip()) if label else None
             if kind is None:
@@ -215,6 +224,8 @@ class StorefrontRepository(CatalogRepository):
                     categories[id_] = name
                 if brand_key is not None:
                     branch_brands[id_].add(brand_key)
+                if unbranded:
+                    unbranded_branches.add(id_)
             for value in (values or [])[:12]:
                 if size := display_text(value, seller, 32):
                     add(direct_sizes[kind], size.strip())
@@ -241,12 +252,14 @@ class StorefrontRepository(CatalogRepository):
                     ),
                     sizes=sorted(sizes[id_].values()),
                     brands=[brands[key] for key in sorted(branch_brands[id_])],
+                    has_unbranded=id_ in unbranded_branches,
                 )
                 for id_, name in sorted(
                     categories.items(), key=lambda entry: (entry[1].lower(), entry[0])
                 )
             ],
             brands=sorted(brands.values(), key=str.lower),
+            has_unbranded=has_unbranded,
         )
 
     def _photo_statement(self):
@@ -358,6 +371,8 @@ class StorefrontRepository(CatalogRepository):
         statement = self._list_statement(query, load_photos=False).options(
             load_only(*_CARD_COLUMNS, raiseload=True)
         )
+        if query.unbranded:
+            statement = statement.where(_unbranded())
         result = (await self.db.execute(statement)).all()
         rows = result[: query.limit]
         photos = await self._photo_paths([row[0].id for row in rows], 1)
