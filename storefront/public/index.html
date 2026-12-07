@@ -13,7 +13,8 @@
   <link rel="modulepreload" href="/js/category-picker.mjs">
   <link rel="modulepreload" href="/js/loading.mjs">
   <link rel="modulepreload" href="/js/product-navigation.mjs?v=unavailable-refresh">
-  <script type="module" src="/js/app.mjs?v=unavailable-refresh"></script>
+  <link rel="modulepreload" href="/js/pull-refresh.mjs">
+  <script type="module" src="/js/app.mjs?v=pull-refresh"></script>
 </head>
 <body id="top">
   <div class="product-startup" id="product-startup" hidden>
@@ -85,6 +86,10 @@
         <div class="startup-track" role="progressbar" aria-label="Загрузка каталога"></div>
       </div>
       <div id="catalog-ui" hidden>
+        <div class="catalog-pull" id="catalog-pull" aria-hidden="true" hidden>
+          <svg class="icon" focusable="false"><use href="#arrow-up"/></svg>
+          <span>Не удалось обновить каталог</span>
+        </div>
         <div class="catalog-tools">
           <div class="search-tools">
             <div class="search" role="search" aria-label="Поиск по каталогу">

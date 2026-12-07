@@ -6,6 +6,7 @@ import { catalogReturnPosition, discardProductVisit } from "./catalog-history.mj
 import { createCategoryPicker } from "./category-picker.mjs";
 import { createCoverLoader, json, waitUpTo } from "./loading.mjs";
 import { bindProductNavigation } from "./product-navigation.mjs?v=unavailable-refresh";
+import { bindPullRefresh } from "./pull-refresh.mjs";
 
 const STARTUP_PRELOAD_BUDGET = 1200;
 const LEAD_COVERS = 4;
@@ -40,6 +41,7 @@ const categoryPicker = createCategoryPicker(
 let state = readState(new URLSearchParams(location.search));
 let startup = true;
 let feed;
+let pullRequest;
 let tailFrame;
 let searchTimer;
 let facets;
@@ -47,6 +49,11 @@ let facetStatus;
 let facetRequest;
 let catalogHref = location.href;
 let returnTop = catalogReturnPosition();
+
+const pull = bindPullRefresh(byId("catalog-pull"), {
+  canStart: () => !startup && productView.hidden && !filterDialog.open && !grid.hasAttribute("aria-busy"),
+  refresh: refreshFromPull,
+});
 
 discardProductVisit();
 // Do not keep reapplying the saved position if the buyer takes over before the feed catches up.
@@ -135,7 +142,7 @@ function renderEmpty() {
 async function loadBatch(list, offset) {
   const { signal } = list.controller;
   const page = await json(listingURL(list.filters, offset), signal);
-  if (list !== feed) return null;
+  if (signal.aborted) return null;
   const cards = [];
   const covers = [];
   for (const item of page.items) {
@@ -219,11 +226,11 @@ function warmNext(list) {
 }
 
 function scheduleTail() {
-  if (!productView.hidden || tailFrame !== undefined) return;
+  if (pullRequest || !productView.hidden || tailFrame !== undefined) return;
   tailFrame = requestAnimationFrame(() => {
     tailFrame = undefined;
     const list = feed;
-    if (!productView.hidden || !list || tail.hidden
+    if (pullRequest || !productView.hidden || !list || tail.hidden
         || tail.getBoundingClientRect().top > window.innerHeight + FEED_LOOKAHEAD) return;
     if (list.buffered) {
       const batch = list.buffered;
@@ -279,13 +286,61 @@ function syncURL() {
   catalogHref = location.href;
 }
 
-function refresh(typing = false) {
+function newFeed() {
+  return { filters: state, controller: new AbortController(), ids: new Set(), nextOffset: null };
+}
+
+function replaceFeed(list) {
   feed?.controller.abort();
-  clearTimeout(searchTimer);
-  const list = feed = { filters: state, controller: new AbortController(), ids: new Set(), nextOffset: null };
+  feed = list;
   grid.replaceChildren();
   for (const id of ["empty", "catalog-error", "feed-end"]) byId(id).hidden = true;
   setTail("idle");
+}
+
+function cancelPullRequest() {
+  if (!pullRequest) return;
+  pullRequest.list.controller.abort();
+  setText(status, pullRequest.message);
+  pullRequest = undefined;
+  grid.removeAttribute("aria-busy");
+}
+
+async function refreshFromPull() {
+  const list = newFeed();
+  const request = pullRequest = { list, message: status.textContent };
+  grid.setAttribute("aria-busy", "true");
+  setText(status, "Обновляем каталог");
+  try {
+    // Keep the current cards and their covers in place until the first page arrives.
+    const batch = await loadBatch(list, 0);
+    if (!batch || pullRequest !== request) return;
+    returnTop = window.scrollY > 0 ? window.scrollY : null;
+    replaceFeed(list);
+    appendBatch(list, batch);
+    startCovers(list, batch, true);
+    restoreScroll(list);
+    if (!facets) void loadFacets();
+  } catch {
+    if (pullRequest !== request) return;
+    setText(status, "Не удалось обновить каталог");
+    return false;
+  } finally {
+    if (pullRequest === request) {
+      pullRequest = undefined;
+      grid.removeAttribute("aria-busy");
+      if (list === feed) warmNext(list);
+      else scheduleTail();
+    }
+  }
+}
+
+function refresh(typing = false) {
+  pull.reset();
+  cancelPullRequest();
+  clearTimeout(searchTimer);
+  const list = newFeed();
+  replaceFeed(list);
   grid.setAttribute("aria-busy", "true");
   byId("loading").hidden = startup;
   setText(status, "Загружаем товары");
@@ -339,6 +394,8 @@ bindProductNavigation({
   startup: byId("product-startup"),
   catalogHref: () => catalogHref,
   beforeProduct() {
+    pull.setEnabled(false);
+    cancelPullRequest();
     returnTop = null;
     if (filterDialog.open) filterDialog.close();
   },
@@ -352,8 +409,18 @@ bindProductNavigation({
       if (!changed) refresh();
       if (!position?.focus?.isConnected) byId("catalog").focus({ preventScroll: true });
     }
+    pull.setEnabled(true);
     scheduleTail();
   },
+});
+
+window.addEventListener("pageshow", () => {
+  pull.setEnabled(productView.hidden);
+  scheduleTail();
+});
+window.addEventListener("pagehide", () => {
+  pull.setEnabled(false);
+  cancelPullRequest();
 });
 
 if (typeof IntersectionObserver === "function") {
@@ -490,3 +557,4 @@ filterDialog.addEventListener("click", (event) => {
 
 renderControls();
 refresh();
+pull.setEnabled(true);
