@@ -29,7 +29,7 @@ async function loadPage(href, signal) {
     const controls = content.querySelector("template#gallery-controls");
     const dialog = content.querySelector("dialog#photo-dialog");
     if (!title || !back || !controls || !dialog) throw new Error("Unexpected product page");
-    return { title, main, back, controls, dialog };
+    return { title, main, back, controls, dialog, unavailable: response.status === 404 };
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", cancel);
@@ -47,7 +47,7 @@ export function bindProductNavigation({ grid, view, startup, catalogHref, before
     active?.controller.abort();
     const controller = new AbortController();
     const { signal } = controller;
-    active = { href, previous, controller };
+    const visit = active = { href, previous, controller, unavailable: false };
     beforeProduct();
     view.replaceChildren();
     view.dataset.opened = "";
@@ -69,6 +69,7 @@ export function bindProductNavigation({ grid, view, startup, catalogHref, before
       return;
     }
     if (signal.aborted || location.href !== href) return;
+    visit.unavailable = page.unavailable;
     const { title, main, back, controls, dialog } = page;
     document.title = title;
     view.replaceChildren(main, controls, dialog);
@@ -127,13 +128,13 @@ export function bindProductNavigation({ grid, view, startup, catalogHref, before
 
   window.addEventListener("popstate", () => {
     if (location.pathname === "/") {
-      const previous = active?.previous;
+      const { previous, unavailable = false } = active ?? {};
       active?.controller.abort();
       active = undefined;
       view.hidden = startup.hidden = true;
       view.replaceChildren();
       document.title = catalogTitle;
-      onCatalog();
+      onCatalog({ unavailable, position: previous?.href === location.href ? previous : null });
       if (previous?.href !== location.href) return;
       // This entry has its own saved browser scroll. Restore our live position
       // first, including if the buyer scrolled the catalog before hitting Forward.

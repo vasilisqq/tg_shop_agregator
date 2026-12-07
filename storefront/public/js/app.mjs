@@ -5,7 +5,7 @@ import {
 import { catalogReturnPosition, discardProductVisit } from "./catalog-history.mjs";
 import { createCategoryPicker } from "./category-picker.mjs";
 import { createCoverLoader, json, waitUpTo } from "./loading.mjs";
-import { bindProductNavigation } from "./product-navigation.mjs";
+import { bindProductNavigation } from "./product-navigation.mjs?v=unavailable-refresh";
 
 const STARTUP_PRELOAD_BUDGET = 1200;
 const LEAD_COVERS = 4;
@@ -49,11 +49,9 @@ let catalogHref = location.href;
 let returnTop = catalogReturnPosition();
 
 discardProductVisit();
-if (returnTop !== null) {
-  // Do not keep reapplying the saved position if the buyer takes over before the feed catches up.
-  for (const event of ["wheel", "pointerdown", "keydown"]) {
-    window.addEventListener(event, () => { returnTop = null; }, { passive: true, once: true });
-  }
+// Do not keep reapplying the saved position if the buyer takes over before the feed catches up.
+for (const event of ["wheel", "pointerdown", "keydown"]) {
+  window.addEventListener(event, () => { returnTop = null; }, { passive: true });
 }
 
 minField.max = maxField.max = String(MAX_PRICE);
@@ -184,16 +182,15 @@ function appendBatch(list, batch) {
   tail.hidden = list.nextOffset === null;
   setTail("idle");
   const count = grid.childElementCount;
-  if (count) {
-    byId("empty").hidden = true;
-    setText(status, `Показано товаров: ${count}`);
-  } else renderEmpty();
+  if (!count && list.nextOffset === null) return renderEmpty();
+  byId("empty").hidden = true;
+  setText(status, count ? `Показано товаров: ${count}` : "");
 }
 
 function restoreScroll(list) {
   if (returnTop === null) return;
-  // An uncached visit initially has no grid height. Let the existing tail loader
-  // append one batch at a time if the saved position is deeper than this batch.
+  // Let the tail loader append more batches if the rebuilt grid is not yet tall
+  // enough to reach the saved position.
   window.scrollTo(0, returnTop);
   if (window.scrollY >= returnTop - 1 || list.nextOffset === null) returnTop = null;
 }
@@ -342,12 +339,19 @@ bindProductNavigation({
   startup: byId("product-startup"),
   catalogHref: () => catalogHref,
   beforeProduct() {
+    returnTop = null;
     if (filterDialog.open) filterDialog.close();
   },
-  onCatalog() {
+  onCatalog({ unavailable, position }) {
     catalogHref = location.href;
     const next = readState(new URLSearchParams(location.search));
-    if (writeState(next).toString() !== writeState(state).toString()) changeFilters(next);
+    const changed = writeState(next).toString() !== writeState(state).toString();
+    if (changed) changeFilters(next);
+    if (unavailable) {
+      returnTop = position?.top > 0 ? position.top : null;
+      if (!changed) refresh();
+      if (!position?.focus?.isConnected) byId("catalog").focus({ preventScroll: true });
+    }
     scheduleTail();
   },
 });

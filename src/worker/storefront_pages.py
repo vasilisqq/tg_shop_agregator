@@ -124,8 +124,8 @@ def render_product(
         title, main = _product_content(detail)
     else:
         if status == 404:
-            title = "Товар недоступен"
-            description = "Объявление больше не показывается или ссылка неверна."
+            title = "Объявление уже неактуально"
+            description = "Возможно, товар уже продан или ссылка больше не действует."
             retry = ""
         else:
             title = "Не удалось загрузить товар"

@@ -74,6 +74,38 @@ async def test_product_page_keeps_long_details_below_the_overview(measures, is_s
     )
 
 
+async def test_unavailable_product_has_a_neutral_page_and_keeps_the_catalog_filters(monkeypatch):
+    lot_id = uuid4()
+
+    async def detail(post_id):
+        assert post_id == lot_id
+        return None
+
+    @asynccontextmanager
+    async def snapshot(_request):
+        yield SimpleNamespace(detail=detail)
+
+    monkeypatch.setattr("worker.storefront._snapshot", snapshot)
+    async with AsyncClient(
+        transport=ASGITransport(app), base_url="https://catalog.test"
+    ) as web:
+        html = await web.get(
+            f"/products/{lot_id}",
+            params={"q": "Acme & Co", "category": "731", "size": "M", "sort": "price_asc"},
+        )
+        detail_json = await web.get(f"/api/v1/products/{lot_id}")
+
+    assert html.status_code == detail_json.status_code == 404
+    assert html.headers["Cache-Control"] == "no-store"
+    assert "Объявление уже неактуально" in html.text
+    assert "Возможно, товар уже продан или ссылка больше не действует." in html.text
+    assert 'href="/?q=Acme+%26+Co&amp;category=731&amp;size=M&amp;sort=price_asc"' in html.text
+    assert 'id="product-startup" hidden' in html.text
+    main = html.text.split('<main class="shell product-page">', 1)[1].split("</main>", 1)[0]
+    assert all(marker not in main for marker in ("product-gallery", "product-actions", "Повторить"))
+    assert detail_json.json() == {"detail": "Not found"}
+
+
 async def test_storefront_serves_only_public_routes_and_assets(monkeypatch):
     def unexpected(_request):
         raise AssertionError("No database access")
@@ -224,6 +256,7 @@ async def test_db_error_has_safe_html_or_json_and_a_request_id(
     assert reply.status_code == html.status_code == health.status_code == 503
     assert reply.json() == {"detail": "Catalog unavailable"}
     assert "Не удалось загрузить товар" in html.text and "Повторить" in html.text
+    assert "Объявление уже неактуально" not in html.text
     assert 'id="product-startup" hidden' in html.text
     assert (
         "secret_db_error_marker" not in html.text
