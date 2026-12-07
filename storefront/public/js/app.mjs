@@ -4,6 +4,7 @@ import {
 } from "./catalog.mjs";
 import { catalogReturnPosition, discardProductVisit } from "./catalog-history.mjs";
 import { createCategoryPicker } from "./category-picker.mjs";
+import { createFilterPicker } from "./filter-picker.mjs";
 import { createCoverLoader, json, waitUpTo } from "./loading.mjs";
 import { bindProductNavigation } from "./product-navigation.mjs?v=unavailable-refresh";
 import { bindPullRefresh } from "./pull-refresh.mjs";
@@ -22,18 +23,19 @@ const filterButton = byId("filter-button");
 const filterReset = byId("filter-reset");
 const filterDialog = byId("filter-dialog");
 const filterForm = byId("filter-form");
-const brandField = byId("filter-brand");
-const sizeField = byId("filter-size");
 const minField = byId("min-price");
 const maxField = byId("max-price");
 const apply = byId("apply-filters");
 const cardTemplate = byId("card-template");
 const tail = byId("feed-end");
 const loadCover = createCoverLoader();
+const optionTemplate = byId("filter-option-template");
+const brandPicker = createFilterPicker(byId("filter-brand"), byId("brand-options"), optionTemplate, updateDraft);
+const sizePicker = createFilterPicker(byId("filter-size"), byId("size-options"), optionTemplate, updateDraft);
 const categoryPicker = createCategoryPicker(
   byId("filter-category"), byId("category-options"), byId("category-item-template"),
   (category) => {
-    fillSize(category === "all" ? "" : sizeField.value);
+    fillSize(category === "all" ? "" : sizePicker.value);
     updateDraft();
   },
 );
@@ -439,13 +441,6 @@ byId("back-to-top").addEventListener("click", (event) => {
   window.scrollTo({ top: 0, behavior: reduceMotion ? "auto" : "smooth" });
 });
 
-function setChoices(field, choices, value) {
-  const fragment = document.createDocumentFragment();
-  for (const [key, label] of choices) fragment.append(new Option(label, key));
-  field.replaceChildren(fragment);
-  field.value = value;
-}
-
 function availableValue(values, value) {
   return values.find((item) => item.toLowerCase() === value.toLowerCase());
 }
@@ -454,15 +449,14 @@ function fillSize(size, keepSaved = false) {
   const category = categoryPicker.value;
   const sizes = sortSizes(facets?.categories.get(category)?.sizes ?? []);
   if (category === "all") {
-    sizeField.disabled = true;
-    setChoices(sizeField, [[size, size || "Сначала выберите категорию"]], size);
+    sizePicker.reset([[size, size || "Сначала выберите категорию"]], size, true);
     return;
   }
   const choices = [["", sizes.length ? "Любой" : "Нет размеров"], ...sizes.map((value) => [value, value])];
   const available = availableValue(sizes, size);
   if (size && !available && keepSaved) choices.push([size, size]);
-  setChoices(sizeField, choices, available ?? (keepSaved ? size : ""));
-  sizeField.disabled = !facets || (!sizes.length && !sizeField.value);
+  const selected = available ?? (keepSaved ? size : "");
+  sizePicker.reset(choices, selected, !facets || (!sizes.length && !selected));
 }
 
 function fillChoices({ category, brand, size }) {
@@ -471,8 +465,7 @@ function fillChoices({ category, brand, size }) {
   const chosenBrand = availableValue(brands, brand);
   const brandOptions = [["", "Все бренды"], ...brands.map((value) => [value, value])];
   if (brand && !chosenBrand) brandOptions.push([brand, brand]);
-  setChoices(brandField, brandOptions, chosenBrand ?? brand);
-  brandField.disabled = !facets;
+  brandPicker.reset(brandOptions, chosenBrand ?? brand, !facets);
   fillSize(size, true);
 }
 
@@ -491,7 +484,7 @@ function loadFacets() {
       const { categories, brands } = await json("/api/v1/filters");
       facets = { categories: indexCategories(categories), brands };
       facetStatus = "ready";
-      if (filterDialog.open) fillChoices({ category: categoryPicker.value, brand: brandField.value, size: sizeField.value });
+      if (filterDialog.open) fillChoices({ category: categoryPicker.value, brand: brandPicker.value, size: sizePicker.value });
       renderControls();
     } catch {
       facetStatus = "error";
@@ -518,7 +511,7 @@ function updateDraft() {
   setText(byId("price-error"), error);
   apply.disabled = Boolean(error);
   if (error) return null;
-  return { category: categoryPicker.value, brand: brandField.value, size: sizeField.value, min, max };
+  return { category: categoryPicker.value, brand: brandPicker.value, size: sizePicker.value, min, max };
 }
 
 function fillFilterForm(filters) {

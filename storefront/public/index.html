@@ -7,14 +7,15 @@
   <meta name="description" content="Каталог одежды, обуви и аксессуаров.">
   <title>Каталог</title>
   <link rel="icon" href="/assets/catalog.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css?v=catalog-startup-size">
+  <link rel="stylesheet" href="/styles.css?v=filter-pickers">
   <link rel="modulepreload" href="/js/catalog.mjs">
   <link rel="modulepreload" href="/js/catalog-history.mjs">
   <link rel="modulepreload" href="/js/category-picker.mjs">
+  <link rel="modulepreload" href="/js/filter-picker.mjs">
   <link rel="modulepreload" href="/js/loading.mjs">
   <link rel="modulepreload" href="/js/product-navigation.mjs?v=unavailable-refresh">
   <link rel="modulepreload" href="/js/pull-refresh.mjs">
-  <script type="module" src="/js/app.mjs?v=pull-refresh"></script>
+  <script type="module" src="/js/app.mjs?v=filter-pickers"></script>
 </head>
 <body id="top">
   <div class="product-startup" id="product-startup" hidden>
@@ -190,21 +191,29 @@
     <form class="filter-form" id="filter-form">
       <div class="filter-fields" id="filter-fields">
         <div class="filter-field category-picker">
-          <button class="category-trigger" id="filter-category" type="button" aria-expanded="false" aria-controls="category-options" disabled>
+          <button class="filter-trigger" id="filter-category" type="button" aria-expanded="false" aria-controls="category-options" disabled>
             <span class="filter-caption">Категория</span>
             <span class="category-value">Все категории</span>
-            <svg class="icon category-chevron" aria-hidden="true"><use href="#chevron-right"/></svg>
+            <svg class="icon filter-chevron" aria-hidden="true"><use href="#chevron-right"/></svg>
           </button>
           <ul class="category-options" id="category-options" role="list" aria-label="Категории" hidden></ul>
         </div>
-        <label class="filter-field">
-          <span class="filter-caption">Бренд</span>
-          <select id="filter-brand" name="brand"></select>
-        </label>
-        <label class="filter-field">
-          <span class="filter-caption">Размер</span>
-          <select id="filter-size" name="size" disabled></select>
-        </label>
+        <div class="filter-field">
+          <button class="filter-trigger" id="filter-brand" type="button" role="combobox" aria-labelledby="brand-label" aria-describedby="brand-value" aria-expanded="false" aria-controls="brand-options" disabled>
+            <span class="filter-caption" id="brand-label">Бренд</span>
+            <span class="filter-value" id="brand-value">Все бренды</span>
+            <svg class="icon filter-chevron" aria-hidden="true"><use href="#chevron-right"/></svg>
+          </button>
+          <ul class="filter-options" id="brand-options" role="listbox" aria-labelledby="brand-label" tabindex="-1" hidden></ul>
+        </div>
+        <div class="filter-field">
+          <button class="filter-trigger" id="filter-size" type="button" role="combobox" aria-labelledby="size-label" aria-describedby="size-value" aria-expanded="false" aria-controls="size-options" disabled>
+            <span class="filter-caption" id="size-label">Размер</span>
+            <span class="filter-value" id="size-value">Сначала выберите категорию</span>
+            <svg class="icon filter-chevron" aria-hidden="true"><use href="#chevron-right"/></svg>
+          </button>
+          <ul class="filter-options" id="size-options" role="listbox" aria-labelledby="size-label" tabindex="-1" hidden></ul>
+        </div>
         <fieldset class="filter-group">
           <legend>Цена, ₽</legend>
           <div class="price-range">
@@ -242,6 +251,13 @@
           <svg class="icon category-chevron" aria-hidden="true"><use href="#chevron-right"/></svg>
         </button>
       </div>
+    </li>
+  </template>
+
+  <template id="filter-option-template">
+    <li class="filter-option" role="option" aria-selected="false">
+      <span></span>
+      <svg class="icon" aria-hidden="true"><use href="#check-icon"/></svg>
     </li>
   </template>
 

@@ -148,6 +148,7 @@ async def test_storefront_serves_only_public_routes_and_assets(monkeypatch):
             "/assets/catalog.svg",
             "/js/app.mjs",
             "/js/category-picker.mjs",
+            "/js/filter-picker.mjs",
             "/js/loading.mjs",
             "/js/product.mjs",
             "/js/photo-swipe.mjs",
