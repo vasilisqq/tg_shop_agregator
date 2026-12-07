@@ -77,4 +77,4 @@ RUN_POSTGRES_TESTS=1 RUN_LIVE_LLM_TESTS=0 PYTHONPATH=src .venv/bin/python -m pyt
   tests/test_catalog_postgres.py tests/test_storefront_api.py tests/test_preview_storage.py
 ```
 
-С запущенным локальным демо и установленными Playwright и Chromium: `node storefront/tests/catalog-navigation.browser.cjs` проверяет возврат без браузерного кэша страниц, `node storefront/tests/pull-refresh.browser.cjs` — обновление каталога касанием.
+С запущенным локальным демо и установленными Playwright и Chromium: `node storefront/tests/catalog-navigation.browser.cjs` проверяет возврат без браузерного кэша страниц, `node storefront/tests/pull-refresh.browser.cjs` — обновление каталога касанием, `node storefront/tests/catalog-startup.browser.cjs` — заставку при перезагрузке с задержкой или сбоем стилей.
