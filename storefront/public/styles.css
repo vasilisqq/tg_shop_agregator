@@ -1014,9 +1014,7 @@ img { display: block; max-width: 100%; }
 .photo-message { inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: max-content; max-width: calc(100% - 112px); padding: .4rem .65rem; border-radius: var(--control-radius); background: var(--photo-overlay); color: var(--muted); text-align: center; }
 .photo-loading { position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: min(30%, 92px); margin: 0; pointer-events: none; }
 .photo-message .button { margin-block-start: .4rem; }
-.product-category { color: var(--muted); font-size: .9rem; font-weight: 550; letter-spacing: .04em; }
-.product-info h1 { margin-top: .3rem; font-size: clamp(1.85rem, 3.7vw, 2.85rem); font-weight: 680; line-height: 1.08; letter-spacing: -.04em; }
-.product-info > h1:first-child { margin-block-start: 0; }
+.product-info h1 { font-size: clamp(1.85rem, 3.7vw, 2.85rem); font-weight: 680; line-height: 1.08; letter-spacing: -.04em; }
 .product-brand { display: flex; flex-wrap: wrap; gap: .1rem .55rem; margin-block-start: .5rem; color: var(--muted); font-size: .95rem; }
 .product-brand strong { color: var(--text); font-weight: 600; }
 .product-price {

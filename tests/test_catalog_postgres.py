@@ -501,7 +501,9 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
     )
     assert (
         markup.status_code == 200
-        and "<h1>Тёмная куртка</h1>" in markup.text
+        and "<h1>Куртки</h1>" in markup.text
+        and "<title>Куртки</title>" in markup.text
+        and coat.name not in markup.text
         and "<span>Бренд</span> <strong>Acme</strong>" in markup.text
         and "<h2>Описание</h2>" in markup.text
         and "Плотный хлопок.\nПодкладка без дефектов." in markup.text

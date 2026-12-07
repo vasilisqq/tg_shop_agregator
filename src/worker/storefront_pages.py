@@ -39,15 +39,10 @@ def _gallery(photos: list[str]) -> str:
 
 def _product_content(detail: StorefrontDetail) -> tuple[str, str]:
     card = detail.card
-    title = detail.name or card.category or card.brand or "Объявление"
-    category = (
-        f'<p class="product-category">{escape(card.category)}</p>'
-        if card.category and card.category.casefold() != title.casefold()
-        else ""
-    )
+    title = card.category or "Объявление"
     brand = (
         f'<p class="product-brand"><span>Бренд</span> <strong>{escape(card.brand)}</strong></p>'
-        if card.brand and card.brand.casefold() != title.casefold()
+        if card.brand
         else ""
     )
     price = escape(card.price or "Итоговая цена не указана")
@@ -110,7 +105,7 @@ def _product_content(detail: StorefrontDetail) -> tuple[str, str]:
     )
     return title, (
         f'<article class="product-layout"><div class="product-overview">{_gallery(detail.photos)}'
-        f'<div class="product-info">{category}<h1>{escape(title)}</h1>{brand}'
+        f'<div class="product-info"><h1>{escape(title)}</h1>{brand}'
         f'<p class="product-price">{price}</p>{change}{sales}{links}{size_row}{short_measures}</div></div>'
         f"{details}</article>"
     )

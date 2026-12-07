@@ -41,6 +41,29 @@ async def test_public_detail_omits_contact_and_link_text(value):
 
 
 @pytest.mark.parametrize(
+    ("category", "heading"),
+    [("Куртки & пальто", "Куртки &amp; пальто"), (None, "Объявление")],
+)
+async def test_product_page_titles_the_lot_by_category_not_full_name(category, heading):
+    detail = StorefrontDetail(
+        card=StorefrontCard(
+            id=uuid4(), brand="Acme", category=category, price="2 900 ₽", price_change=None,
+            size=[], sales=[], cover=None,
+        ),
+        name="Тёмная куртка с подкладкой",
+        description=None,
+        measures=None,
+        photos=[],
+        can_contact=False,
+        can_open_source=False,
+    )
+    markup = render_product({}, detail)
+    assert f"<title>{heading}</title>" in markup and f"<h1>{heading}</h1>" in markup
+    assert detail.name not in markup and 'class="product-category"' not in markup
+    assert "<span>Бренд</span> <strong>Acme</strong>" in markup
+
+
+@pytest.mark.parametrize(
     ("measures", "is_short"),
     [
         ("42 × 28 × 14 см", True),
@@ -51,10 +74,10 @@ async def test_public_detail_omits_contact_and_link_text(value):
 async def test_product_page_keeps_long_details_below_the_overview(measures, is_short):
     detail = StorefrontDetail(
         card=StorefrontCard(
-            id=uuid4(), brand=None, category=None, price="2 900 ₽", price_change=None,
+            id=uuid4(), brand=None, category="Свитер", price="2 900 ₽", price_change=None,
             size=["M"], sales=[], cover=None,
         ),
-        name="Свитер",
+        name="Свитер из шерсти",
         description="Шерсть & хлопок.\n\nВторой абзац.",
         measures=measures,
         photos=[],
