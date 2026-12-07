@@ -197,20 +197,24 @@ class StorefrontRepository(CatalogRepository):
         )
         categories: dict[int, str] = {}
         brands: dict[str, str] = {}
+        branch_brands: dict[int, set[str]] = defaultdict(set)
         direct_sizes: dict[int, dict[str, str]] = defaultdict(dict)
 
-        def add(choices: dict[str, str], text: str) -> None:
+        def add(choices: dict[str, str], text: str) -> str:
             key = text.lower()
             choices[key] = min(choices.get(key, text), text)
+            return key
 
         async for kind, brand, values, seller in result:
-            if label := display_text(brand, seller, 100):
-                add(brands, label.strip())
+            label = display_text(brand, seller, 100)
+            brand_key = add(brands, label.strip()) if label else None
             if kind is None:
                 continue
             for id_, name in ancestry(kind).items():
                 if id_ > 0 and id_ not in categories and display_text(name, seller):
                     categories[id_] = name
+                if brand_key is not None:
+                    branch_brands[id_].add(brand_key)
             for value in (values or [])[:12]:
                 if size := display_text(value, seller, 32):
                     add(direct_sizes[kind], size.strip())
@@ -236,6 +240,7 @@ class StorefrontRepository(CatalogRepository):
                         None,
                     ),
                     sizes=sorted(sizes[id_].values()),
+                    brands=[brands[key] for key in sorted(branch_brands[id_])],
                 )
                 for id_, name in sorted(
                     categories.items(), key=lambda entry: (entry[1].lower(), entry[0])

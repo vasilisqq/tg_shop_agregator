@@ -432,8 +432,20 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
     filters = (await api.get("/api/v1/filters")).json()
     assert filters == {
         "categories": [
-            {"id": 732, "name": "Брюки", "parent_id": None, "sizes": ["32", "S"]},
-            {"id": 731, "name": "Куртки", "parent_id": None, "sizes": ["42", "M"]},
+            {
+                "id": 732,
+                "name": "Брюки",
+                "parent_id": None,
+                "sizes": ["32", "S"],
+                "brands": ["Step"],
+            },
+            {
+                "id": 731,
+                "name": "Куртки",
+                "parent_id": None,
+                "sizes": ["42", "M"],
+                "brands": ["<b>Example</b> & Co", "Acme"],
+            },
         ],
         "brands": ["<b>Example</b> & Co", "Acme", "Step"],
     }
@@ -659,10 +671,13 @@ async def test_storefront_category_branches_use_only_visible_lots(db, storefront
             (shop, 8813, card("Лёгкая куртка", "2 000 ₽", brand="Dune", size="L")),
             (shop, 8814, card("Брюки", "900 ₽", brand="Denim", size="32")),
             (shop, 8815, card("Кроссовки", "100 ₽", brand="Step", size="43")),
+            (shop, 8815, card("Ботинки", "200 ₽", brand=" graphite ", size="41")),
             (shop, 8820, redacted),
             (hidden, 8817, card("Скрытые", "100 ₽", brand="Hidden", size="88")),
             (hidden, 8818, card("Недоступные", "100 ₽", brand="Private", size="99")),
+            (hidden, 8811, card("Скрытое пальто", "100 ₽", brand="Step")),
             (shop, 8818, card("Продано", "100 ₽", brand="Sold", size="70")),
+            (shop, 8812, card("Продана куртка", "100 ₽", brand="Denim")),
         ]
         for msg, (channel, kind, item) in enumerate(lots, start=80):
             publication = await service.save(
@@ -673,7 +688,7 @@ async def test_storefront_category_branches_use_only_visible_lots(db, storefront
                 photos=[],
             )
             assert publication is not None
-            if item.brand == "Sold":
+            if item.name in ("Продано", "Продана куртка"):
                 await session.execute(
                     update(Post)
                     .where(Post.publication_id == publication)
@@ -694,16 +709,20 @@ async def test_storefront_category_branches_use_only_visible_lots(db, storefront
         "Weave",
     ]
     assert {
-        category["id"]: (category["parent_id"], category["sizes"])
+        category["id"]: (category["parent_id"], category["sizes"], category["brands"])
         for category in filters["categories"]
     } == {
-        8810: (None, ["32", "L", "M", "XL", "Единый"]),
-        8811: (8810, ["L", "M", "XL"]),
-        8812: (8811, ["L", "M"]),
-        8813: (8812, ["L", "M"]),
-        8814: (8810, ["32"]),
-        8815: (None, ["43"]),
-        8820: (8810, ["Единый"]),
+        8810: (
+            None,
+            ["32", "L", "M", "XL", "Единый"],
+            ["Denim", "Dune", "Graphite", "Hill", "Slate", "Weave"],
+        ),
+        8811: (8810, ["L", "M", "XL"], ["Dune", "Graphite", "Hill", "Slate"]),
+        8812: (8811, ["L", "M"], ["Dune", "Graphite", "Slate"]),
+        8813: (8812, ["L", "M"], ["Dune", "Slate"]),
+        8814: (8810, ["32"], ["Denim"]),
+        8815: (None, ["41", "43"], ["Graphite", "Step"]),
+        8820: (8810, ["Единый"], ["Weave"]),
     }
 
     async def brands(category_id, **params):
@@ -738,6 +757,8 @@ async def test_storefront_category_branches_use_only_visible_lots(db, storefront
         max_price=3500,
     ) == ["Slate"]
     assert await brands(8814, size="L") == []
+    assert await brands(8811, brand="Step") == []
+    assert await brands(8812, brand="Denim") == []
     for category_id in (8816, 8818, 8821, 2**31 - 1):
         assert await brands(category_id) == []
 
@@ -924,9 +945,10 @@ async def test_private_panel_shows_registered_channels_and_cards_without_allowli
             await channels.upsert(channel.id, channel.title, channel.username)
         assert await channels.enable_live(monitored.id, 1)
         service = PublicationService(session)
+        # Keep these fixtures ahead of older lots in the shared test database.
         for message_id, name in ((1, "Active lot"), (2, "Sold lot")):
             await service.save(
-                [snap(monitored, message_id, "private_source_text")],
+                [snap(monitored, message_id, "private_source_text", date=NOW)],
                 "cloth_description",
                 cards=[card(name, "2 000 ₽", brand="Sample")],
                 photos=[
@@ -936,7 +958,7 @@ async def test_private_panel_shows_registered_channels_and_cards_without_allowli
                 ],
             )
         await service.save(
-            [snap(monitored, 3, "Продано", reply=2)],
+            [snap(monitored, 3, "Продано", date=NOW, reply=2)],
             "sold",
             cards=[],
             photos=[],

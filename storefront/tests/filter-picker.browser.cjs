@@ -11,7 +11,12 @@ async function checkDesktop(browser, origin) {
   try {
     const catalog = `${origin}/?q=e&sort=price_desc`;
     const loads = [];
-    page.on("request", (request) => { if (listings(new URL(request.url()))) loads.push(request.url()); });
+    let facetLoads = 0;
+    page.on("request", (request) => {
+      const url = new URL(request.url());
+      if (listings(url)) loads.push(url);
+      if (url.pathname === "/api/v1/filters") facetLoads++;
+    });
     await page.goto(catalog);
     const cards = page.locator(".card-open");
     await cards.first().waitFor();
@@ -24,6 +29,7 @@ async function checkDesktop(browser, origin) {
     const brandList = dialog.getByRole("listbox", { name: "Бренд" });
     const sizeList = dialog.getByRole("listbox", { name: "Размер" });
     const category = dialog.locator("#filter-category");
+    const categoryChoice = (name) => dialog.getByRole("button", { name, exact: true });
     const selected = (list) => list.getByRole("option", { selected: true });
     assert.equal(await size.isDisabled(), true);
     assert.equal(await size.locator(".filter-value").textContent(), "Сначала выберите категорию");
@@ -48,7 +54,22 @@ async function checkDesktop(browser, origin) {
     await brand.press("Enter");
     assert.equal(await brand.locator(".filter-value").textContent(), "NORTH SIGNAL");
     await category.click();
-    await dialog.getByRole("button", { name: "Обувь", exact: true }).click();
+    const trousers = categoryChoice("Брюки");
+    assert.equal(await trousers.isVisible(), true);
+    assert.equal(await trousers.isDisabled(), true);
+    await trousers.click({ force: true });
+    assert.equal(await trousers.evaluate((element) => {
+      element.focus();
+      return element === document.activeElement;
+    }), false, "unavailable category names cannot receive keyboard focus");
+    assert.equal(await category.locator(".category-value").textContent(), "Все категории");
+    assert.equal(await categoryChoice("Верх").isDisabled(), true);
+    await categoryChoice("Подкатегории: Верх").click();
+    assert.equal(await categoryChoice("Худи").isVisible(), true);
+    assert.equal(await categoryChoice("Худи").isDisabled(), true);
+    await categoryChoice("Подкатегории: Обувь").click();
+    assert.equal(await categoryChoice("Кроссовки").isEnabled(), true);
+    await categoryChoice("Обувь").click();
     await size.press("ArrowDown");
     assert.deepEqual((await sizeList.getByRole("option").allTextContents()).map((label) => label.trim()), ["Любой", "42", "43"]);
     await size.press("ArrowDown");
@@ -65,15 +86,34 @@ async function checkDesktop(browser, origin) {
     assert.equal(await brandList.isHidden(), true);
     await sizeList.getByRole("option", { name: "42", exact: true }).click();
     assert.equal(await size.locator(".filter-value").textContent(), "42");
+    await brand.click();
+    await brandList.getByRole("option", { name: "Все бренды" }).click();
     await category.click();
-    await dialog.getByRole("button", { name: "Брюки", exact: true }).click();
+    await trousers.click();
     assert.equal(await size.locator(".filter-value").textContent(), "Любой", "clear an incompatible size on a category change");
     await category.click();
-    await dialog.getByRole("button", { name: "Обувь", exact: true }).click();
+    await categoryChoice("Обувь").click();
+    await brand.press("ArrowDown");
+    assert.deepEqual(await brandList.locator('[aria-disabled="true"] span').allTextContents(),
+      ["DISTRICT 09", "MUTE EDITION", "NULL FORM", "OBJECT SYSTEM"]);
+    await brandList.getByRole("option", { name: "OBJECT SYSTEM" }).click({ force: true });
+    assert.equal(await brand.locator(".filter-value").textContent(), "Все бренды");
+    await brand.press("o");
+    assert.equal(await activeOption(brand), "Все бренды", "typeahead skips unavailable brands");
+    await brand.press("ArrowDown");
+    assert.equal(await activeOption(brand), "NORTH SIGNAL");
+    await brand.press("End");
+    assert.equal(await activeOption(brand), "NORTH SIGNAL");
+    await brand.press("ArrowUp");
+    assert.equal(await activeOption(brand), "Все бренды");
+    await brand.press("n");
+    await brand.press("Enter");
+    assert.equal(await brand.locator(".filter-value").textContent(), "NORTH SIGNAL");
     await size.click();
     await sizeList.getByRole("option", { name: "42", exact: true }).click();
     assert.equal(page.url(), catalog);
     assert.equal(loads.length, 1, "do not load the catalog while editing draft filters");
+    assert.equal(facetLoads, 1, "do not reload facets on draft changes");
 
     const request = page.waitForRequest((entry) => listings(new URL(entry.url())));
     await dialog.getByRole("button", { name: "Применить" }).click();
@@ -139,6 +179,10 @@ async function checkTouch(browser, origin) {
 
     await page.getByRole("button", { name: "Фильтры", exact: true }).tap();
     await page.locator("#filter-category").tap();
+    const trousers = page.getByRole("button", { name: "Брюки", exact: true });
+    assert.equal(await trousers.isDisabled(), true);
+    await trousers.tap({ force: true });
+    assert.equal(await page.locator(".category-value").textContent(), "Все категории");
     await page.getByRole("button", { name: "Обувь", exact: true }).tap();
     await size.tap();
     const sizes = page.getByRole("listbox", { name: "Размер" });
@@ -149,6 +193,60 @@ async function checkTouch(browser, origin) {
     assert.equal(await size.evaluate((element) => getComputedStyle(element).webkitTapHighlightColor), "rgba(0, 0, 0, 0)");
     await last.tap();
     assert.equal(await size.locator(".filter-value").textContent(), "43");
+
+    const brand = page.getByRole("combobox", { name: "Бренд" });
+    await brand.tap();
+    const inactive = list.getByRole("option", { name: "MUTE EDITION" });
+    assert.equal(await inactive.isVisible(), true);
+    assert.equal(await inactive.isDisabled(), true);
+    assert.equal(await inactive.evaluate((element) => getComputedStyle(element).cursor), "not-allowed");
+    await inactive.tap({ force: true });
+    assert.equal(await brand.locator(".filter-value").textContent(), "NORTH SIGNAL");
+    assert.equal(await list.isVisible(), true);
+  } finally {
+    await page.close();
+  }
+}
+
+async function checkSavedFilters(browser, origin) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  try {
+    const filters = page.getByRole("button", { name: "Фильтры", exact: true });
+    const category = page.locator("#filter-category");
+    const choice = (name) => page.getByRole("button", { name, exact: true });
+    const brand = page.getByRole("combobox", { name: "Бренд" });
+    const brandList = page.getByRole("listbox", { name: "Бренд" });
+    for (const [id, name, label] of [["11", "Кожанка", "MUTE EDITION"], ["888", null, "Past"]]) {
+      const catalog = `${origin}/?${new URLSearchParams({ category: id, brand: label, size: "M" })}`;
+      await page.goto(catalog);
+      await page.locator("#empty").waitFor();
+      await filters.click();
+      await category.click();
+      if (name) {
+        assert.equal(await choice("Верхняя одежда").isEnabled(), true, "a parent includes its descendants");
+        assert.equal(await choice("Тренч").isEnabled(), true, "the saved path is expanded");
+        assert.equal(await choice(name).isDisabled(), true);
+        assert.equal(await choice(name).getAttribute("aria-current"), "true");
+      } else {
+        assert.equal(await category.locator(".category-value").textContent(), "Недоступная категория");
+        assert.equal(await choice("Верхняя одежда").isDisabled(), true);
+      }
+      await brand.press("ArrowDown");
+      assert.equal(await activeOption(brand), "Все бренды");
+      assert.equal(await brandList.getByRole("option", { name: label, selected: true }).isDisabled(), true);
+      await choice("Применить").click();
+      assert.equal(page.url(), catalog, "opening and applying must not broaden a saved combination");
+
+      await filters.click();
+      await category.click();
+      await choice("Все категории").click();
+      await brand.click();
+      assert.equal(await brandList.getByRole("option", { name: label }).isEnabled(), name !== null);
+      await brandList.getByRole("option", { name: "Все бренды" }).click();
+      await category.click();
+      assert.equal(await choice("Верхняя одежда").isEnabled(), true);
+      assert.equal(page.url(), catalog, "clearing in the dialog remains a draft");
+    }
   } finally {
     await page.close();
   }
@@ -160,7 +258,8 @@ async function check() {
   try {
     await checkDesktop(browser, origin);
     await checkTouch(browser, origin);
-    console.log("Custom brand and size pickers work with keyboard and touch without changing when filters apply.");
+    await checkSavedFilters(browser, origin);
+    console.log("Category and brand availability works with keyboard and touch without changing when filters apply.");
   } finally {
     await browser.close();
   }

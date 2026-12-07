@@ -833,7 +833,7 @@ img { display: block; max-width: 100%; }
 .filter-option .icon { flex: none; width: 16px; height: 16px; }
 .filter-option[aria-selected="false"] .icon { visibility: hidden; }
 .filter-option[aria-selected="false"]:first-child { color: var(--muted); }
-.filter-option[aria-selected="false"]:active { background: var(--hover); }
+.filter-option[aria-selected="false"]:not([aria-disabled="true"]):active { background: var(--hover); }
 .filter-option[aria-selected="true"] {
   background: var(--hover);
   background: color-mix(in srgb, var(--accent) 12%, var(--field));
@@ -841,10 +841,17 @@ img { display: block; max-width: 100%; }
   font-weight: 620;
 }
 
+.category-choice:disabled, .filter-option[aria-disabled="true"] {
+  color: var(--dim);
+  cursor: not-allowed;
+  opacity: 1;
+}
+
 .filter-trigger:focus-visible + .filter-options [data-active] { outline: 1px solid currentColor; outline-offset: -2px; }
 
 @media (hover: hover) {
-  .category-choice:hover, .category-expand:hover, .filter-option[aria-selected="false"]:hover { background: var(--hover); }
+  .category-choice:enabled:hover, .category-expand:hover,
+  .filter-option[aria-selected="false"]:not([aria-disabled="true"]):hover { background: var(--hover); }
 }
 
 .price-range input { appearance: textfield; font-variant-numeric: tabular-nums; }
@@ -1130,6 +1137,7 @@ img { display: block; max-width: 100%; }
   .startup-track::before { forced-color-adjust: none; background: Highlight; }
   .choice input:checked + span { forced-color-adjust: none; background: Highlight; color: HighlightText; }
   .choice input:checked + span::after { content: none; }
+  .category-choice:disabled, .filter-option[aria-disabled="true"] { color: GrayText; }
   .search:focus-within::after { border-color: Highlight; }
 }
 

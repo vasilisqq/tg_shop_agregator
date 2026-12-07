@@ -255,23 +255,26 @@ async def products(query: Annotated[StorefrontQuery, Query()]) -> StorefrontPage
 
 @app.get("/api/v1/filters")
 def filters() -> StorefrontFilters:
-    return StorefrontFilters(
-        categories=[
+    categories = []
+    for category_id, (parent, name) in CATEGORIES.items():
+        cards = [
+            lot.detail.card
+            for lot in LOTS.values()
+            if _category_matches(category_id, lot)
+        ]
+        if not cards:
+            continue
+        categories.append(
             StorefrontCategory(
                 id=category_id,
                 parent_id=parent,
                 name=name,
-                sizes=sorted(
-                    {
-                        size
-                        for lot in LOTS.values()
-                        if _category_matches(category_id, lot)
-                        for size in lot.detail.card.size
-                    }
-                ),
+                sizes=sorted({size for card in cards for size in card.size}),
+                brands=sorted({brand for card in cards if (brand := card.brand)}),
             )
-            for category_id, (parent, name) in CATEGORIES.items()
-        ],
+        )
+    return StorefrontFilters(
+        categories=categories,
         brands=sorted(
             {brand for lot in LOTS.values() if (brand := lot.detail.card.brand)}
         ),

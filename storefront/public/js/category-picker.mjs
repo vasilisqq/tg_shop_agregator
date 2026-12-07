@@ -63,10 +63,16 @@ export function createCategoryPicker(trigger, list, template, onSelect) {
     setChoice(selected);
   }
 
+  function setAvailability(isAvailable) {
+    for (const [id, choice] of choices) {
+      choice.disabled = id !== "all" && !isAvailable(id);
+    }
+  }
+
   trigger.addEventListener("click", () => setExpanded(trigger, list, list.hidden));
   list.addEventListener("click", ({ target }) => {
     const button = target.closest("button");
-    if (!button) return;
+    if (!button || button.disabled) return;
     if (button.matches(".category-expand")) {
       const group = document.getElementById(button.getAttribute("aria-controls"));
       setExpanded(button, group, group.hidden);
@@ -85,5 +91,5 @@ export function createCategoryPicker(trigger, list, template, onSelect) {
     setExpanded(trigger, list, false);
   });
 
-  return { get value() { return value; }, reset };
+  return { get value() { return value; }, reset, setAvailability };
 }

@@ -3,8 +3,8 @@ import {
   indexCategories, readState, sortSizes, writeState,
 } from "./catalog.mjs";
 import { catalogReturnPosition, discardProductVisit } from "./catalog-history.mjs";
-import { createCategoryPicker } from "./category-picker.mjs";
-import { createFilterPicker } from "./filter-picker.mjs";
+import { createCategoryPicker } from "./category-picker.mjs?v=facet-availability";
+import { createFilterPicker } from "./filter-picker.mjs?v=facet-availability";
 import { createCoverLoader, json, waitUpTo } from "./loading.mjs";
 import { bindProductNavigation } from "./product-navigation.mjs?v=unavailable-refresh";
 import { bindPullRefresh } from "./pull-refresh.mjs";
@@ -30,11 +30,15 @@ const cardTemplate = byId("card-template");
 const tail = byId("feed-end");
 const loadCover = createCoverLoader();
 const optionTemplate = byId("filter-option-template");
-const brandPicker = createFilterPicker(byId("filter-brand"), byId("brand-options"), optionTemplate, updateDraft);
+const brandPicker = createFilterPicker(byId("filter-brand"), byId("brand-options"), optionTemplate, () => {
+  updateCategoryAvailability();
+  updateDraft();
+});
 const sizePicker = createFilterPicker(byId("filter-size"), byId("size-options"), optionTemplate, updateDraft);
 const categoryPicker = createCategoryPicker(
   byId("filter-category"), byId("category-options"), byId("category-item-template"),
   (category) => {
+    updateBrandAvailability();
     fillSize(category === "all" ? "" : sizePicker.value);
     updateDraft();
   },
@@ -445,6 +449,25 @@ function availableValue(values, value) {
   return values.find((item) => item.toLowerCase() === value.toLowerCase());
 }
 
+function updateBrandAvailability() {
+  if (!facets) return;
+  const category = categoryPicker.value;
+  const branch = facets.categories.get(category);
+  // Older facet responses lack branch brands; an unknown category has no matches.
+  const unrestricted = category === "all" || (branch && !branch.brands);
+  const allowed = new Set(unrestricted ? facets.brands : branch?.brands);
+  brandPicker.setAvailability((brand) => !brand || allowed.has(brand));
+}
+
+function updateCategoryAvailability() {
+  if (!facets) return;
+  const brand = brandPicker.value;
+  const known = facets.brands.includes(brand);
+  categoryPicker.setAvailability((id) => !brand || (
+    known && (facets.categories.get(id).brands?.includes(brand) ?? true)
+  ));
+}
+
 function fillSize(size, keepSaved = false) {
   const category = categoryPicker.value;
   const sizes = sortSizes(facets?.categories.get(category)?.sizes ?? []);
@@ -466,6 +489,8 @@ function fillChoices({ category, brand, size }) {
   const brandOptions = [["", "Все бренды"], ...brands.map((value) => [value, value])];
   if (brand && !chosenBrand) brandOptions.push([brand, brand]);
   brandPicker.reset(brandOptions, chosenBrand ?? brand, !facets);
+  updateBrandAvailability();
+  updateCategoryAvailability();
   fillSize(size, true);
 }
 

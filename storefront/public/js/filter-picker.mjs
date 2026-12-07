@@ -10,6 +10,15 @@ export function createFilterPicker(trigger, list, template, onSelect) {
   let prefix = "";
   let lastTyped = 0;
 
+  const canChoose = (index) => options[index] && !options[index].disabled;
+
+  function availableFrom(index, step) {
+    for (; options[index]; index += step) {
+      if (canChoose(index)) return index;
+    }
+    return -1;
+  }
+
   function markSelected(index) {
     options[selected]?.element.setAttribute("aria-selected", "false");
     selected = index;
@@ -20,6 +29,7 @@ export function createFilterPicker(trigger, list, template, onSelect) {
   }
 
   function moveTo(index) {
+    if (!canChoose(index)) return;
     options[active]?.element.removeAttribute("data-active");
     active = index;
     const { element } = options[index];
@@ -29,13 +39,15 @@ export function createFilterPicker(trigger, list, template, onSelect) {
   }
 
   function open(index = selected) {
+    const first = canChoose(index) ? index : availableFrom(0, 1);
+    if (first < 0) return;
     openPickers.get(dialog)?.();
     openPickers.set(dialog, close);
     list.hidden = false;
     trigger.setAttribute("aria-expanded", "true");
     trigger.focus({ preventScroll: true });
     list.scrollIntoView({ block: "nearest" });
-    moveTo(index);
+    moveTo(first);
   }
 
   function close() {
@@ -62,6 +74,7 @@ export function createFilterPicker(trigger, list, template, onSelect) {
   }
 
   function choose(index) {
+    if (trigger.disabled || list.hidden || !canChoose(index)) return;
     markSelected(index);
     close();
     returnFocus();
@@ -76,12 +89,27 @@ export function createFilterPicker(trigger, list, template, onSelect) {
       element.id = `${list.id}-${index}`;
       element.firstElementChild.textContent = label;
       fragment.append(element);
-      return { element, label, value: key };
+      return { element, label, value: key, disabled: false };
     });
     list.replaceChildren(fragment);
     selected = -1;
     markSelected(Math.max(0, options.findIndex((option) => option.value === value)));
     trigger.disabled = disabled;
+  }
+
+  function setAvailability(isAvailable) {
+    for (const option of options) {
+      const disabled = !isAvailable(option.value);
+      if (option.disabled === disabled) continue;
+      option.disabled = disabled;
+      if (disabled) option.element.setAttribute("aria-disabled", "true");
+      else option.element.removeAttribute("aria-disabled");
+    }
+    if (!list.hidden && !canChoose(active)) {
+      const first = availableFrom(0, 1);
+      if (first < 0) close();
+      else moveTo(first);
+    }
   }
 
   function typeAhead(key, time) {
@@ -92,7 +120,7 @@ export function createFilterPicker(trigger, list, template, onSelect) {
     const start = active + (repeated ? 1 : 0);
     for (let i = 0; i < options.length; i++) {
       const index = (start + i) % options.length;
-      if (options[index].label.toLocaleLowerCase("ru").startsWith(repeated ? letter : prefix)) {
+      if (canChoose(index) && options[index].label.toLocaleLowerCase("ru").startsWith(repeated ? letter : prefix)) {
         moveTo(index);
         break;
       }
@@ -117,6 +145,7 @@ export function createFilterPicker(trigger, list, template, onSelect) {
   });
 
   trigger.addEventListener("keydown", (event) => {
+    if (trigger.disabled) return;
     const { key } = event;
     if (key === "Escape") return dismiss(event);
     if (key === "Tab") return close();
@@ -130,8 +159,10 @@ export function createFilterPicker(trigger, list, template, onSelect) {
     } else if (["ArrowUp", "ArrowDown", "Home", "End"].includes(key)) {
       event.preventDefault();
       prefix = "";
-      const index = key === "Home" ? 0 : key === "End" ? options.length - 1 : list.hidden ? selected
-        : Math.max(0, Math.min(options.length - 1, active + (key === "ArrowUp" ? -1 : 1)));
+      const step = key === "ArrowUp" ? -1 : 1;
+      const index = key === "Home" ? availableFrom(0, 1)
+        : key === "End" ? availableFrom(options.length - 1, -1)
+        : list.hidden ? selected : availableFrom(active + step, step);
       if (list.hidden) open(index);
       else moveTo(index);
     } else if ([...key].length === 1) {
@@ -147,5 +178,5 @@ export function createFilterPicker(trigger, list, template, onSelect) {
   dialog.addEventListener("cancel", dismiss);
   dialog.addEventListener("close", close);
 
-  return { get value() { return options[selected]?.value ?? ""; }, reset };
+  return { get value() { return options[selected]?.value ?? ""; }, reset, setAvailability };
 }

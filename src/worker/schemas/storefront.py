@@ -50,6 +50,7 @@ class StorefrontCategory(BaseModel):
     name: str
     parent_id: int | None
     sizes: list[str]
+    brands: list[str]
 
 
 class StorefrontFilters(BaseModel):
