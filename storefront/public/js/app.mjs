@@ -2,11 +2,12 @@ import {
   DEFAULT_REFINEMENTS, MAX_PRICE, cleanQuery, formatPrice, listingURL, productURL,
   indexCategories, readState, sortSizes, writeState,
 } from "./catalog.mjs";
+import { catalogReturnPosition, discardProductVisit } from "./catalog-history.mjs";
 import { createCategoryPicker } from "./category-picker.mjs";
 import { createCoverLoader, json, waitUpTo } from "./loading.mjs";
+import { bindProductNavigation } from "./product-navigation.mjs";
 
 const STARTUP_PRELOAD_BUDGET = 1200;
-const PRODUCT_NAVIGATION_BUDGET = 7000;
 const LEAD_COVERS = 4;
 const FEED_LOOKAHEAD = 640;
 
@@ -14,7 +15,7 @@ const byId = (id) => document.getElementById(id);
 const search = byId("search");
 const sortControl = byId("sort-control");
 const grid = byId("items");
-const productStartup = byId("product-startup");
+const productView = byId("product-view");
 const status = byId("result-count");
 const filterButton = byId("filter-button");
 const filterReset = byId("filter-reset");
@@ -44,7 +45,16 @@ let searchTimer;
 let facets;
 let facetStatus;
 let facetRequest;
-let productStartupTimer;
+let catalogHref = location.href;
+let returnTop = catalogReturnPosition();
+
+discardProductVisit();
+if (returnTop !== null) {
+  // Do not keep reapplying the saved position if the buyer takes over before the feed catches up.
+  for (const event of ["wheel", "pointerdown", "keydown"]) {
+    window.addEventListener(event, () => { returnTop = null; }, { passive: true, once: true });
+  }
+}
 
 minField.max = maxField.max = String(MAX_PRICE);
 
@@ -99,6 +109,8 @@ function activeDetails() {
 }
 
 function renderControls() {
+  // WebKit resets autocomplete="off" inputs to their default value in the page cache.
+  if (search.defaultValue !== state.q) search.defaultValue = state.q;
   if (search.value !== state.q) search.value = state.q;
   for (const option of sortControl.querySelectorAll('input[name="sort"]')) option.checked = option.value === state.sort;
   byId("search-clear").hidden = !state.q;
@@ -178,6 +190,14 @@ function appendBatch(list, batch) {
   } else renderEmpty();
 }
 
+function restoreScroll(list) {
+  if (returnTop === null) return;
+  // An uncached visit initially has no grid height. Let the existing tail loader
+  // append one batch at a time if the saved position is deeper than this batch.
+  window.scrollTo(0, returnTop);
+  if (window.scrollY >= returnTop - 1 || list.nextOffset === null) returnTop = null;
+}
+
 async function prepareNext(list) {
   if (list.nextOffset === null || list.pending || list.buffered || list.failed) return;
   list.pending = true;
@@ -192,6 +212,7 @@ async function prepareNext(list) {
 }
 
 function warmNext(list) {
+  if (!productView.hidden) return;
   // Warm only the next listing response, not its off-screen images.
   const connection = navigator.connection;
   if (!connection?.saveData && !["slow-2g", "2g"].includes(connection?.effectiveType)) {
@@ -201,15 +222,17 @@ function warmNext(list) {
 }
 
 function scheduleTail() {
-  if (tailFrame !== undefined) return;
+  if (!productView.hidden || tailFrame !== undefined) return;
   tailFrame = requestAnimationFrame(() => {
     tailFrame = undefined;
     const list = feed;
-    if (!list || tail.hidden || tail.getBoundingClientRect().top > window.innerHeight + FEED_LOOKAHEAD) return;
+    if (!productView.hidden || !list || tail.hidden
+        || tail.getBoundingClientRect().top > window.innerHeight + FEED_LOOKAHEAD) return;
     if (list.buffered) {
       const batch = list.buffered;
       list.buffered = null;
       appendBatch(list, batch);
+      restoreScroll(list);
       startCovers(list, batch);
       warmNext(list);
     } else if (list.failed) {
@@ -245,15 +268,18 @@ async function loadFirst(list) {
         byId("startup").hidden = true;
         for (const id of ["catalog-ui", "catalog-skip", "about"]) byId(id).hidden = false;
       }
+      restoreScroll(list);
       warmNext(list);
     }
   }
 }
 
 function syncURL() {
+  if (location.pathname !== "/") return;
   const url = new URL(location.href);
   writeState(state, url.searchParams);
   if (url.href !== location.href) history.replaceState(history.state, "", url);
+  catalogHref = location.href;
 }
 
 function refresh(typing = false) {
@@ -276,6 +302,7 @@ function refresh(typing = false) {
 
 function changeFilters(patch, typing = false) {
   if (Object.entries(patch).every(([key, value]) => state[key] === value)) return;
+  returnTop = null;
   state = { ...state, ...patch };
   renderControls();
   refresh(typing);
@@ -309,22 +336,20 @@ byId("feed-retry").addEventListener("click", () => {
   void prepareNext(feed);
 });
 
-function dismissProductStartup() {
-  productStartup.hidden = true;
-  clearTimeout(productStartupTimer);
-}
-
-grid.addEventListener("click", (event) => {
-  if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-  if (!event.target.closest(".card-open")) return;
-  // Keep native navigation and show the scene while the product HTML is on its way.
-  productStartup.hidden = false;
-  clearTimeout(productStartupTimer);
-  productStartupTimer = setTimeout(dismissProductStartup, PRODUCT_NAVIGATION_BUDGET);
-});
-window.addEventListener("pagehide", dismissProductStartup);
-window.addEventListener("pageshow", (event) => {
-  if (event.persisted) dismissProductStartup();
+bindProductNavigation({
+  grid,
+  view: productView,
+  startup: byId("product-startup"),
+  catalogHref: () => catalogHref,
+  beforeProduct() {
+    if (filterDialog.open) filterDialog.close();
+  },
+  onCatalog() {
+    catalogHref = location.href;
+    const next = readState(new URLSearchParams(location.search));
+    if (writeState(next).toString() !== writeState(state).toString()) changeFilters(next);
+    scheduleTail();
+  },
 });
 
 if (typeof IntersectionObserver === "function") {
@@ -341,11 +366,6 @@ byId("back-to-top").addEventListener("click", (event) => {
   byId("catalog").focus({ preventScroll: true });
   const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
   window.scrollTo({ top: 0, behavior: reduceMotion ? "auto" : "smooth" });
-});
-
-window.addEventListener("popstate", () => {
-  const next = readState(new URLSearchParams(location.search));
-  changeFilters(next);
 });
 
 function setChoices(field, choices, value) {

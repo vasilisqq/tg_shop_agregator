@@ -7,9 +7,12 @@
   <title>$title</title>
   <link rel="icon" href="/assets/catalog.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="modulepreload" href="/js/catalog.mjs">
+  <link rel="modulepreload" href="/js/catalog-history.mjs">
+  <link rel="modulepreload" href="/js/product-gallery.mjs">
   <link rel="modulepreload" href="/js/loading.mjs">
   <link rel="modulepreload" href="/js/photo-swipe.mjs">
-  <script type="module" src="/js/product.mjs"></script>
+  <script type="module" src="/js/product.mjs?v=catalog-in-place"></script>
 </head>
 <body>
   <div class="product-startup product-preview-startup" id="product-startup"$startup_hidden>

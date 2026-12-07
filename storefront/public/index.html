@@ -9,9 +9,11 @@
   <link rel="icon" href="/assets/catalog.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
   <link rel="modulepreload" href="/js/catalog.mjs">
+  <link rel="modulepreload" href="/js/catalog-history.mjs">
   <link rel="modulepreload" href="/js/category-picker.mjs">
   <link rel="modulepreload" href="/js/loading.mjs">
-  <script type="module" src="/js/app.mjs"></script>
+  <link rel="modulepreload" href="/js/product-navigation.mjs">
+  <script type="module" src="/js/app.mjs?v=catalog-in-place"></script>
 </head>
 <body id="top">
   <div class="product-startup" id="product-startup" hidden>
@@ -41,6 +43,7 @@
     </div>
     <div class="startup-track" role="progressbar" aria-label="Загрузка карточки"></div>
   </div>
+  <div id="product-view" hidden></div>
   <svg class="svg-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <symbol id="arrow-up" viewBox="0 0 24 24"><path d="M12 20V5m-6 6 6-6 6 6"/></symbol>
     <symbol id="search-icon" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.75"/><path d="m15 15 4 4"/></symbol>
@@ -51,7 +54,7 @@
   </svg>
 
   <a class="skip-link" id="catalog-skip" href="#catalog" hidden>К каталогу</a>
-  <main class="shell">
+  <main class="shell" id="catalog-page">
     <section class="catalog" id="catalog" aria-labelledby="catalog-title" tabindex="-1">
       <div class="catalog-startup" id="startup">
         <div class="startup-scene" aria-hidden="true">
