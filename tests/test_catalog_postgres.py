@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -193,6 +194,11 @@ async def storefront(storefront_database_url, monkeypatch):
             assert await reader.scalar(
                 text("SELECT has_column_privilege('posts', 'description', 'SELECT')")
             )
+            for column in ("price_amount", "price_currency"):
+                assert await reader.scalar(
+                    text("SELECT has_column_privilege('posts', :column, 'SELECT')"),
+                    {"column": column},
+                )
             assert not await reader.scalar(
                 text("SELECT has_table_privilege('posts', 'SELECT')")
             )
@@ -474,7 +480,9 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
         and data["can_contact"]
         and data["can_open_source"]
     )
-    assert data["card"]["price"] == "3\u202f100 ₽" and data["card"]["sales"] == ["-10%"]
+    assert data["card"]["price_value"] == {"amount": 3100, "currency": "RUB"}
+    assert data["card"]["price"] == "3\u00a0100\u00a0₽"
+    assert data["card"]["sales"] == ["-10%"]
     preview, other = data["photos"]
     cover = preview + "?size=cover"
     assert cover == data["card"]["cover"]
@@ -484,6 +492,7 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
         "brand",
         "category",
         "price",
+        "price_value",
         "price_change",
         "size",
         "sales",
@@ -502,6 +511,8 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
         assert marker not in detail.text
     trousers_detail = (await api.get(detail_url(trousers.name))).json()
     assert trousers_detail["description"] is None
+    assert trousers_detail["card"]["price_value"] == {"amount": 80, "currency": "EUR"}
+    assert trousers_detail["card"]["price"] == "80\u00a0€"
     assert not trousers_detail["can_contact"] and trousers_detail["can_open_source"]
     redacted_detail = (await api.get(detail_url(redacted.name))).json()
     assert (
@@ -513,6 +524,7 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
     assert (
         redacted_detail["card"]["size"] == ["S"]
         and redacted_detail["card"]["price"] == "3000"
+        and redacted_detail["card"]["price_value"] is None
     )
     assert not redacted_detail["can_contact"] and not redacted_detail["can_open_source"]
     markup = await api.get(
@@ -526,6 +538,7 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
         and "<span>Бренд</span> <strong>Acme</strong>" in markup.text
         and "<h2>Описание</h2>" in markup.text
         and "Плотный хлопок.\nПодкладка без дефектов." in markup.text
+        and '<p class="product-price">3\u00a0100\u00a0₽</p>' in markup.text
         and "Замеры" in markup.text
         and "Длина 74 см" in markup.text
     )
@@ -608,7 +621,10 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
             .where(Message.channel_id == shop.id, Message.id == 47)
             .values(deleted=True)
         )
-    assert (await api.get(detail_url(coat.name))).json()["card"]["price"] == "4 500 ₽"
+    assert (await api.get(detail_url(coat.name))).json()["card"]["price_value"] == {
+        "amount": 4500,
+        "currency": "RUB",
+    }
     settings.CATALOG_CHANNEL_IDS.remove(shop.id)
     assert (await api.get(replacement)).status_code == 404
     assert (await api.get(new_cover)).status_code == 404
@@ -784,13 +800,89 @@ async def test_storefront_category_branches_use_only_visible_lots(db, storefront
     }
 
 
+async def test_storefront_stores_prices_without_guessing_currency(db, storefront):
+    api, settings = storefront
+    shop = Channel(
+        id=-1000000000232, username="typed_prices", title="Prices", live_enabled=True
+    )
+    settings.CATALOG_CHANNEL_IDS = [shop.id]
+    known = {
+        "2.990₽": ("2990", "RUB", "2 990 ₽"),
+        "2990 руб.": ("2990", "RUB", "2 990 ₽"),
+        "2 990 р.": ("2990", "RUB", "2 990 ₽"),
+        "RUB\n2 990": ("2990", "RUB", "2 990 ₽"),
+        "2.990,50 РУБЛЯ": ("2990.50", "RUB", "2 990,50 ₽"),
+        "2\u202f990,05 RUB": ("2990.05", "RUB", "2 990,05 ₽"),
+        "₽ 0": ("0", "RUB", "0 ₽"),
+        "US$1,234.05": ("1234.05", "USD", "1 234,05 $"),
+    }
+    unknown = ("2990", "$50", "3 000 ₽ / 100 BYN", "от 100 ₽", "1.234.56 ₽")
+    unsafe = "7 900 ₽ @raw_money"
+    async with db() as session:
+        session.add_all([shop, Category(id=8944, name="Обувь")])
+        service = PublicationService(session)
+        for message_id, raw in enumerate((*known, *unknown, unsafe), start=1):
+            await service.save(
+                [snap(shop, message_id, raw)],
+                "cloth_description",
+                cards=[card("Обувь", raw)],
+                category_ids={1: 8944},
+                photos=[],
+            )
+        stored = {
+            raw: (str(post_id), amount, currency)
+            for raw, post_id, amount, currency in await session.execute(
+                select(Post.price, Post.id, Post.price_amount, Post.price_currency)
+                .join(Publication)
+                .where(Publication.channel_id == shop.id)
+            )
+        }
+
+    response = await api.get(PRODUCTS_ROUTE, params={"limit": 24})
+    assert response.status_code == 200 and "raw_money" not in response.text
+    listed = {item["id"]: item for item in response.json()["items"]}
+    for raw, (amount, currency, label) in known.items():
+        post_id, stored_amount, stored_currency = stored[raw]
+        assert (stored_amount, stored_currency) == (Decimal(amount), currency)
+        assert listed[post_id]["price_value"] == {
+            "amount": float(amount),
+            "currency": currency,
+        }
+        assert listed[post_id]["price"].replace("\u00a0", " ") == label
+    for raw in (*unknown, unsafe):
+        post_id, *normalized = stored[raw]
+        assert normalized == [None, None]
+        assert listed[post_id]["price_value"] is None
+        assert listed[post_id]["price"] == (None if raw == unsafe else raw)
+
+    response = await api.get(
+        PRODUCTS_ROUTE,
+        params={"currency": "RUB", "sort": "price_asc", "min_price": "2990.01"},
+    )
+    assert response.status_code == 200
+    assert [item["price_value"]["amount"] for item in response.json()["items"]] == [
+        2990.05,
+        2990.5,
+    ]
+
+    response = await api.get(
+        PRODUCTS_ROUTE, params={"currency": "USD", "sort": "price_desc"}
+    )
+    assert response.status_code == 200
+    assert [item["price_value"] for item in response.json()["items"]] == [
+        {"amount": 1234.05, "currency": "USD"}
+    ]
+
+
 async def test_deleted_post_restores_previous_price_and_base_via_real_queries(
-    db, http, monkeypatch
+    db, http, storefront, monkeypatch
 ):
     api, settings = http
+    buyer, buyer_settings = storefront
     channel = tl.Channel(42, "Shop", tl.ChatPhotoEmpty(), FIRST, username="shop")
     channel_id = get_peer_id(channel)
     settings.CATALOG_CHANNEL_IDS = [channel_id]
+    buyer_settings.CATALOG_CHANNEL_IDS = [channel_id]
     peer = tl.InputPeerChannel(channel.id, 123)
 
     async with db() as session:
@@ -871,11 +963,19 @@ async def test_deleted_post_restores_previous_price_and_base_via_real_queries(
         (product,) = response.json()["items"]
         return product
 
+    async def buyer_price(post_id):
+        response = await buyer.get(f"{PRODUCTS_ROUTE}/{post_id}")
+        assert response.status_code == 200
+        public_card = response.json()["card"]
+        return public_card["price_value"], public_card["price_change"]
+
     await watcher.start()
     try:
         await watcher.synchronize_channel(channel, from_message_id=10)
         product = await shown()
         assert (product["price"], product["base_price"]) == ("3 000 ₽", "4 500 ₽")
+        post_id = product["id"]
+        assert await buyer_price(post_id) == ({"amount": 3000, "currency": "RUB"}, None)
 
         messages[12] = msg(
             12,
@@ -886,6 +986,7 @@ async def test_deleted_post_restores_previous_price_and_base_via_real_queries(
         )
         await update_(tl.UpdateEditChannelMessage(messages[12], 1, 1))
         assert (await shown())["price"] == "2 900 ₽"
+        assert await buyer_price(post_id) == ({"amount": 2900, "currency": "RUB"}, None)
         # An unrelated source edit does not advance the listing's price timestamp.
         messages[10] = msg(10, "Кардиган 4 500 ₽!", edited=FIRST + timedelta(minutes=3))
         await update_(tl.UpdateEditChannelMessage(messages[10], 2, 1))
@@ -895,6 +996,7 @@ async def test_deleted_post_restores_previous_price_and_base_via_real_queries(
         del messages[12]
         await update_(tl.UpdateDeleteChannelMessages(channel.id, [12], 3, 1))
         assert (await shown())["price"] == "3 500 ₽"
+        assert await buyer_price(post_id) == ({"amount": 3500, "currency": "RUB"}, None)
         async with db() as session:
             archived = await session.get(Message, (12, channel_id))
             assert (
@@ -908,17 +1010,26 @@ async def test_deleted_post_restores_previous_price_and_base_via_real_queries(
         del messages[11]
         await watcher.synchronize_channel(channel)
         assert (await shown())["price"] == "4 500 ₽"
+        assert await buyer_price(post_id) == ({"amount": 4500, "currency": "RUB"}, None)
 
-        messages[13] = msg(13, "-500 ₽", at=FIRST + timedelta(minutes=4), reply=10)
+        messages[13] = msg(13, "$50", at=FIRST + timedelta(minutes=4), reply=10)
         await update_(tl.UpdateNewChannelMessage(messages[13], 4, 1))
+        assert (await shown())["price"] == "$50"
+        assert await buyer_price(post_id) == (None, None)
+        rub_list = await buyer.get(PRODUCTS_ROUTE, params={"currency": "RUB"})
+        assert rub_list.status_code == 200 and rub_list.json()["items"] == []
+
+        messages[14] = msg(14, "-500 ₽", at=FIRST + timedelta(minutes=5), reply=10)
+        await update_(tl.UpdateNewChannelMessage(messages[14], 5, 1))
         current = await shown()
         assert current["price"] is None and current["price_event"] == {
             "kind": "delta",
             "value": "-500 ₽",
         }
+        assert await buyer_price(post_id) == (None, "-500 ₽")
 
-        messages[10] = msg(10, "Кардиган 4 100 ₽", edited=FIRST + timedelta(minutes=5))
-        await update_(tl.UpdateEditChannelMessage(messages[10], 5, 1))
+        messages[10] = msg(10, "Кардиган 4 100 ₽", edited=FIRST + timedelta(minutes=6))
+        await update_(tl.UpdateEditChannelMessage(messages[10], 6, 1))
         current = await shown()
         assert (current["id"], current["price"], current["base_price"]) == (
             product["id"],
@@ -926,6 +1037,7 @@ async def test_deleted_post_restores_previous_price_and_base_via_real_queries(
             "4 100 ₽",
         )
         assert current["price_event"] is None
+        assert await buyer_price(post_id) == ({"amount": 4100, "currency": "RUB"}, None)
     finally:
         await watcher.stop()
 
@@ -1883,20 +1995,21 @@ async def test_storefront_unbranded_matches_blank_public_lots_and_category_branc
     by_price = {"currency": "RUB", "sort": "price_desc"}
     first = await page(unbranded=1, limit=2, **by_price)
     assert [
-        (item["price"], item["brand"], item["size"]) for item in first["items"]
+        (item["price_value"]["amount"], item["brand"], item["size"])
+        for item in first["items"]
     ] == [
-        ("3 000 ₽", None, []),
-        ("2 500 ₽", None, ["M"]),
+        (3000, None, []),
+        (2500, None, ["M"]),
     ]
     assert first["next_offset"] == 2
     second = await page(unbranded=1, limit=2, offset=first["next_offset"], **by_price)
-    assert [item["price"] for item in second["items"]] == ["2 000 ₽"]
+    assert [item["price_value"]["amount"] for item in second["items"]] == [2000]
     assert second["next_offset"] is None
 
     combined = await page(
         unbranded=1, category_id=8940, q="джемпер", size="M", **by_price
     )
-    assert [item["price"] for item in combined["items"]] == ["2 500 ₽"]
+    assert [item["price_value"]["amount"] for item in combined["items"]] == [2500]
     assert (await page(unbranded=1, category_id=8943))["items"] == []
     assert [item["brand"] for item in (await page(brand="Acme"))["items"]] == ["Acme"]
     assert (

@@ -1,11 +1,14 @@
 from datetime import datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import (
     CheckConstraint,
+    Computed,
     DateTime,
     ForeignKey,
+    Numeric,
     Text,
     UniqueConstraint,
     true,
@@ -40,7 +43,15 @@ class Post(Base):
     active: Mapped[bool] = mapped_column(default=True, server_default=true())
     name: Mapped[str | None] = mapped_column(Text)
     description: Mapped[str | None] = mapped_column(Text)
+    # Extracted wording for edit reconciliation and the fallback for unknown currencies.
     price: Mapped[str] = mapped_column(Text)
+    price_amount: Mapped[Decimal | None] = mapped_column(
+        Numeric(17, 2),
+        Computed("(public.catalog_price_parts(price)).amount", persisted=True),
+    )
+    price_currency: Mapped[str | None] = mapped_column(
+        Text, Computed("(public.catalog_price_parts(price)).currency", persisted=True)
+    )
     # Only a change to this lot's price in the listing advances this timestamp.
     price_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     size: Mapped[list[str] | None] = mapped_column(ARRAY(Text))

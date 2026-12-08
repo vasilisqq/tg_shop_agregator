@@ -3,6 +3,7 @@
 import re
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
+from decimal import Decimal
 from functools import cache
 from hashlib import blake2s
 from unicodedata import normalize
@@ -32,7 +33,12 @@ from worker.database.models import (
     Publication,
     PublicationPhoto,
 )
-from worker.repositories.catalog_repo import CatalogRepository, _CatalogRow, _photo_key
+from worker.repositories.catalog_repo import (
+    CatalogRepository,
+    _CatalogRow,
+    _photo_key,
+    _PriceColumns,
+)
 from worker.schemas.catalog import (
     DISPLAY_CONTACT_PATTERN,
     MAX_CATALOG_OFFSET,
@@ -46,6 +52,7 @@ from worker.schemas.storefront import (
     StorefrontDetail,
     StorefrontFilters,
     StorefrontPage,
+    StorefrontPrice,
     StorefrontQuery,
 )
 
@@ -165,9 +172,9 @@ class StorefrontRepository(CatalogRepository):
         )
 
     def _comparison_amount(
-        self, price: ColumnElement[str | None], currency: Currency
-    ) -> ColumnElement:
-        return case((_safe(price), super()._comparison_amount(price, currency)))
+        self, price: _PriceColumns, currency: Currency
+    ) -> ColumnElement[Decimal | None]:
+        return case((_safe(price.source), super()._comparison_amount(price, currency)))
 
     def _lots[*T](self, statement: Select[*T]) -> Select[*T]:
         return (
@@ -334,8 +341,18 @@ class StorefrontRepository(CatalogRepository):
     ) -> list[StorefrontCard]:
         sales = await self._sales_for(rows)
         cards = []
-        for post, _, channel, category, kind, value, price in rows:
+        for post, _, channel, category, kind, value, price, amount, currency in rows:
             seller = post.seller
+            price_label = display_text(price, seller)
+            normalized_price = (
+                StorefrontPrice(amount=amount, currency=currency)
+                if price_label is not None
+                and amount is not None
+                and currency is not None
+                else None
+            )
+            if normalized_price is not None:
+                price_label = normalized_price.display()
             lot_sales = [
                 *sales.get((channel.id, post.id), []),
                 *sales.get((channel.id, None), []),
@@ -346,7 +363,8 @@ class StorefrontRepository(CatalogRepository):
                     id=post.id,
                     brand=display_text(post.brand, seller),
                     category=display_text(category.name, seller) if category else None,
-                    price=display_text(price, seller),
+                    price=price_label,
+                    price_value=normalized_price,
                     price_change=display_text(value, seller)
                     if kind == "delta"
                     else None,

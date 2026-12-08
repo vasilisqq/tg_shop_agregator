@@ -1,7 +1,17 @@
 from datetime import datetime
+from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Text, false
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    Computed,
+    DateTime,
+    ForeignKey,
+    Numeric,
+    Text,
+    false,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base
@@ -31,6 +41,20 @@ class PriceEvent(Base):
     target_message_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
     kind: Mapped[str] = mapped_column(Text)
     value: Mapped[str] = mapped_column(Text)
+    value_amount: Mapped[Decimal | None] = mapped_column(
+        Numeric(17, 2),
+        Computed(
+            "CASE WHEN kind = 'absolute' THEN (public.catalog_price_parts(value)).amount END",
+            persisted=True,
+        ),
+    )
+    value_currency: Mapped[str | None] = mapped_column(
+        Text,
+        Computed(
+            "CASE WHEN kind = 'absolute' THEN (public.catalog_price_parts(value)).currency END",
+            persisted=True,
+        ),
+    )
     channel_wide: Mapped[bool] = mapped_column(default=False, server_default=false())
     is_all: Mapped[bool | None]
     date_start: Mapped[str | None] = mapped_column(Text)

@@ -3,6 +3,7 @@
 from argparse import ArgumentParser
 from asyncio import sleep
 from dataclasses import dataclass
+from decimal import Decimal
 from functools import lru_cache
 from io import BytesIO
 from typing import Annotated
@@ -28,6 +29,7 @@ from worker.schemas.storefront import (
     StorefrontFilters,
     StorefrontPage,
     StorefrontPhotoSize,
+    StorefrontPrice,
     StorefrontQuery,
 )
 from worker.storefront_pages import ASSETS, render_product
@@ -130,11 +132,13 @@ def _make_lot(
         PHOTO_ROUTE.format(post_id=post_id, position=n, revision=f"{n:024x}")
         for n in (1, 2, 3)
     ]
+    price_value = StorefrontPrice(amount=Decimal(price), currency="RUB")
     card = StorefrontCard(
         id=post_id,
         brand=brand,
         category=CATEGORIES[category_id][1],
-        price=f"{price:,}".replace(",", " ") + " ₽",
+        price=price_value.display(),
+        price_value=price_value,
         price_change=None,
         size=sizes,
         sales=[],

@@ -1,23 +1,21 @@
 import re
 from collections import defaultdict
 from collections.abc import Collection, Iterator, Sequence
+from decimal import Decimal
+from typing import NamedTuple
 from urllib.parse import quote, urlsplit
 from uuid import UUID
 
 from sqlalchemy import (
     Nullable,
-    Numeric,
     Row,
-    Text,
     and_,
     case,
-    cast,
     func,
     or_,
     select,
     true,
 )
-from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, selectinload
 from sqlalchemy.sql import ColumnElement
@@ -48,38 +46,23 @@ from worker.schemas.catalog import (
     preview_photo_path,
 )
 
-_CURRENCIES: dict[Currency, str] = {
-    "RUB": r"(?:RUB|₽|руб\.?)",
-    "EUR": r"(?:EUR|€)",
-    "USD": r"(?:USD|US\$)",
-    "BYN": r"BYN",
-    "GBP": r"GBP",
-    "KZT": r"(?:KZT|₸)",
-    "UAH": r"(?:UAH|₴)",
-}
-_NUMBER = (
-    r"((?:[0-9]{1,3}(?:[ \u00a0\u202f][0-9]{3}){1,4}|[0-9]{1,15})"
-    r"(?:[.,][0-9]{1,2})?)"
-)
 type _CatalogRow = Row[
-    Post, Publication, Channel, Category | None, str | None, str | None, str | None
+    Post,
+    Publication,
+    Channel,
+    Category | None,
+    str | None,
+    str | None,
+    str | None,
+    Decimal | None,
+    Currency | None,
 ]
 
 
-def _amount(price: ColumnElement[str | None], currency: Currency) -> ColumnElement:
-    # Match the entire price in one currency. A range, multiple amounts or a delta isn't sortable.
-    token, ws = _CURRENCIES[currency], r"[[:space:]]*"
-    suffix = func.regexp_match(
-        price, f"^{ws}{_NUMBER}{ws}{token}{ws}$", "i", type_=ARRAY(Text)
-    )[1]
-    prefix = func.regexp_match(
-        price, f"^{ws}{token}{ws}{_NUMBER}{ws}$", "i", type_=ARRAY(Text)
-    )[1]
-    text = func.coalesce(suffix, prefix)
-    return cast(
-        func.replace(func.translate(text, " \u00a0\u202f", ""), ",", "."),
-        Numeric(17, 2),
-    )
+class _PriceColumns(NamedTuple):
+    source: ColumnElement[str | None]
+    amount: ColumnElement[Decimal | None]
+    currency: ColumnElement[Currency | None]
 
 
 def _sale_conditions(source: type[Publication]) -> tuple:
@@ -160,7 +143,12 @@ class CatalogRepository:
         source = aliased(Publication)
         # A lateral join picks one surviving event for this lot, without replacing the base price.
         latest = (
-            select(PriceEvent.kind, PriceEvent.value)
+            select(
+                PriceEvent.kind,
+                PriceEvent.value,
+                PriceEvent.value_amount,
+                PriceEvent.value_currency,
+            )
             .join(source, source.id == PriceEvent.source_publication_id)
             .where(
                 PriceEvent.post_id == Post.id,
@@ -181,11 +169,24 @@ class CatalogRepository:
             .correlate(Post, Publication)
             .lateral("latest_price_event")
         )
-        price = case(
-            (latest.c.kind == "delta", None),
-            (latest.c.kind == "absolute", latest.c.value),
-            else_=Post.price,
-        ).label("price")
+
+        def effective_price(base, absolute):
+            # A delta (or an unparseable absolute update) cannot borrow the old amount.
+            return case(
+                (latest.c.kind == "delta", None),
+                (latest.c.kind == "absolute", absolute),
+                else_=base,
+            )
+
+        price = _PriceColumns(
+            effective_price(Post.price, latest.c.value).label("effective_price"),
+            effective_price(Post.price_amount, latest.c.value_amount).label(
+                "effective_amount"
+            ),
+            effective_price(Post.price_currency, latest.c.value_currency).label(
+                "effective_currency"
+            ),
+        )
         statement = (
             select(
                 Post,
@@ -194,7 +195,7 @@ class CatalogRepository:
                 Nullable(Category),
                 latest.c.kind,
                 latest.c.value,
-                price,
+                *price,
             )
             .select_from(Post)
             .join(Publication, Post.publication_id == Publication.id)
@@ -232,9 +233,9 @@ class CatalogRepository:
         )
 
     def _comparison_amount(
-        self, price: ColumnElement[str | None], currency: Currency
-    ) -> ColumnElement:
-        return _amount(price, currency)
+        self, price: _PriceColumns, currency: Currency
+    ) -> ColumnElement[Decimal | None]:
+        return case((price.currency == currency, price.amount))
 
     def _list_statement(
         self,
@@ -461,7 +462,7 @@ class CatalogRepository:
     ) -> list[Product]:
         sales = await self._sales_for(rows)
         products = []
-        for post, publication, channel, category, kind, value, price in rows:
+        for post, publication, channel, category, kind, value, price, *_ in rows:
             username = channel.username.removeprefix("@")
             source_url = (
                 f"https://t.me/{username}/{publication.first_message_id}"
