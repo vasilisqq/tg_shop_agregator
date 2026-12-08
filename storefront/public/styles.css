@@ -794,10 +794,9 @@ img { display: block; max-width: 100%; }
 }
 
 .category-expand { display: grid; flex: none; width: 44px; place-items: center; color: var(--muted); }
-.category-expand .icon, .category-check { width: 16px; height: 16px; }
+.category-expand .icon { width: 16px; height: 16px; }
 .category-expand[aria-expanded="true"] .category-chevron { color: var(--text); transform: rotate(90deg); }
 .category-choice[aria-current="true"] { background: var(--hover); color: var(--accent); font-weight: 620; }
-.category-choice:not([aria-current="true"]) .category-check { visibility: hidden; }
 .category-options button:focus-visible { outline-offset: -3px; }
 
 .filter-options {
@@ -830,19 +829,29 @@ img { display: block; max-width: 100%; }
 }
 
 .filter-option + .filter-option { margin-block-start: 2px; }
-.filter-option .icon { flex: none; width: 16px; height: 16px; }
-.filter-option[aria-selected="false"] .icon { visibility: hidden; }
 .filter-option[aria-selected="false"]:first-child { color: var(--muted); }
 .filter-option[aria-selected="false"]:not([aria-disabled="true"]):active { background: var(--hover); }
 .filter-option[aria-selected="true"] {
   background: var(--hover);
-  background: color-mix(in srgb, var(--accent) 12%, var(--field));
   color: var(--accent);
   font-weight: 620;
 }
 
+.filter-option[aria-selected="true"]:not([aria-disabled="true"]) {
+  background: color-mix(in srgb, var(--accent) 12%, var(--field));
+}
+
+.option-state { display: flex; flex: none; min-width: 16px; gap: 6px; }
+.option-state .icon { width: 16px; height: 16px; }
+.option-unavailable, .option-check { display: none; }
+.option-unavailable { stroke-width: 2; }
+.category-choice[aria-current="true"] .option-check,
+.filter-option[aria-selected="true"] .option-check,
+.category-choice:disabled .option-unavailable,
+.filter-option[aria-disabled="true"] .option-unavailable { display: block; }
+
 .category-choice:disabled, .filter-option[aria-disabled="true"] {
-  color: var(--dim);
+  color: #97948d;
   cursor: not-allowed;
   opacity: 1;
 }
@@ -1138,6 +1147,7 @@ img { display: block; max-width: 100%; }
   .choice input:checked + span { forced-color-adjust: none; background: Highlight; color: HighlightText; }
   .choice input:checked + span::after { content: none; }
   .category-choice:disabled, .filter-option[aria-disabled="true"] { color: GrayText; }
+  .filter-chevron, .category-expand[aria-expanded="true"] .category-chevron { color: ButtonText; }
   .search:focus-within::after { border-color: Highlight; }
 }
 

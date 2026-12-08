@@ -7,7 +7,7 @@
   <meta name="description" content="Каталог одежды, обуви и аксессуаров.">
   <title>Каталог</title>
   <link rel="icon" href="/assets/catalog.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css?v=facet-availability">
+  <link rel="stylesheet" href="/styles.css?v=unavailable-options">
   <link rel="modulepreload" href="/js/catalog.mjs">
   <link rel="modulepreload" href="/js/catalog-history.mjs">
   <link rel="modulepreload" href="/js/category-picker.mjs?v=facet-availability">
@@ -53,6 +53,7 @@
     <symbol id="close-icon" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
     <symbol id="chevron-right" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
     <symbol id="check-icon" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="unavailable-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.2"/><path d="m5.5 5.5 13 13"/></symbol>
   </svg>
 
   <a class="skip-link" id="catalog-skip" href="#catalog" hidden>К каталогу</a>
@@ -245,7 +246,10 @@
       <div class="category-row">
         <button class="category-choice" type="button">
           <span class="category-name"></span>
-          <svg class="icon category-check" aria-hidden="true"><use href="#check-icon"/></svg>
+          <span class="option-state" aria-hidden="true">
+            <svg class="icon option-unavailable"><use href="#unavailable-icon"/></svg>
+            <svg class="icon option-check"><use href="#check-icon"/></svg>
+          </span>
         </button>
         <button class="category-expand" type="button">
           <svg class="icon category-chevron" aria-hidden="true"><use href="#chevron-right"/></svg>
@@ -257,7 +261,10 @@
   <template id="filter-option-template">
     <li class="filter-option" role="option" aria-selected="false">
       <span></span>
-      <svg class="icon" aria-hidden="true"><use href="#check-icon"/></svg>
+      <span class="option-state" aria-hidden="true">
+        <svg class="icon option-unavailable"><use href="#unavailable-icon"/></svg>
+        <svg class="icon option-check"><use href="#check-icon"/></svg>
+      </span>
     </li>
   </template>
 

@@ -6,6 +6,11 @@ const listings = ({ pathname, searchParams }) => pathname === "/api/v1/products"
 const activeOption = (picker) => picker.evaluate((element) =>
   document.getElementById(element.getAttribute("aria-activedescendant"))?.firstElementChild.textContent);
 
+async function assertOptionMarks(option, { disabled = false, selected = false } = {}) {
+  assert.equal(await option.locator(".option-unavailable").isVisible(), disabled, "mark only unavailable options");
+  assert.equal(await option.locator(".option-check").isVisible(), selected, "keep the check on the selected option");
+}
+
 async function checkDesktop(browser, origin) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   try {
@@ -57,6 +62,8 @@ async function checkDesktop(browser, origin) {
     const trousers = categoryChoice("Брюки");
     assert.equal(await trousers.isVisible(), true);
     assert.equal(await trousers.isDisabled(), true);
+    await assertOptionMarks(trousers, { disabled: true });
+    await assertOptionMarks(categoryChoice("Все категории"), { selected: true });
     await trousers.click({ force: true });
     assert.equal(await trousers.evaluate((element) => {
       element.focus();
@@ -69,6 +76,7 @@ async function checkDesktop(browser, origin) {
     assert.equal(await categoryChoice("Худи").isDisabled(), true);
     await categoryChoice("Подкатегории: Обувь").click();
     assert.equal(await categoryChoice("Кроссовки").isEnabled(), true);
+    await assertOptionMarks(categoryChoice("Кроссовки"));
     await categoryChoice("Обувь").click();
     await size.press("ArrowDown");
     assert.deepEqual((await sizeList.getByRole("option").allTextContents()).map((label) => label.trim()), ["Любой", "42", "43"]);
@@ -80,8 +88,7 @@ async function checkDesktop(browser, origin) {
     assert.equal(await size.locator(".filter-value").textContent(), "Любой");
 
     await brand.click();
-    assert.equal(await selected(brandList).getAttribute("aria-selected"), "true");
-    assert.equal(await selected(brandList).locator("svg").evaluate((icon) => getComputedStyle(icon).visibility), "visible");
+    await assertOptionMarks(selected(brandList), { selected: true });
     await size.click();
     assert.equal(await brandList.isHidden(), true);
     await sizeList.getByRole("option", { name: "42", exact: true }).click();
@@ -94,9 +101,12 @@ async function checkDesktop(browser, origin) {
     await category.click();
     await categoryChoice("Обувь").click();
     await brand.press("ArrowDown");
-    assert.deepEqual(await brandList.locator('[aria-disabled="true"] span').allTextContents(),
+    const disabledBrands = await brandList.getByRole("option", { disabled: true }).allTextContents();
+    assert.deepEqual(disabledBrands.map((label) => label.trim()),
       ["Без бренда", "DISTRICT 09", "MUTE EDITION", "NULL FORM", "OBJECT SYSTEM"]);
-    await brandList.getByRole("option", { name: "OBJECT SYSTEM" }).click({ force: true });
+    const disabledBrand = brandList.getByRole("option", { name: "OBJECT SYSTEM" });
+    await assertOptionMarks(brandList.getByRole("option", { name: "Без бренда" }), { disabled: true });
+    await disabledBrand.locator(".option-unavailable").click({ force: true });
     assert.equal(await brand.locator(".filter-value").textContent(), "Все бренды");
     await brand.press("o");
     assert.equal(await activeOption(brand), "Все бренды", "typeahead skips unavailable brands");
@@ -181,6 +191,7 @@ async function checkTouch(browser, origin) {
     await page.locator("#filter-category").tap();
     const trousers = page.getByRole("button", { name: "Брюки", exact: true });
     assert.equal(await trousers.isDisabled(), true);
+    await assertOptionMarks(trousers, { disabled: true });
     await trousers.tap({ force: true });
     assert.equal(await page.locator(".category-value").textContent(), "Все категории");
     await page.getByRole("button", { name: "Обувь", exact: true }).tap();
@@ -199,6 +210,8 @@ async function checkTouch(browser, origin) {
     const inactive = list.getByRole("option", { name: "MUTE EDITION" });
     assert.equal(await inactive.isVisible(), true);
     assert.equal(await inactive.isDisabled(), true);
+    await assertOptionMarks(inactive, { disabled: true });
+    assert.equal(await list.evaluate((element) => element.scrollWidth > element.clientWidth), false);
     assert.equal(await inactive.evaluate((element) => getComputedStyle(element).cursor), "not-allowed");
     await inactive.tap({ force: true });
     assert.equal(await brand.locator(".filter-value").textContent(), "NORTH SIGNAL");
@@ -209,7 +222,7 @@ async function checkTouch(browser, origin) {
 }
 
 async function checkSavedFilters(browser, origin) {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, forcedColors: "active" });
   try {
     const filters = page.getByRole("button", { name: "Фильтры", exact: true });
     const category = page.locator("#filter-category");
@@ -225,15 +238,22 @@ async function checkSavedFilters(browser, origin) {
       if (name) {
         assert.equal(await choice("Верхняя одежда").isEnabled(), true, "a parent includes its descendants");
         assert.equal(await choice("Тренч").isEnabled(), true, "the saved path is expanded");
+        const expandedArrow = choice("Подкатегории: Верхняя одежда").locator(".category-chevron");
+        assert.equal(await expandedArrow.evaluate((icon) => getComputedStyle(icon).stroke),
+          await expandedArrow.evaluate((icon) => getComputedStyle(icon.parentElement).color),
+          "the expanded arrow follows the forced-colors button text");
         assert.equal(await choice(name).isDisabled(), true);
         assert.equal(await choice(name).getAttribute("aria-current"), "true");
+        await assertOptionMarks(choice(name), { disabled: true, selected: true });
       } else {
         assert.equal(await category.locator(".category-value").textContent(), "Недоступная категория");
         assert.equal(await choice("Верхняя одежда").isDisabled(), true);
       }
       await brand.press("ArrowDown");
       assert.equal(await activeOption(brand), "Все бренды");
-      assert.equal(await brandList.getByRole("option", { name: label, selected: true }).isDisabled(), true);
+      const savedBrand = brandList.getByRole("option", { name: label, selected: true });
+      assert.equal(await savedBrand.isDisabled(), true);
+      await assertOptionMarks(savedBrand, { disabled: true, selected: true });
       await choice("Применить").click();
       assert.equal(page.url(), catalog, "opening and applying must not broaden a saved combination");
 
@@ -241,7 +261,8 @@ async function checkSavedFilters(browser, origin) {
       await category.click();
       await choice("Все категории").click();
       await brand.click();
-      assert.equal(await brandList.getByRole("option", { name: label }).isEnabled(), name !== null);
+      assert.equal(await savedBrand.isEnabled(), name !== null);
+      await assertOptionMarks(savedBrand, { disabled: name === null, selected: true });
       await brandList.getByRole("option", { name: "Все бренды" }).click();
       await category.click();
       assert.equal(await choice("Верхняя одежда").isEnabled(), true);
@@ -297,7 +318,9 @@ async function checkUnbranded(browser, origin) {
     await filters.click();
     await brand.click();
     const brandList = page.getByRole("listbox", { name: "Бренд" });
-    assert.equal(await brandList.getByRole("option", { name: "Без бренда", selected: true }).isEnabled(), true);
+    const unbranded = brandList.getByRole("option", { name: "Без бренда", selected: true });
+    assert.equal(await unbranded.isEnabled(), true);
+    await assertOptionMarks(unbranded, { selected: true });
     await brand.press("Escape");
     await page.keyboard.press("Escape");
     await choice("Сбросить фильтры").click();
@@ -315,7 +338,7 @@ async function check() {
     await checkTouch(browser, origin);
     await checkSavedFilters(browser, origin);
     await checkUnbranded(browser, origin);
-    console.log("Brand availability, including unbranded, works with keyboard and touch and applies only on submit.");
+    console.log("Unavailable option markers verified on desktop, touch, and forced colors. Filters still apply only on submit.");
   } finally {
     await browser.close();
   }
