@@ -139,3 +139,49 @@ dc exec -T postgres sh -c 'exec pg_restore --exit-on-error --single-transaction 
 При обновлении зафиксируй предыдущую ревизию приложения, проверь бэкап восстановлением, обнови код и локальные промпты, затем `dc build`, `dc up -d migrate`, `dc wait migrate` и запуск из шага 2. Если миграция не прошла — не открывай API и не запускай воркер до разбора. Для несовместимой схемы откат — прежняя версия приложения и проверенный дамп в отдельной БД, а не автоматический `downgrade` или очистка томов. После успешного запуска повтори короткую проверку импорта.
 
 Если обновляются только панель и API без изменений схемы, после `git pull --ff-only` выполни `dc build worker` и `dc up -d --no-deps --wait api monitor`. Сборка общего образа не перезапускает воркер. Существующие карточки и фото не нужно переимпортировать.
+
+### Ежедневный бэкап БД без остановки сервисов
+
+[Скрипт бэкапа](../scripts/tg-pilot-db-backup.sh) запускает `pg_dump` в уже работающем сервисе `postgres` проекта `tg-pilot`. Он не читает `.env.pilot`, не запускает контейнеры и не перезапускает сервисы. Дампы хранятся в `/var/backups/tg-pilot-db/daily`, отдельно от ручных копий. Каталог создаётся с правами `0700`; если он уже существует с другими правами или владельцем, скрипт остановится. Скрипт проверяет чтение архива через `pg_restore` без подключения к БД. Только после сохранения проверенного архива он удаляет свои ежедневные копии возрастом от 14 суток. Не клади ручные дампы в этот каталог.
+
+Из корня репозитория на своём компьютере (подставь свой SSH-адрес):
+
+```bash
+scp scripts/tg-pilot-db-backup.sh operator@pilot-host:tg-pilot-db-backup.sh
+```
+
+На VPS установи копию с владельцем `root`, чтобы cron не выполнял файл прямо из рабочей папки Git:
+
+```bash
+sudo install -o root -g root -m 0700 "$HOME/tg-pilot-db-backup.sh" \
+  /usr/local/sbin/tg-pilot-db-backup
+sudo /usr/local/sbin/tg-pilot-db-backup
+sudo ls -lh /var/backups/tg-pilot-db/daily
+```
+
+Перед включением расписания восстанови первый дамп в **отдельный временный PostgreSQL**. Подставь путь из строки `Backup saved:`. Команда ниже не подключает рабочий том и не открывает сетевой порт:
+
+```bash
+dump=/var/backups/tg-pilot-db/daily/catalog-YYYYMMDDTHHMMSSZ.dump
+(
+  set -euo pipefail
+  check=$(sudo docker run -d --rm --network none \
+    -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17-alpine)
+  trap 'sudo docker stop "$check" >/dev/null 2>&1 || true' EXIT
+  for _ in {1..30}; do
+    sudo docker exec "$check" pg_isready -q -h 127.0.0.1 -U postgres -d postgres && break
+    sleep 1
+  done
+  sudo docker exec "$check" pg_isready -q -h 127.0.0.1 -U postgres -d postgres
+  sudo cat -- "$dump" | sudo docker exec -i "$check" pg_restore \
+    --exit-on-error --single-transaction --no-owner --no-privileges -U postgres -d postgres
+)
+```
+
+Если восстановление прошло без ошибок, добавь одну строку через `sudo crontab -e`:
+
+```cron
+0 4 * * * /usr/local/sbin/tg-pilot-db-backup 2>&1 | logger -t tg-pilot-db-backup
+```
+
+Запуск — в 04:00 по времени VPS. После первого запуска по расписанию проверь новый файл и журнал: `sudo journalctl -t tg-pilot-db-backup`. При обновлении скрипта повтори `scp` и `sudo install`; Compose менять не надо. Периодически повторяй пробное восстановление и храни проверенную защищённую копию вне VPS.
