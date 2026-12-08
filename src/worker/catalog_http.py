@@ -1,7 +1,7 @@
 """Request logs and safe failure responses shared by the two catalog services."""
 
 from asyncio import CancelledError
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from time import perf_counter
 
 from fastapi.responses import JSONResponse
@@ -20,10 +20,12 @@ class CatalogRequestLog:
         *,
         logger: EventLogger,
         headers: Mapping[str, str] | None = None,
+        quiet_routes: Collection[str] = ("/healthz",),
     ):
         self.app = app
         self.log = logger
         self.headers = headers or {}
+        self.quiet_routes = quiet_routes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -84,7 +86,7 @@ class CatalogRequestLog:
                 route = route_template()
                 report = (
                     self.log.debug
-                    if route == "/healthz" and status in (200, 204)
+                    if route in self.quiet_routes and status in (200, 204)
                     else self.log.info
                 )
                 report(

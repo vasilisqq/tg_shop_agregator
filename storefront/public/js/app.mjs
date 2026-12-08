@@ -6,8 +6,9 @@ import { catalogReturnPosition, discardProductVisit } from "./catalog-history.mj
 import { createCategoryPicker } from "./category-picker.mjs?v=facet-availability";
 import { createFilterPicker } from "./filter-picker.mjs?v=facet-availability";
 import { createCoverLoader, json, waitUpTo } from "./loading.mjs";
-import { bindProductNavigation } from "./product-navigation.mjs?v=unavailable-refresh";
+import { bindProductNavigation } from "./product-navigation.mjs?v=storefront-stats";
 import { bindPullRefresh } from "./pull-refresh.mjs";
+import { trackVisibleView } from "./storefront-stats.mjs";
 
 const STARTUP_PRELOAD_BUDGET = 1200;
 const LEAD_COVERS = 4;
@@ -56,6 +57,9 @@ let facets;
 let facetStatus;
 let facetRequest;
 let catalogHref = location.href;
+// Do not count a rebuilt catalog document as another open when going back.
+let catalogTracked = performance.getEntriesByType("navigation")[0]?.type === "back_forward"
+  || history.state?.catalogPosition?.restoreOnReload === true;
 let returnTop = catalogReturnPosition();
 
 const pull = bindPullRefresh(byId("catalog-pull"), {
@@ -203,6 +207,12 @@ function appendBatch(list, batch) {
   setText(status, count ? `Показано товаров: ${count}` : "");
 }
 
+function trackCatalogOpen() {
+  if (catalogTracked) return;
+  catalogTracked = true;
+  trackVisibleView("catalog_open", () => productView.hidden && location.pathname === "/");
+}
+
 function restoreScroll(list) {
   if (returnTop === null) return;
   // Let the tail loader append more batches if the rebuilt grid is not yet tall
@@ -259,6 +269,7 @@ function scheduleTail() {
 
 async function loadFirst(list) {
   const filtersReady = startup ? loadFacets() : null;
+  let shown = false;
   try {
     const batch = await loadBatch(list, 0);
     if (!batch) return;
@@ -266,7 +277,10 @@ async function loadFirst(list) {
     if (startup && batch.cards.length) {
       await waitUpTo(Promise.all([filtersReady, ...covers.slice(0, LEAD_COVERS)]), STARTUP_PRELOAD_BUDGET);
     }
-    if (list === feed) appendBatch(list, batch);
+    if (list === feed) {
+      appendBatch(list, batch);
+      shown = true;
+    }
   } catch {
     if (list === feed) {
       byId("catalog-error").hidden = false;
@@ -281,6 +295,7 @@ async function loadFirst(list) {
         byId("startup").hidden = true;
         for (const id of ["catalog-ui", "catalog-skip", "about"]) byId(id).hidden = false;
       }
+      if (shown) trackCatalogOpen();
       restoreScroll(list);
       warmNext(list);
     }
@@ -327,6 +342,7 @@ async function refreshFromPull() {
     returnTop = window.scrollY > 0 ? window.scrollY : null;
     replaceFeed(list);
     appendBatch(list, batch);
+    trackCatalogOpen();
     startCovers(list, batch, true);
     restoreScroll(list);
     if (!facets) void loadFacets();

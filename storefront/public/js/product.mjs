@@ -1,10 +1,15 @@
 import { bindProductBack, restoreCatalogDocument } from "./catalog-history.mjs";
+import { bindProductStats } from "./storefront-stats.mjs";
 
 restoreCatalogDocument();
 bindProductBack(document.querySelector(".product-back"));
+const productShown = bindProductStats(document.querySelector("main.product-page"));
 if (document.querySelector("#product-gallery")) {
   const startup = document.getElementById("product-startup");
-  import("./product-gallery.mjs").then(({ startProduct }) => startProduct(document, startup)).catch(() => {
-    startup.hidden = true;
-  });
+  import("./product-gallery.mjs")
+    .then(({ startProduct }) => startProduct(document, startup))
+    .catch(() => { startup.hidden = true; })
+    .then(() => productShown?.());
+} else {
+  productShown?.();
 }

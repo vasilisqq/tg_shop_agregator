@@ -1,4 +1,4 @@
-"""Private worker panel for operators. It never opens the application DB."""
+"""Private worker panel for operators. It never opens the catalog DB."""
 
 import re
 from asyncio import gather, to_thread
@@ -52,6 +52,7 @@ from worker.schemas.catalog import (
     PreviewPhotoSize,
     PreviewStatus,
 )
+from worker.storefront_stats import REPORT_DAYS, StorefrontEvent, read_stats, stats_path
 from worker.usage import (
     PROXYAPI_BALANCE_SECONDS,
     S3_SCAN_SECONDS,
@@ -108,6 +109,12 @@ _PROBE_REASONS = {
     "request_failed": "не удалось получить данные",
     "scan_limit": "превышен предел обхода бакета",
     "invalid_settings": "ошибка в настройках учёта",
+}
+_STOREFRONT_LABELS = {
+    StorefrontEvent.CATALOG_OPEN: "Открытия каталога",
+    StorefrontEvent.PRODUCT_OPEN: "Открытия карточек",
+    StorefrontEvent.SELLER_CLICK: "«Написать продавцу»",
+    StorefrontEvent.CHANNEL_CLICK: "«Посмотреть в канале»",
 }
 
 
@@ -302,6 +309,7 @@ def _usage_content(snapshot: Snapshot | None, now: float) -> str:
             )
 
     return f"""<h1>Расходы и лимиты</h1>
+<p><a href="#storefront-stats">Статистика витрины</a></p>
 <p><strong>{local_status}</strong></p>
 <section><h2>LLM · токены воркера</h2>
 <p>Периоды календарные, по UTC. Учитываются завершившиеся попытки, включая повторы и ошибки.
@@ -322,6 +330,40 @@ def _usage_content(snapshot: Snapshot | None, now: float) -> str:
 <section><h2>Баланс ProxyAPI</h2>
 <p><strong>{proxy_status}</strong></p>{balance_details}
 </section>"""
+
+
+def _storefront_stats_content(path: Path | None, now: float) -> str:
+    title = '<section id="storefront-stats"><h2>Статистика витрины</h2>'
+    if path is None:
+        return title + "<p>Учёт не настроен.</p></section>"
+    days = read_stats(path, datetime.fromtimestamp(now, UTC).date())
+    if days is None:
+        return title + "<p>Статистика пока недоступна.</p></section>"
+
+    def row(label: str, counts: list[int]) -> str:
+        values = "".join(f"<td>{_number(count)}</td>" for count in counts)
+        return f'<tr><th scope="row">{label}</th>{values}</tr>'
+
+    headings = "".join(
+        f'<th scope="col">{label}</th>' for label in _STOREFRONT_LABELS.values()
+    )
+    totals = row(
+        f"Последние {REPORT_DAYS} дней",
+        [sum(day.counts[event] for day in days) for event in _STOREFRONT_LABELS],
+    )
+    daily = "".join(
+        row(
+            f"{'Сегодня · ' if index == 0 else ''}{day.day:%d.%m.%Y}",
+            [day.counts[event] for event in _STOREFRONT_LABELS],
+        )
+        for index, day in enumerate(days)
+    )
+    return f"""{title}
+<p>Итоги по дням UTC, включая сегодня. Прямые ссылки учитываются в открытиях карточек.
+Это просмотры и клики, не уникальные люди, сообщения или покупки. До включения учёта данных нет.</p>
+<div class="table-scroll" tabindex="0" aria-label="Действия на витрине"><table>
+<thead><tr><th scope="col">Период</th>{headings}</tr></thead>
+<tbody>{totals}{daily}</tbody></table></div></section>"""
 
 
 def _page(
@@ -378,7 +420,11 @@ def _page(
 
 
 def create_app(
-    path: Path, catalog_origin: str | None = None, *, tailscale_host: str | None = None
+    path: Path,
+    catalog_origin: str | None = None,
+    *,
+    tailscale_host: str | None = None,
+    storefront_stats_path: Path | None = None,
 ) -> FastAPI:
     origin = local_catalog_origin(catalog_origin)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -466,7 +512,12 @@ def create_app(
 
     @app.get("/usage", response_class=HTMLResponse)
     def dashboard_usage() -> HTMLResponse:
-        return _page("Расходы и лимиты", _usage_content(read_snapshot(path), time()))
+        now = time()
+        return _page(
+            "Расходы и лимиты",
+            _usage_content(read_snapshot(path), now)
+            + _storefront_stats_content(storefront_stats_path, now),
+        )
 
     @app.get(CARD_DETAIL_ROUTE, response_class=HTMLResponse)
     async def dashboard_card(
@@ -518,4 +569,5 @@ app = create_app(
     status_path() or DEFAULT_STATUS_PATH,
     getenv("MONITOR_CATALOG_ORIGIN", DEFAULT_CATALOG_ORIGIN),
     tailscale_host=getenv("MONITOR_TAILSCALE_HOST"),
+    storefront_stats_path=stats_path(),
 )

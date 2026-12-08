@@ -33,6 +33,7 @@ from worker.schemas.storefront import (
     StorefrontQuery,
 )
 from worker.storefront_pages import ASSETS, render_product
+from worker.storefront_stats import EVENTS_ROUTE
 
 CATEGORIES: dict[int, tuple[int | None, str]] = {
     1: (None, "Верхняя одежда"),
@@ -213,6 +214,11 @@ def _matches(lot: DemoLot, query: StorefrontQuery) -> bool:
 @app.get("/healthz")
 def health() -> Response:
     return Response(status_code=204)
+
+
+@app.post(EVENTS_ROUTE, status_code=204)
+def discard_event() -> Response:
+    return Response(status_code=204, headers=NO_STORE)
 
 
 @app.api_route("/", methods=["GET", "HEAD"])

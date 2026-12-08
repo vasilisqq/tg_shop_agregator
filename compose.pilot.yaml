@@ -187,12 +187,18 @@ services:
     command: ["uvicorn", "worker.monitor:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log", "--no-proxy-headers"]
     environment:
       WORKER_STATUS_PATH: /runtime/monitor/worker.json
+      STOREFRONT_STATS_PATH: /runtime/storefront-stats/daily.sqlite3
       MONITOR_CATALOG_ORIGIN: http://api:8000
       MONITOR_TAILSCALE_HOST: "${MONITOR_TAILSCALE_HOST:-}"
     volumes:
       - type: bind
         source: ${PILOT_RUNTIME_DIR:-./data/pilot}/monitor
         target: /runtime/monitor
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PILOT_RUNTIME_DIR:-./data/pilot}/storefront-stats
+        target: /runtime/storefront-stats
         read_only: true
         bind: {create_host_path: false}
     ports:
@@ -215,6 +221,7 @@ services:
       POSTGRES_DATABASE: "${POSTGRES_DATABASE:?Set POSTGRES_DATABASE}"
       STOREFRONT_DB_USER: "${STOREFRONT_DB_USER:-storefront_reader}"
       STOREFRONT_DB_PASSWORD: "${STOREFRONT_DB_PASSWORD:-}"
+      STOREFRONT_STATS_PATH: /runtime/storefront-stats/daily.sqlite3
       CATALOG_CHANNEL_IDS: "${CATALOG_CHANNEL_IDS:-[]}"
       S3_PUBLIC_BASE_URL: "${S3_PUBLIC_BASE_URL:-}"
       S3_ENDPOINT_URL: "${S3_ENDPOINT_URL:-}"
@@ -222,6 +229,11 @@ services:
       S3_BUCKET: "${S3_BUCKET:-}"
       STOREFRONT_S3_READ_ACCESS_KEY_ID: "${STOREFRONT_S3_READ_ACCESS_KEY_ID:-}"
       STOREFRONT_S3_READ_SECRET_ACCESS_KEY: "${STOREFRONT_S3_READ_SECRET_ACCESS_KEY:-}"
+    volumes:
+      - type: bind
+        source: ${PILOT_RUNTIME_DIR:-./data/pilot}/storefront-stats
+        target: /runtime/storefront-stats
+        bind: {create_host_path: false}
     networks: [storefront_net]
     depends_on:
       postgres:

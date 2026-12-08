@@ -61,7 +61,7 @@ def _product_content(detail: StorefrontDetail) -> tuple[str, str]:
     if detail.can_contact:
         href = TELEGRAM_ROUTE.format(post_id=card.id, action="seller")
         actions.append(
-            f'<a class="button button-primary" href="{href}">'
+            f'<a class="button button-primary" href="{href}" data-telegram-action="seller">'
             '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">'
             '<path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9l-4 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM8 9h8m-8 4h5"/>'
             "</svg><span>Написать продавцу</span></a>"
@@ -69,7 +69,7 @@ def _product_content(detail: StorefrontDetail) -> tuple[str, str]:
     if detail.can_open_source:
         href = TELEGRAM_ROUTE.format(post_id=card.id, action="channel")
         actions.append(
-            f'<a class="button" href="{href}">'
+            f'<a class="button" href="{href}" data-telegram-action="channel">'
             '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">'
             '<path d="M13 4h7v7M20 4l-9 9m9 2v4a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h4"/>'
             "</svg><span>Посмотреть в канале</span></a>"

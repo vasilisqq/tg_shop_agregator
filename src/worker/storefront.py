@@ -3,6 +3,8 @@
 from asyncio import Semaphore, Task, create_task, shield, timeout
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from sqlite3 import Error as SQLiteError
 from typing import Annotated
 from uuid import UUID
 
@@ -36,6 +38,14 @@ from worker.schemas.storefront import (
 )
 from worker.settings import StorefrontDatabaseSettings, catalog_settings
 from worker.storefront_pages import ASSETS, render_product
+from worker.storefront_stats import (
+    EVENT_HEADER,
+    EVENTS_ROUTE,
+    StorefrontEvent,
+    initialize_stats,
+    record_event,
+    stats_path,
+)
 
 log = EventLogger(__name__)
 _HEADERS = {
@@ -99,7 +109,18 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.sessions = async_sessionmaker(engine, expire_on_commit=False)
     app.state.photos = _PhotoLoader()
+    app.state.stats_path = stats_path()
+    app.state.stats_slot = Semaphore(1)
     try:
+        if app.state.stats_path is not None:
+            try:
+                await run_in_threadpool(initialize_stats, app.state.stats_path)
+            except (OSError, SQLiteError) as error:
+                log.warning(
+                    "storefront.stats",
+                    outcome="unavailable",
+                    error_type=type(error).__name__,
+                )
         yield
     finally:
         await engine.dispose()
@@ -113,7 +134,12 @@ app = FastAPI(
     openapi_url=None,
     redirect_slashes=False,
 )
-app.add_middleware(CatalogRequestLog, logger=log, headers=_HEADERS)
+app.add_middleware(
+    CatalogRequestLog,
+    logger=log,
+    headers=_HEADERS,
+    quiet_routes=("/healthz", EVENTS_ROUTE),
+)
 app.mount("/js", StaticFiles(directory=ASSETS / "js"), name="storefront-scripts")
 
 
@@ -200,6 +226,40 @@ async def products(
 async def filters(request: Request) -> StorefrontFilters:
     async with _snapshot(request) as catalog:
         return await catalog.filters()
+
+
+@app.post(EVENTS_ROUTE, status_code=204)
+async def storefront_event(request: Request) -> Response:
+    # A custom header needs a CORS preflight from other origins; this app does not
+    # allow it. Legacy WebViews may omit Fetch Metadata. No body or IDs are needed.
+    headers = request.headers
+    purpose = f"{headers.get('sec-purpose', '')} {headers.get('purpose', '')}".lower()
+    if (
+        headers.get("sec-fetch-site", "same-origin") != "same-origin"
+        or "prefetch" in purpose
+        or "prerender" in purpose
+    ):
+        return Response(status_code=403)
+    try:
+        event = StorefrontEvent(headers.get(EVENT_HEADER, ""))
+    except ValueError:
+        return Response(status_code=400)
+    path = getattr(request.app.state, "stats_path", None)
+    if path is not None:
+        day = datetime.now(UTC).date()
+        # Keep a burst of events from occupying the catalog DB pool or all of the
+        # threads used for files and galleries. The buyer flow does not await this.
+        try:
+            async with timeout(1), request.app.state.stats_slot:
+                await run_in_threadpool(record_event, path, event, day)
+        except (OSError, SQLiteError, TimeoutError) as error:
+            log.warning(
+                "storefront.stats",
+                outcome="not_recorded",
+                error_type=type(error).__name__,
+            )
+            return Response(status_code=503)
+    return Response(status_code=204)
 
 
 @app.get(PRODUCT_ROUTE)
