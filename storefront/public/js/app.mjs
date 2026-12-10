@@ -6,7 +6,7 @@ import { catalogReturnPosition, discardProductVisit } from "./catalog-history.mj
 import { createCategoryPicker } from "./category-picker.mjs?v=facet-availability";
 import { createFilterPicker } from "./filter-picker.mjs?v=facet-availability";
 import { createCoverLoader, json, waitUpTo } from "./loading.mjs";
-import { bindProductNavigation } from "./product-navigation.mjs?v=storefront-stats";
+import { bindProductNavigation } from "./product-navigation.mjs?v=product-lead";
 import { bindPullRefresh } from "./pull-refresh.mjs?v=card-pull";
 import { trackVisibleView } from "./storefront-stats.mjs";
 

@@ -1,6 +1,7 @@
 import {
   bindProductBack, discardProductVisit, isPlainLinkClick, recordProductDeparture, rememberCatalogClick,
 } from "./catalog-history.mjs";
+import { openStartupBox } from "./product-startup.mjs";
 import { bindProductStats } from "./storefront-stats.mjs";
 import { bindSellerDraft } from "./telegram-actions.mjs";
 
@@ -59,9 +60,10 @@ export function bindProductNavigation({ grid, view, startup, catalogHref, before
     view.hidden = false;
     history.scrollRestoration = "manual";
     window.scrollTo(0, 0);
+    openStartupBox(startup, signal);
 
     // The gallery is not part of catalog startup. Fetch it alongside the product.
-    const gallery = import("./product-gallery.mjs").catch(() => null);
+    const gallery = import("./product-gallery.mjs?v=product-lead").catch(() => null);
     let page;
     try {
       page = await loadPage(href, signal);

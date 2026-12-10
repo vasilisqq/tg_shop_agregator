@@ -48,7 +48,7 @@ function fixture({ bridge = "native", fetch = reply, signal } = {}) {
 }
 
 for (const bridge of ["native", "desktop"]) {
-  test(`${bridge} Mini App opens the seller with the full draft after the click`, async () => {
+  test(`${bridge} Mini App passes the full seller draft to Telegram after the click`, async () => {
     const { click, calls } = fixture({ bridge });
     assert.equal(calls.requests.length, 0);
     const { event, finished } = click();

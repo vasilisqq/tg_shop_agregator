@@ -265,7 +265,6 @@ img { display: block; max-width: 100%; }
   .startup-stack { animation: startup-float 4.4s ease-in-out infinite; }
   .startup-plate { animation: startup-unfold .7s cubic-bezier(.16, .7, .25, 1) var(--unfold-delay) backwards; }
   .startup-track::before { animation: startup-scan 1.05s ease-in-out infinite alternate; }
-  .product-startup:not(.product-preview-startup) .startup-track::before { animation-name: product-wait; transform: translateX(0); }
   #catalog-ui:not([hidden]) { animation: catalog-arrive .24s ease-out; }
   #product-view[data-opened] ~ #catalog-page #catalog-ui { animation: none; }
 
@@ -275,7 +274,6 @@ img { display: block; max-width: 100%; }
   @keyframes startup-unfold {
     from { transform: translate3d(0, 4%, calc(var(--plate-z) / 3)) rotateZ(0); }
   }
-  @keyframes product-wait { to { opacity: .55; } }
   @keyframes startup-scan {
     from { transform: translateX(0); }
     to { transform: translateX(150%); }
@@ -917,6 +915,7 @@ img { display: block; max-width: 100%; }
 .product-overview { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: clamp(18px, 3.2vw, 48px); }
 .product-gallery { margin: 0; min-width: 0; }
 .photo-carousel { position: relative; }
+.photo-carousel:has(> .photo-loading) .photo-strip { background: var(--photo-surface); }
 .product-media {
   position: relative;
   width: 100%;

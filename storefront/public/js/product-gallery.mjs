@@ -1,10 +1,9 @@
 import { createOriginalLoader, waitUpTo } from "./loading.mjs";
 import { bindFilmstripScroll, bindPhotoSwipe, bindPhotoWheel, loopedIndex } from "./photo-swipe.mjs";
 
-const PREVIEW_STARTUP_BUDGET = 1200;
+const LEAD_PREVIEW_BUDGET = 1200;
 const PREVIEW_SLOTS = 3;
 const PHOTO_TIMEOUT = 20_000;
-const BOX_OPEN_DURATION = 540;
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
 export async function startProduct(view, startup, signal) {
@@ -13,32 +12,12 @@ export async function startProduct(view, startup, signal) {
   try {
     if (gallery) {
       album = bindGallery(view, gallery, signal);
-      openStartupBox(startup, signal);
-      await waitUpTo(album.lead, PREVIEW_STARTUP_BUDGET);
+      await waitUpTo(album.lead, LEAD_PREVIEW_BUDGET);
     }
   } finally {
     if (!signal?.aborted) startup.hidden = true;
   }
   if (!signal?.aborted) album?.viewer?.startPreload();
-}
-
-function openStartupBox(startup, signal) {
-  const lid = startup.querySelector("[data-box-lid]");
-  if (!lid || reducedMotion.matches) return;
-
-  let start;
-  function draw(now) {
-    if (signal?.aborted || startup.hidden || reducedMotion.matches) return;
-    start ??= now;
-    const progress = Math.min((now - start) / BOX_OPEN_DURATION, 1);
-    const angle = (48 - 138 * (1 - progress) ** 3) * Math.PI / 180;
-    // Project the two moving corners around the fixed SVG hinge: (60, 68) to (211, 75).
-    const x = -7 * Math.cos(angle) + 51 * Math.sin(angle);
-    const y = -92 * Math.cos(angle) - 34 * Math.sin(angle);
-    lid.setAttribute("d", `M${(60 + x).toFixed(2)} ${(68 + y).toFixed(2)} ${(211 + x).toFixed(2)} ${(75 + y).toFixed(2)} 211 75 60 68Z`);
-    if (progress < 1) requestAnimationFrame(draw);
-  }
-  requestAnimationFrame(draw);
 }
 
 function bindGallery(view, gallery, signal) {
@@ -129,7 +108,6 @@ function bindFilmstrip(carousel, photos, controls, viewer, signal) {
   const track = strip.querySelector(".photo-strip-track");
   const first = track.querySelector("a");
   const scrolling = photos.length > 1 ? bindFilmstripScroll(carousel, strip, reducedMotion) : null;
-  const lead = [];
   let requested = 1;
   let rendered = 0;
   let pending = 0;
@@ -142,19 +120,25 @@ function bindFilmstrip(carousel, photos, controls, viewer, signal) {
     const next = nav.querySelector("[data-next]");
     nav.querySelector(".photo-count").remove();
     const move = (step) => scrolling.moveBy(step * strip.clientWidth * .7);
+    let arrowFrame;
 
     function disable(button, disabled) {
       const value = String(disabled);
       if (button.getAttribute("aria-disabled") !== value) button.setAttribute("aria-disabled", value);
     }
 
-    updateArrows = () => {
+    function measureArrows() {
+      arrowFrame = undefined;
       const limit = strip.scrollWidth - strip.clientWidth;
       const at = strip.scrollLeft;
       const hidden = limit <= 0;
       if (nav.hidden !== hidden) nav.hidden = hidden;
       disable(previous, at <= 0);
       disable(next, at >= limit);
+    }
+    updateArrows = () => {
+      // Several previews may decode together; measure after their writes, once per frame.
+      arrowFrame ??= requestAnimationFrame(measureArrows);
     };
 
     previous.addEventListener("click", () => move(-1));
@@ -166,6 +150,7 @@ function bindFilmstrip(carousel, photos, controls, viewer, signal) {
     signal?.addEventListener("abort", () => {
       observer?.disconnect();
       scrolling.stop();
+      if (arrowFrame !== undefined) cancelAnimationFrame(arrowFrame);
     }, { once: true });
     updateArrows();
   }
@@ -203,7 +188,7 @@ function bindFilmstrip(carousel, photos, controls, viewer, signal) {
 
   function watch(index, request) {
     pending += 1;
-    const ready = request.then((preview) => {
+    return request.then((preview) => {
       if (signal?.aborted) return;
       // Undefined is pending or not yet requested; null is a settled failure.
       photos[index].previewImage = preview;
@@ -217,21 +202,33 @@ function bindFilmstrip(carousel, photos, controls, viewer, signal) {
       viewer?.previewSettled(index);
       preload();
     });
-    if (index < PREVIEW_SLOTS) lead.push(ready);
   }
 
   function preload() {
     while (pending < PREVIEW_SLOTS && requested < photos.length) {
       const index = requested++;
       const photo = photos[index];
-      watch(index, requestImage(photo.preview, photo.label, index < PREVIEW_SLOTS ? "high" : "low", signal));
+      watch(index, requestImage(photo.preview, photo.label, index < PREVIEW_SLOTS ? "auto" : "low", signal));
     }
   }
 
   prepareLink(first, 0);
-  watch(0, readyImage(first.querySelector("img"), undefined, signal));
+  const firstImage = first.querySelector("img");
+  let loading;
+  if (!firstImage.complete) {
+    loading = controls.querySelector(".photo-loading").cloneNode(true);
+    loading.hidden = false;
+    first.hidden = true;
+    carousel.append(loading);
+  }
+  const lead = watch(0, readyImage(firstImage, undefined, signal)).then(() => {
+    if (loading && !signal?.aborted) {
+      loading.remove();
+      first.hidden = false;
+    }
+  });
   preload();
-  return Promise.all(lead);
+  return lead;
 }
 
 function bindViewer(dialog, photos, controls, signal) {
@@ -257,7 +254,9 @@ function bindViewer(dialog, photos, controls, signal) {
       const connection = navigator.connection;
       return {
         selected: dialog.open ? photos[index] : null,
-        preload: preloadEnabled && !document.hidden && !connection?.saveData
+        // Don't compete with the still-loading strip. A tap can always request an original.
+        preload: preloadEnabled && photos.every((photo) => photo.previewImage !== undefined)
+          && !document.hidden && !connection?.saveData
           && !["slow-2g", "2g"].includes(connection?.effectiveType),
       };
     },
