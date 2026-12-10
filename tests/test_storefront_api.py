@@ -2,6 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from html import escape
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
@@ -9,6 +10,7 @@ from asyncpg.exceptions import InvalidPasswordError
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
+from worker.catalog_telegram import TelegramActions
 from worker.repositories.storefront_repo import _detail_text
 from worker.schemas.storefront import StorefrontCard, StorefrontDetail
 from worker.settings import StorefrontDatabaseSettings, StorefrontStorageSettings
@@ -159,6 +161,7 @@ async def test_storefront_serves_only_public_routes_and_assets(monkeypatch):
             "/js/filter-picker.mjs",
             "/js/loading.mjs",
             "/js/product.mjs",
+            "/js/telegram-actions.mjs",
             "/js/photo-swipe.mjs",
         ):
             asset = await web.get(path)
@@ -211,6 +214,81 @@ async def test_public_validation_does_not_echo_request(path, caplog):
         }
     assert response.headers["Cache-Control"] == "no-store"
     assert "secret_marker" not in response.text and "secret_marker" not in caplog.text
+
+
+async def test_seller_link_returns_the_same_draft_to_the_native_telegram_client(
+    monkeypatch,
+):
+    lot_id = uuid4()
+    actions = TelegramActions.from_listing(
+        peer_id=-1000000008248,
+        channel="test_shop",
+        message_id=17,
+        contact=" https://t.me/seller_demo/ ",
+    )
+    checked = []
+
+    async def telegram_actions(post_id):
+        checked.append(post_id)
+        return actions
+
+    @asynccontextmanager
+    async def snapshot(_request):
+        yield SimpleNamespace(telegram_actions=telegram_actions)
+
+    monkeypatch.setattr("worker.storefront._snapshot", snapshot)
+    path = f"/api/v1/products/{lot_id}/telegram"
+    header = "X-Storefront-Telegram-Link"
+    async with AsyncClient(
+        transport=ASGITransport(app), base_url="https://catalog.test"
+    ) as web:
+        seller = await web.get(f"{path}/seller")
+        native = await web.get(f"{path}/seller", headers={header: "1"})
+        channel = await web.get(f"{path}/channel", headers={header: "1"})
+
+    # Never resolve a link without rechecking the listing.
+    assert checked == [lot_id] * 3
+    assert seller.status_code == 303 and header not in seller.headers
+    assert native.status_code == 204 and not native.content
+    assert native.headers[header] == seller.headers["Location"]
+    assert native.headers["Cache-Control"] == "no-store"
+    assert seller.headers["Vary"] == native.headers["Vary"] == header
+    target = urlsplit(native.headers[header])
+    assert target.netloc == "t.me" and target.path == "/seller_demo"
+    assert parse_qs(target.query) == {
+        "text": ["Здравствуйте! Объявление ещё актуально?\nhttps://t.me/test_shop/17"]
+    }
+    assert channel.status_code == 303 and channel.headers["Location"] == actions.channel
+    assert header not in channel.headers
+
+
+@pytest.mark.parametrize("contact", [None, "@seller_demo"])
+async def test_native_seller_link_does_not_expose_private_or_unavailable_actions(
+    monkeypatch, contact
+):
+    async def telegram_actions(_post_id):
+        return TelegramActions.from_listing(
+            peer_id=-1000000008248,
+            channel="test_shop" if contact is None else "",
+            message_id=17,
+            contact=contact,
+        )
+
+    @asynccontextmanager
+    async def snapshot(_request):
+        yield SimpleNamespace(telegram_actions=telegram_actions)
+
+    monkeypatch.setattr("worker.storefront._snapshot", snapshot)
+    header = "X-Storefront-Telegram-Link"
+    async with AsyncClient(
+        transport=ASGITransport(app), base_url="https://catalog.test"
+    ) as web:
+        reply = await web.get(
+            f"/api/v1/products/{uuid4()}/telegram/seller", headers={header: "1"}
+        )
+    assert reply.status_code == 404
+    assert header not in reply.headers and "Location" not in reply.headers
+    assert reply.json() == {"detail": "Not found"}
 
 
 async def test_photo_loader_coalesces_waiters_and_serializes_sizes(monkeypatch):

@@ -1,9 +1,12 @@
 import { bindProductBack, restoreCatalogDocument } from "./catalog-history.mjs";
 import { bindProductStats } from "./storefront-stats.mjs";
+import { bindSellerDraft } from "./telegram-actions.mjs";
 
 restoreCatalogDocument();
 bindProductBack(document.querySelector(".product-back"));
-const productShown = bindProductStats(document.querySelector("main.product-page"));
+const main = document.querySelector("main.product-page");
+const productShown = bindProductStats(main);
+bindSellerDraft(main);
 if (document.querySelector("#product-gallery")) {
   const startup = document.getElementById("product-startup");
   import("./product-gallery.mjs")

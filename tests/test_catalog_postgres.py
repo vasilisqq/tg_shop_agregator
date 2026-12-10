@@ -561,9 +561,14 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
         and "<b>Хлопок</b>" not in escaped
     )
 
-    telegram = await api.get(detail_url(coat.name) + "/telegram/seller")
+    seller_url = detail_url(coat.name) + "/telegram/seller"
+    link_header = "X-Storefront-Telegram-Link"
+    telegram = await api.get(seller_url)
     assert telegram.status_code == 303
     assert urlsplit(telegram.headers["Location"]).path == "/demo_contact"
+    native = await api.get(seller_url, headers={link_header: "1"})
+    assert native.status_code == 204
+    assert native.headers[link_header] == telegram.headers["Location"]
     assert (
         await api.get(detail_url(trousers.name) + "/telegram/seller")
     ).status_code == 404
@@ -628,6 +633,8 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
     settings.CATALOG_CHANNEL_IDS.remove(shop.id)
     assert (await api.get(replacement)).status_code == 404
     assert (await api.get(new_cover)).status_code == 404
+    native = await api.get(seller_url, headers={link_header: "1"})
+    assert native.status_code == 404 and link_header not in native.headers
     settings.CATALOG_CHANNEL_IDS.append(shop.id)
     async with db() as session:
         await session.execute(
@@ -637,7 +644,7 @@ async def test_public_storefront_visibility_filters_prices_actions_and_current_p
         detail_url(coat.name),
         replacement,
         new_cover,
-        detail_url(coat.name) + "/telegram/seller",
+        seller_url,
     ):
         assert (await api.get(url)).status_code == 404
     assert [call.kwargs for call in reader.call_args_list] == [

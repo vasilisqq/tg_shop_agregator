@@ -48,6 +48,7 @@ from worker.storefront_stats import (
 )
 
 log = EventLogger(__name__)
+_TELEGRAM_LINK_HEADER = "X-Storefront-Telegram-Link"
 _HEADERS = {
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
@@ -278,7 +279,13 @@ async def telegram(post_id: UUID, action: PreviewAction, request: Request) -> Re
     target = actions.seller if action == "seller" else actions.channel
     if target is None or not valid_telegram_redirect(target, action, public_only=True):
         raise HTTPException(status_code=404, detail="Not found")
-    return RedirectResponse(target, status_code=303)
+    headers = {"Vary": _TELEGRAM_LINK_HEADER} if action == "seller" else {}
+    if action == "seller" and request.headers.get(_TELEGRAM_LINK_HEADER) == "1":
+        # Fetch cannot read Location on a manual redirect. Give the same checked
+        # URL to the native Telegram bridge without putting contacts in card data.
+        headers[_TELEGRAM_LINK_HEADER] = target
+        return Response(status_code=204, headers=headers)
+    return RedirectResponse(target, status_code=303, headers=headers)
 
 
 @app.get(PHOTO_ROUTE)

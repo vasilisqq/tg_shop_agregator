@@ -2,6 +2,7 @@ import {
   bindProductBack, discardProductVisit, isPlainLinkClick, recordProductDeparture, rememberCatalogClick,
 } from "./catalog-history.mjs";
 import { bindProductStats } from "./storefront-stats.mjs";
+import { bindSellerDraft } from "./telegram-actions.mjs";
 
 const PRODUCT_PATH = /^\/products\/[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const PRODUCT_NAVIGATION_BUDGET = 7000;
@@ -75,6 +76,7 @@ export function bindProductNavigation({ grid, view, startup, catalogHref, before
     document.title = title;
     view.replaceChildren(main, controls, dialog);
     const productShown = bindProductStats(main, signal);
+    bindSellerDraft(main, signal);
     bindProductBack(back, window, catalogHref);
     const retry = main.querySelector('.empty-state a[href=""]');
     retry?.addEventListener("click", (event) => {
