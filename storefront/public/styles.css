@@ -105,7 +105,7 @@ img { display: block; max-width: 100%; }
 .catalog:focus { outline: none; }
 .catalog:has(#loading:not([hidden])) { min-height: 100dvh; }
 .catalog:has(.fallback) .catalog-startup { display: none; }
-#product-view:not([hidden]) ~ :is(#catalog-page, #catalog-skip, #about) { display: none; }
+#product-view:not([hidden]) ~ :is(#catalog-page, #catalog-skip, #catalog-pull, #about) { display: none; }
 .catalog-startup {
   display: grid;
   align-content: center;
@@ -558,7 +558,7 @@ img { display: block; max-width: 100%; }
 }
 
 .catalog-pull {
-  position: fixed;
+  position: absolute;
   z-index: 2;
   inset: max(8px, env(safe-area-inset-top)) 0 auto;
   margin-inline: auto;
@@ -578,22 +578,17 @@ img { display: block; max-width: 100%; }
 }
 
 .catalog-pull .icon, .catalog-pull span { display: none; }
-.catalog-pull:is([data-state="pull"], [data-state="ready"]) .icon { display: block; }
-.catalog-pull[data-state="pull"] .icon { transform: rotate(.5turn); }
-.catalog-pull[data-state="ready"] { border-color: var(--control-line); color: var(--text); }
-.catalog-pull[data-state="loading"]::before {
-  content: "";
-  width: 19px;
-  height: 19px;
-  border: 2px solid var(--line);
-  border-top-color: var(--muted);
-  border-radius: 50%;
-}
+.catalog-pull:is([data-state="pull"], [data-state="ready"], [data-state="loading"]) .icon { display: block; }
+.catalog-pull:is([data-state="ready"], [data-state="loading"]) { border-color: var(--control-line); color: var(--text); }
 .catalog-pull[data-state="error"] span { display: block; padding-inline: 6px; text-align: center; }
 
 @media (prefers-reduced-motion: no-preference) {
-  .catalog-pull { transform: translateY(var(--pull-offset, 0px)); }
-  .catalog-loading::before, .catalog-pull[data-state="loading"]::before { animation: catalog-spin .8s linear infinite; }
+  :is(#catalog-page, #about) {
+    transform: var(--catalog-pull-translation, none);
+    transition: transform .2s cubic-bezier(.2, .65, .3, 1);
+  }
+  .catalog-pull:not([hidden]):is([data-state="pull"], [data-state="ready"]) ~ :is(#catalog-page, #about) { transition: none; }
+  .catalog-loading::before, .catalog-pull[data-state="loading"] .icon { animation: catalog-spin .8s linear infinite; }
   @keyframes catalog-spin { to { transform: rotate(1turn); } }
 }
 

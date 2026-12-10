@@ -7,16 +7,16 @@
   <meta name="description" content="Каталог одежды, обуви и аксессуаров.">
   <title>Каталог</title>
   <link rel="icon" href="/assets/catalog.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css?v=unavailable-options">
+  <link rel="stylesheet" href="/styles.css?v=pull-feedback">
   <link rel="modulepreload" href="/js/catalog.mjs">
   <link rel="modulepreload" href="/js/catalog-history.mjs">
   <link rel="modulepreload" href="/js/category-picker.mjs?v=facet-availability">
   <link rel="modulepreload" href="/js/filter-picker.mjs?v=facet-availability">
   <link rel="modulepreload" href="/js/loading.mjs">
   <link rel="modulepreload" href="/js/product-navigation.mjs?v=storefront-stats">
-  <link rel="modulepreload" href="/js/pull-refresh.mjs">
+  <link rel="modulepreload" href="/js/pull-refresh.mjs?v=pull-feedback">
   <link rel="modulepreload" href="/js/storefront-stats.mjs">
-  <script type="module" src="/js/app.mjs?v=storefront-stats"></script>
+  <script type="module" src="/js/app.mjs?v=pull-feedback"></script>
 </head>
 <body id="top">
   <div class="product-startup" id="product-startup" hidden>
@@ -58,6 +58,12 @@
   </svg>
 
   <a class="skip-link" id="catalog-skip" href="#catalog" hidden>К каталогу</a>
+  <div class="catalog-pull" id="catalog-pull" aria-hidden="true" hidden>
+    <svg class="icon" viewBox="0 0 24 24" width="20" height="20" focusable="false">
+      <path d="M20 8v4h-4M4 16v-4h4m12 0a8 8 0 0 0-14.6-4.5M4 12a8 8 0 0 0 14.6 4.5"/>
+    </svg>
+    <span>Не удалось обновить каталог</span>
+  </div>
   <main class="shell" id="catalog-page">
     <section class="catalog" id="catalog" aria-labelledby="catalog-title" tabindex="-1">
       <div class="catalog-startup" id="startup">
@@ -89,10 +95,6 @@
         <div class="startup-track" role="progressbar" aria-label="Загрузка каталога"></div>
       </div>
       <div id="catalog-ui" hidden>
-        <div class="catalog-pull" id="catalog-pull" aria-hidden="true" hidden>
-          <svg class="icon" focusable="false"><use href="#arrow-up"/></svg>
-          <span>Не удалось обновить каталог</span>
-        </div>
         <div class="catalog-tools">
           <div class="search-tools">
             <div class="search" role="search" aria-label="Поиск по каталогу">

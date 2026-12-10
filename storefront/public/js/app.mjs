@@ -7,7 +7,7 @@ import { createCategoryPicker } from "./category-picker.mjs?v=facet-availability
 import { createFilterPicker } from "./filter-picker.mjs?v=facet-availability";
 import { createCoverLoader, json, waitUpTo } from "./loading.mjs";
 import { bindProductNavigation } from "./product-navigation.mjs?v=storefront-stats";
-import { bindPullRefresh } from "./pull-refresh.mjs";
+import { bindPullRefresh } from "./pull-refresh.mjs?v=pull-feedback";
 import { trackVisibleView } from "./storefront-stats.mjs";
 
 const STARTUP_PRELOAD_BUDGET = 1200;
