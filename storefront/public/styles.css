@@ -105,7 +105,7 @@ img { display: block; max-width: 100%; }
 .catalog:focus { outline: none; }
 .catalog:has(#loading:not([hidden])) { min-height: 100dvh; }
 .catalog:has(.fallback) .catalog-startup { display: none; }
-#product-view:not([hidden]) ~ :is(#catalog-page, #catalog-skip, #catalog-pull, #about) { display: none; }
+#product-view:not([hidden]) ~ :is(#catalog-page, #catalog-skip, #about) { display: none; }
 .catalog-startup {
   display: grid;
   align-content: center;
@@ -557,11 +557,18 @@ img { display: block; max-width: 100%; }
   border-radius: 50%;
 }
 
+/* Opening the gap must not scroll the document on a near-top pull. */
+.catalog-feed { overflow-anchor: none; }
+.catalog-pull-slot {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  place-items: center;
+  overflow: clip;
+  pointer-events: none;
+}
+
+.catalog-pull-slot:has(.catalog-pull:not([hidden])) { padding-block: 3px 7px; }
 .catalog-pull {
-  position: absolute;
-  z-index: 2;
-  inset: max(8px, env(safe-area-inset-top)) 0 auto;
-  margin-inline: auto;
   display: grid;
   place-items: center;
   width: max-content;
@@ -574,7 +581,6 @@ img { display: block; max-width: 100%; }
   background: var(--surface);
   color: var(--muted);
   box-shadow: 0 3px 12px #0005;
-  pointer-events: none;
 }
 
 .catalog-pull .icon, .catalog-pull span { display: none; }
@@ -583,11 +589,13 @@ img { display: block; max-width: 100%; }
 .catalog-pull[data-state="error"] span { display: block; padding-inline: 6px; text-align: center; }
 
 @media (prefers-reduced-motion: no-preference) {
-  :is(#catalog-page, #about) {
-    transform: var(--catalog-pull-translation, none);
-    transition: transform .2s cubic-bezier(.2, .65, .3, 1);
+  .catalog-pull-slot:not(:has(.catalog-pull:not([hidden])[data-state="error"])) {
+    block-size: var(--catalog-pull-gap, 0px);
+    padding-block: 0;
+    transition: block-size .2s cubic-bezier(.2, .65, .3, 1);
   }
-  .catalog-pull:not([hidden]):is([data-state="pull"], [data-state="ready"]) ~ :is(#catalog-page, #about) { transition: none; }
+  .catalog-pull-slot:has(.catalog-pull:not([hidden]):is([data-state="pull"], [data-state="ready"])) { transition: none; }
+  .catalog-pull:is([data-state="pull"], [data-state="ready"]) { transform: scale(var(--catalog-pull-scale, 1)); }
   .catalog-loading::before, .catalog-pull[data-state="loading"] .icon { animation: catalog-spin .8s linear infinite; }
   @keyframes catalog-spin { to { transform: rotate(1turn); } }
 }

@@ -2,43 +2,38 @@ const SLOP = 6;
 const THRESHOLD = 76;
 const TOP_TOLERANCE = 2; // Scroll offsets can round differently from the visible top edge.
 const MAX_SHIFT = 58;
-const LOADING_SHIFT = 38;
+const LOADING_SHIFT = 44;
 const MIN_LOADING_MS = 300;
 
 const downward = (dx, dy) => dy > Math.abs(dx) * 1.2;
 
-export function bindPullRefresh(indicator, { canStart, refresh }) {
-  const doc = indicator.ownerDocument;
+export function bindPullRefresh(surface, indicator, { canStart, refresh }) {
+  const doc = surface.ownerDocument;
   const view = doc.defaultView;
-  const style = doc.body.style;
+  const { style } = surface;
   let enabled = false;
   let press, attempt, feedbackTimer;
 
   function paint(state, offset = 0) {
-    if (offset) style.setProperty("--catalog-pull-translation", `translateY(${Math.round(offset)}px)`);
-    else style.removeProperty("--catalog-pull-translation");
+    style.setProperty("--catalog-pull-gap", `${Math.round(offset)}px`);
+    style.setProperty("--catalog-pull-scale", String(Math.min(1, offset / LOADING_SHIFT)));
     indicator.dataset.state = state;
     indicator.hidden = false;
   }
 
   function hide() {
     indicator.hidden = true;
-    style.removeProperty("--catalog-pull-translation");
-  }
-
-  function clearPress() {
-    if (!press) return;
-    press = undefined;
-    doc.removeEventListener("touchmove", move);
+    style.removeProperty("--catalog-pull-gap");
+    style.removeProperty("--catalog-pull-scale");
   }
 
   function cancelPress() {
     if (press?.dragging) hide();
-    clearPress();
+    press = undefined;
   }
 
   function reset() {
-    clearPress();
+    press = undefined;
     attempt = undefined;
     clearTimeout(feedbackTimer);
     hide();
@@ -86,8 +81,11 @@ export function bindPullRefresh(indicator, { canStart, refresh }) {
     else settle();
   }
 
-  function move(event) {
-    if (!press || !eligible() || !event.cancelable || event.defaultPrevented || event.touches.length !== 1) {
+  // Install on the feed before the browser hit-tests the first touch. Adding a
+  // blocking move listener after touchstart can be too late to intercept a pan.
+  surface.addEventListener("touchmove", (event) => {
+    if (!press) return;
+    if (!eligible() || !event.cancelable || event.defaultPrevented || event.touches.length !== 1) {
       cancelPress();
       return;
     }
@@ -104,22 +102,19 @@ export function bindPullRefresh(indicator, { canStart, refresh }) {
     event.preventDefault();
     if (!down || dy < SLOP) hide();
     else paint(dy >= THRESHOLD ? "ready" : "pull", Math.min(MAX_SHIFT, (dy - SLOP) * .56));
-  }
+  }, { passive: false });
 
+  // Watch starts outside the feed too: a second finger cancels a pending pull.
   doc.addEventListener("touchstart", (event) => {
     cancelPress();
-    if (event.touches.length !== 1 || !eligible()) return;
-    // A pull can start over the toolbar, but must not interrupt text editing.
-    if (event.target.closest?.("input:focus, textarea:focus, [contenteditable]:focus-within")) return;
+    if (event.touches.length !== 1 || !surface.contains(event.target) || !eligible()) return;
     clearTimeout(feedbackTimer);
     hide();
     const { identifier, clientX, clientY } = event.touches[0];
     press = { id: identifier, x: clientX, y: clientY, dragging: false };
-    // Only a touch that started at the top needs a non-passive move handler.
-    doc.addEventListener("touchmove", move, { passive: false });
-  }, { passive: true });
+  }, { capture: true, passive: true });
 
-  doc.addEventListener("touchend", (event) => {
+  surface.addEventListener("touchend", (event) => {
     if (!press) return;
     const touch = event.changedTouches[0];
     if (!touch) return cancelPress();
@@ -128,11 +123,11 @@ export function bindPullRefresh(indicator, { canStart, refresh }) {
       && dy >= THRESHOLD && downward(touch.clientX - press.x, dy) && eligible();
     if (press.dragging && event.cancelable) event.preventDefault();
     if (ready) {
-      clearPress();
+      press = undefined;
       void update();
     } else cancelPress();
   }, { passive: false });
-  doc.addEventListener("touchcancel", cancelPress, { passive: true });
+  surface.addEventListener("touchcancel", cancelPress, { passive: true });
   doc.addEventListener("visibilitychange", () => { if (doc.hidden) cancelPress(); });
 
   return { reset, setEnabled };

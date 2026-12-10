@@ -7,7 +7,7 @@ import { createCategoryPicker } from "./category-picker.mjs?v=facet-availability
 import { createFilterPicker } from "./filter-picker.mjs?v=facet-availability";
 import { createCoverLoader, json, waitUpTo } from "./loading.mjs";
 import { bindProductNavigation } from "./product-navigation.mjs?v=storefront-stats";
-import { bindPullRefresh } from "./pull-refresh.mjs?v=pull-feedback";
+import { bindPullRefresh } from "./pull-refresh.mjs?v=card-pull";
 import { trackVisibleView } from "./storefront-stats.mjs";
 
 const STARTUP_PRELOAD_BUDGET = 1200;
@@ -62,7 +62,7 @@ let catalogTracked = performance.getEntriesByType("navigation")[0]?.type === "ba
   || history.state?.catalogPosition?.restoreOnReload === true;
 let returnTop = catalogReturnPosition();
 
-const pull = bindPullRefresh(byId("catalog-pull"), {
+const pull = bindPullRefresh(byId("catalog-feed"), byId("catalog-pull"), {
   canStart: () => !startup && productView.hidden && !filterDialog.open && !grid.hasAttribute("aria-busy"),
   refresh: refreshFromPull,
 });

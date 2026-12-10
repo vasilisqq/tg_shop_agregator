@@ -7,16 +7,16 @@
   <meta name="description" content="Каталог одежды, обуви и аксессуаров.">
   <title>Каталог</title>
   <link rel="icon" href="/assets/catalog.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/styles.css?v=pull-feedback">
+  <link rel="stylesheet" href="/styles.css?v=card-pull">
   <link rel="modulepreload" href="/js/catalog.mjs">
   <link rel="modulepreload" href="/js/catalog-history.mjs">
   <link rel="modulepreload" href="/js/category-picker.mjs?v=facet-availability">
   <link rel="modulepreload" href="/js/filter-picker.mjs?v=facet-availability">
   <link rel="modulepreload" href="/js/loading.mjs">
   <link rel="modulepreload" href="/js/product-navigation.mjs?v=storefront-stats">
-  <link rel="modulepreload" href="/js/pull-refresh.mjs?v=pull-feedback">
+  <link rel="modulepreload" href="/js/pull-refresh.mjs?v=card-pull">
   <link rel="modulepreload" href="/js/storefront-stats.mjs">
-  <script type="module" src="/js/app.mjs?v=pull-feedback"></script>
+  <script type="module" src="/js/app.mjs?v=card-pull"></script>
 </head>
 <body id="top">
   <div class="product-startup" id="product-startup" hidden>
@@ -58,12 +58,6 @@
   </svg>
 
   <a class="skip-link" id="catalog-skip" href="#catalog" hidden>К каталогу</a>
-  <div class="catalog-pull" id="catalog-pull" aria-hidden="true" hidden>
-    <svg class="icon" viewBox="0 0 24 24" width="20" height="20" focusable="false">
-      <path d="M20 8v4h-4M4 16v-4h4m12 0a8 8 0 0 0-14.6-4.5M4 12a8 8 0 0 0 14.6 4.5"/>
-    </svg>
-    <span>Не удалось обновить каталог</span>
-  </div>
   <main class="shell" id="catalog-page">
     <section class="catalog" id="catalog" aria-labelledby="catalog-title" tabindex="-1">
       <div class="catalog-startup" id="startup">
@@ -136,24 +130,34 @@
         </div>
         <p class="filter-summary" id="filter-summary" hidden></p>
         <p class="visually-hidden" id="result-count" role="status"></p>
-        <div class="grid" id="items"></div>
-        <div class="catalog-loading" id="loading" aria-hidden="true" hidden></div>
-        <div class="empty-state" id="empty" hidden>
-          <svg class="icon" aria-hidden="true"><use href="#search-icon"/></svg>
-          <h2 class="section-title" id="empty-title"></h2>
-          <p id="empty-text"></p>
-          <button class="button" id="empty-reset" type="button">Сбросить поиск и фильтры</button>
-        </div>
-        <div class="empty-state" id="catalog-error" hidden>
-          <h2 class="section-title">Не удалось загрузить каталог</h2>
-          <p>Попробуйте ещё раз.</p>
-          <button class="button" id="catalog-retry" type="button">Повторить</button>
-        </div>
-        <div class="feed-end" id="feed-end" hidden>
-          <p class="feed-message" id="feed-loading" role="status" hidden>Загружаем объявления…</p>
-          <div class="feed-message" id="feed-error" hidden>
-            <p role="status">Не удалось загрузить следующие объявления.</p>
-            <button class="button" id="feed-retry" type="button" aria-controls="items">Повторить</button>
+        <div class="catalog-feed" id="catalog-feed">
+          <div class="catalog-pull-slot" aria-hidden="true">
+            <div class="catalog-pull" id="catalog-pull" hidden>
+              <svg class="icon" viewBox="0 0 24 24" width="20" height="20" focusable="false">
+                <path d="M20 8v4h-4M4 16v-4h4m12 0a8 8 0 0 0-14.6-4.5M4 12a8 8 0 0 0 14.6 4.5"/>
+              </svg>
+              <span>Не удалось обновить каталог</span>
+            </div>
+          </div>
+          <div class="grid" id="items"></div>
+          <div class="catalog-loading" id="loading" aria-hidden="true" hidden></div>
+          <div class="empty-state" id="empty" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#search-icon"/></svg>
+            <h2 class="section-title" id="empty-title"></h2>
+            <p id="empty-text"></p>
+            <button class="button" id="empty-reset" type="button">Сбросить поиск и фильтры</button>
+          </div>
+          <div class="empty-state" id="catalog-error" hidden>
+            <h2 class="section-title">Не удалось загрузить каталог</h2>
+            <p>Попробуйте ещё раз.</p>
+            <button class="button" id="catalog-retry" type="button">Повторить</button>
+          </div>
+          <div class="feed-end" id="feed-end" hidden>
+            <p class="feed-message" id="feed-loading" role="status" hidden>Загружаем объявления…</p>
+            <div class="feed-message" id="feed-error" hidden>
+              <p role="status">Не удалось загрузить следующие объявления.</p>
+              <button class="button" id="feed-retry" type="button" aria-controls="items">Повторить</button>
+            </div>
           </div>
         </div>
       </div>
