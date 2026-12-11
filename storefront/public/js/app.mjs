@@ -581,7 +581,15 @@ function fillFilterForm(filters) {
   updateDraft();
 }
 
-filterButton.addEventListener("click", () => {
+function setFilterPointerFocus(fromPointer) {
+  // Keep the native focus and its return target even when a tap inherits :focus-visible.
+  document.documentElement.classList.toggle("filter-pointer-focus", fromPointer);
+}
+
+document.addEventListener("keydown", () => setFilterPointerFocus(false), { capture: true });
+filterDialog.addEventListener("pointerdown", () => setFilterPointerFocus(true), { passive: true });
+filterButton.addEventListener("click", (event) => {
+  setFilterPointerFocus(event.detail > 0);
   fillFilterForm(state);
   filterButton.focus({ preventScroll: true });
   filterDialog.showModal();

@@ -11,6 +11,53 @@ async function assertOptionMarks(option, { disabled = false, selected = false } 
   assert.equal(await option.locator(".option-check").isVisible(), selected, "keep the check on the selected option");
 }
 
+async function checkDialogFocus(browser, origin) {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  try {
+    await page.goto(origin);
+    await page.locator(".card-open").first().waitFor();
+    const filters = page.getByRole("button", { name: "Фильтры", exact: true });
+    const dialog = page.getByRole("dialog", { name: "Фильтры" });
+    const close = dialog.getByRole("button", { name: "Закрыть фильтры" });
+    const assertFocus = async (button, outline, message) => {
+      assert.deepEqual(await button.evaluate((element) => ({
+        focused: element === document.activeElement,
+        outline: getComputedStyle(element).outlineStyle,
+      })), { focused: true, outline }, message);
+    };
+
+    // Model Safari's taps on buttons: let the click through without moving
+    // native focus. Programmatic focus can then inherit the search field's ring.
+    await page.evaluate(() => {
+      document.addEventListener("mousedown", (event) => {
+        if (event.target.closest("button")) event.preventDefault();
+      }, true);
+    });
+    await page.locator("#search").focus();
+    await filters.tap();
+    await assertFocus(close, "none", "a tap opens the dialog without outlining the close button");
+    await close.tap();
+    await dialog.waitFor({ state: "hidden" });
+    await assertFocus(filters, "none", "closing by tap restores focus without an outline");
+
+    await filters.tap();
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Shift+Tab");
+    await assertFocus(close, "solid", "keyboard navigation restores the outline in a touch-opened dialog");
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    await assertFocus(filters, "solid", "Escape restores visible focus to the opener");
+
+    await page.keyboard.press("Enter");
+    await assertFocus(close, "solid", "keyboard activation keeps visible focus on the close button");
+    await dialog.getByRole("button", { name: "Применить" }).tap();
+    await dialog.waitFor({ state: "hidden" });
+    await assertFocus(filters, "none", "a tap can dismiss a keyboard-opened dialog without an outline");
+  } finally {
+    await page.close();
+  }
+}
+
 async function checkDesktop(browser, origin) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   try {
@@ -334,11 +381,12 @@ async function check() {
   const origin = process.argv[2] ?? "http://127.0.0.1:8090";
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE });
   try {
+    await checkDialogFocus(browser, origin);
     await checkDesktop(browser, origin);
     await checkTouch(browser, origin);
     await checkSavedFilters(browser, origin);
     await checkUnbranded(browser, origin);
-    console.log("Unavailable option markers verified on desktop, touch, and forced colors. Filters still apply only on submit.");
+    console.log("Filter dialog focus, unavailable option markers, and draft submission verified on desktop and touch.");
   } finally {
     await browser.close();
   }
