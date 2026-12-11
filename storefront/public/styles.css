@@ -381,6 +381,8 @@ img { display: block; max-width: 100%; }
 
 .filter-tools { position: relative; flex: none; }
 .filter-button { border: 0; background: none; color: var(--dim); }
+.filter-button, .filter-dialog .dialog-close { -webkit-tap-highlight-color: transparent; }
+.filter-pointer-focus :is(.filter-button, .filter-dialog .dialog-close):focus { outline: none; }
 .filter-reset {
   position: absolute;
   z-index: 1;
@@ -652,7 +654,9 @@ img { display: block; max-width: 100%; }
 
 .dialog-header .section-title { font-size: clamp(24px, 3vw, 28px); }
 .dialog-header .dialog-close { border-color: var(--line); background: transparent; }
-.dialog-header .dialog-close:hover { border-color: var(--control-line); background: var(--field); }
+@media (hover: hover) {
+  .dialog-header .dialog-close:hover { border-color: var(--control-line); background: var(--field); }
+}
 .filter-fields {
   display: grid;
   align-content: start;
